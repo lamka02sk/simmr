@@ -1,0 +1,22 @@
+[package]
+name = "simmr-store"
+description = "The Simmr daemon's event journal and the projections derived from it, in SQLite."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rmp-serde.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+simmr-proto = { path = "../simmr-proto" }
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
