@@ -1,0 +1,18 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000544"}}
+{"TurnStarted": {"inputs": ["00000000-0000-4000-8000-000000000542"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000037", "index": 0}}, "text": "first"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000037", "index": 0}}, "body": {"Text": {"text": "first"}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21334, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-4000-8000-000000000542"], "reason": "Completed", "usage": {"input": 2, "output": 3, "cache_read": 16245, "cache_write": 5087, "reasoning": 0}, "cost": {"Reported": {"usd": 1182, "basis": "ListPrice"}}, "duration_ms": 992}}
+{"TurnStarted": {"inputs": ["00000000-0000-4000-8000-000000000558"]}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000012"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000012"}, "input": {"command": "sleep 4 && echo second", "description": "Sleep 4 seconds then echo second"}, "title": "Sleep 4 seconds then echo second", "subject": "sleep 4 && echo second"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000012"}, "outcome": "Ok", "output": {"text": "second", "structured": {"stdout": "second", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}}}}
+{"InputFolded": {"input": "00000000-0000-4000-8000-000000000576"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000039", "index": 0}}, "text": "third (queued)"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000039", "index": 0}}, "body": {"Text": {"text": "third (queued)"}}}}
+{"ContextUpdated": {"context": {"used": 21607, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-4000-8000-000000000558", "00000000-0000-4000-8000-000000000576"], "reason": "Completed", "usage": {"input": 4, "output": 97, "cache_read": 38212, "cache_write": 4782, "reasoning": 0}, "cost": {"Reported": {"usd": 1387, "basis": "ListPrice"}}, "duration_ms": 6202}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

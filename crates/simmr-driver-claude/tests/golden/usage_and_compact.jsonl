@@ -1,0 +1,19 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001734"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000112", "index": 0}}, "text": "war"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000112", "index": 0}}, "text": "m"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000112", "index": 0}}, "body": {"Text": {"text": "warm"}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21335, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 2, "output": 4, "cache_read": 16245, "cache_write": 5088, "reasoning": 0}, "cost": {"Reported": {"usd": 1182, "basis": "ListPrice"}}, "duration_ms": 1099}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+"Compacting"
+{"Compacted": {"trigger": "Manual", "before": 21339, "after": 3902}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Compaction", "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 1245, "basis": "ListPrice"}}, "duration_ms": 3427}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000003"]}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000113", "index": 0}}, "text": "after compact"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000113", "index": 0}}, "body": {"Text": {"text": "after compact"}}}}
+{"ContextUpdated": {"context": {"used": 22399, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000003"], "reason": "Completed", "usage": {"input": 2, "output": 5, "cache_read": 16245, "cache_write": 6152, "reasoning": 0}, "cost": {"Reported": {"usd": 1396, "basis": "ListPrice"}}, "duration_ms": 847}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

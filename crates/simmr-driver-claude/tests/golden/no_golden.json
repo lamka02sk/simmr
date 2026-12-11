@@ -1,0 +1,8 @@
+{
+  "error_malformed_input.jsonl": "Simmr writes only lines it serialised itself; the recorded process exits on an invalid line before any turn.",
+  "error_malformed_user_without_content.jsonl": "A user line without content, which Simmr never writes; the agent ignores it.",
+  "error_session_id_in_use.jsonl": "The process exits before its handshake, so the driver's start fails and there is no stream to parse.",
+  "permission_mode_name_auto.jsonl": "Handshake only: the initialize response names the mode, which the driver reads when it starts. Simmr does not use this mode.",
+  "permission_mode_name_default.jsonl": "Handshake only: the initialize response names the mode, which the driver reads when it starts.",
+  "permission_mode_name_manual.jsonl": "Handshake only: the initialize response names the mode, which the driver reads when it starts."
+}

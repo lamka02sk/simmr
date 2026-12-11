@@ -1,0 +1,17 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001828"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000017"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000017"}, "input": {"command": "touch pending.txt", "description": "Create empty file pending.txt"}, "title": "Create empty file pending.txt", "subject": "touch pending.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000001843", "item": {"Tool": "toolu_000000000000000000000017"}, "tool": "Run", "subject": "touch pending.txt", "reason": "Create empty file pending.txt", "blocked_path": "/tmp/simmr-rec/proj/pending.txt"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"RequestCancelled": {"req": "00000000-0000-4000-8000-000000001843"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000017"}, "outcome": "StoppedBeforeRun", "output": {"text": "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.\n\nNote: The user's next message may contain a correction or preference. Pay close attention — if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.", "structured": "User rejected tool use"}}}
+{"ContextUpdated": {"context": {"used": 21263, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": {"Interrupted": "User"}, "usage": {"input": 2, "output": 83, "cache_read": 21261, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 254, "basis": "ListPrice"}}, "duration_ms": 2135}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000050", "index": 0}}, "text": "after cancel"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000050", "index": 0}}, "body": {"Text": {"text": "after cancel"}}}}
+{"ContextUpdated": {"context": {"used": 21546, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 2, "output": 6, "cache_read": 21544, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 219, "basis": "ListPrice"}}, "duration_ms": 763}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

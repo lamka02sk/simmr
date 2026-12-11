@@ -1,0 +1,15 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000001"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000001"}, "tool": "Ask", "name": "AskUserQuestion", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000001"}, "input": {"questions": [{"question": "Which colour do you prefer?", "header": "Colour", "options": [{"label": "Red", "description": "Choose red as your preferred colour."}, {"label": "Blue", "description": "Choose blue as your preferred colour."}], "multiSelect": false}]}, "title": "AskUserQuestion", "subject": null}}
+{"QuestionAsked": {"req": "00000000-0000-4000-8000-000000000025", "item": {"Tool": "toolu_000000000000000000000001"}, "questions": [{"header": "Colour", "text": "Which colour do you prefer?", "options": [{"label": "Red", "description": "Choose red as your preferred colour."}, {"label": "Blue", "description": "Choose blue as your preferred colour."}], "multi_select": false}]}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000001"}, "outcome": "Ok", "output": {"text": "Your questions have been answered: \"Which colour do you prefer?\"=\"Blue\". You can now continue with these answers in mind.", "structured": {"questions": [{"question": "Which colour do you prefer?", "header": "Colour", "options": [{"label": "Red", "description": "Choose red as your preferred colour."}, {"label": "Blue", "description": "Choose blue as your preferred colour."}], "multiSelect": false}], "answers": {"Which colour do you prefer?": "Blue"}}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000002", "index": 0}}, "text": "You pr"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000002", "index": 0}}, "text": "efer bl"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000002", "index": 0}}, "text": "ue."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000002", "index": 0}}, "body": {"Text": {"text": "You prefer blue."}}}}
+{"ContextUpdated": {"context": {"used": 21679, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 154, "cache_read": 34786, "cache_write": 8204, "reasoning": 0}, "cost": {"Reported": {"usd": 2066, "basis": "ListPrice"}}, "duration_ms": 2257}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

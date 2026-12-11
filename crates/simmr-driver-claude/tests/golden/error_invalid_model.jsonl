@@ -1,0 +1,6 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000164"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "not-a-real-model-xyz", "effort": null, "mode": "AskFirst"}}
+{"Error": {"InvalidModel": "not-a-real-model-xyz"}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Failed", "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 0, "basis": "ListPrice"}}, "duration_ms": 655}}
+{"SessionEnded": {"exit": {"code": 1, "signal": null}}}

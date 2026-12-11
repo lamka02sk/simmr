@@ -1,0 +1,16 @@
+{"ConfigChanged": {"model": null, "effort": null, "mode": "FullAccess"}}
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001102"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": null}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000022"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000022"}, "input": {"command": "echo switched > sw.txt", "description": "Write \"switched\" into sw.txt"}, "title": "Write \"switched\" into sw.txt", "subject": "echo switched > sw.txt"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000022"}, "outcome": "Ok", "output": {"text": "(Bash completed with no output)", "structured": {"stdout": "", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}}}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000062", "index": 0}}, "text": null, "estimated_tokens": 50}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000062", "index": 0}}, "text": null, "estimated_tokens": 254}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000062", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000062", "index": 1}}, "text": "Done."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000062", "index": 1}}, "body": {"Text": {"text": "Done."}}}}
+{"ContextUpdated": {"context": {"used": 21522, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 6, "output": 212, "cache_read": 58939, "cache_write": 5402, "reasoning": 0}, "cost": {"Reported": {"usd": 1776, "basis": "ListPrice"}}, "duration_ms": 3706}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

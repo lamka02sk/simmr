@@ -1,0 +1,15 @@
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": "The code word was HERON,"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": " and slow.sh did not"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": " finish: it exited with code"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": " 137 ("}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": "usually a k"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": "ill sign"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": "al) after printing ticks"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "text": " 1 through 5."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000103", "index": 0}}, "body": {"Text": {"text": "The code word was HERON, and slow.sh did not finish: it exited with code 137 (usually a kill signal) after printing ticks 1 through 5."}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21600, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 2, "output": 51, "cache_read": 21372, "cache_write": 226, "reasoning": 0}, "cost": {"Reported": {"usd": 285, "basis": "ListPrice"}}, "duration_ms": 1080}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

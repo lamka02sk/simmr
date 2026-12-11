@@ -1,0 +1,8 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001289"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000094", "index": 0}}, "body": {"Text": {"text": "hello from haiku"}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21339, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 2, "output": 8, "cache_read": 16245, "cache_write": 5092, "reasoning": 0}, "cost": {"Reported": {"usd": 1185, "basis": "ListPrice"}}, "duration_ms": 1084}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

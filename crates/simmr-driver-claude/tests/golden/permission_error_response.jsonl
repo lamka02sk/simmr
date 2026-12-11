@@ -1,0 +1,21 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000727"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000019"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000019"}, "input": {"command": "touch err.txt", "description": "Create empty file err.txt"}, "title": "Create empty file err.txt", "subject": "touch err.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000000741", "item": {"Tool": "toolu_000000000000000000000019"}, "tool": "Run", "subject": "touch err.txt", "reason": "Create empty file err.txt", "blocked_path": "/tmp/simmr-rec/proj/err.txt"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000019"}, "outcome": "Denied", "output": {"text": "Tool permission request failed: Error: host failed to decide", "structured": "Error: Tool permission request failed: Error: host failed to decide"}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": "The `touch err.txt"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": "` command failed because the permission"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": " request"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": " failed "}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": "(\"host failed to decide\""}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": "), so I didn't retry"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": " and"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": " no"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "text": " file was created."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000054", "index": 0}}, "body": {"Text": {"text": "The `touch err.txt` command failed because the permission request failed (\"host failed to decide\"), so I didn't retry and no file was created."}}}}
+{"ContextUpdated": {"context": {"used": 21495, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 125, "cache_read": 37604, "cache_write": 5248, "reasoning": 0}, "cost": {"Reported": {"usd": 1489, "basis": "ListPrice"}}, "duration_ms": 2032}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

@@ -1,0 +1,15 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000042"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000002"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000002"}, "input": {"command": "sh /tmp/simmr-rec/slow.sh | tail -1", "description": "Run slow.sh script and show last output line"}, "title": "Run slow.sh script and show last output line", "subject": "sh /tmp/simmr-rec/slow.sh | tail -1"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallProgress": {"item": {"Tool": "toolu_000000000000000000000002"}, "elapsed_ms": 30000}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000002"}, "outcome": "Ok", "output": {"text": "tick 30", "structured": {"stdout": "tick 30", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}}}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000004", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000004", "index": 1}}, "text": "fin"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000004", "index": 1}}, "text": "ished"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000004", "index": 1}}, "body": {"Text": {"text": "finished"}}}}
+{"ContextUpdated": {"context": {"used": 21504, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 150, "cache_read": 37611, "cache_write": 5257, "reasoning": 0}, "cost": {"Reported": {"usd": 1503, "basis": "ListPrice"}}, "duration_ms": 32507}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

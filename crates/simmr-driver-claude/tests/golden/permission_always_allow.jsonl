@@ -1,0 +1,40 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000597"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000013"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000013"}, "input": {"command": "touch same.txt", "description": "Create empty file same.txt"}, "title": "Create empty file same.txt", "subject": "touch same.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000000613", "item": {"Tool": "toolu_000000000000000000000013"}, "tool": "Run", "subject": "touch same.txt", "reason": "Create empty file same.txt", "blocked_path": "/tmp/simmr-rec/proj/same.txt"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000013"}, "outcome": "Ok", "output": {"text": "(Bash completed with no output)", "structured": {"stdout": "", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": true}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000042", "index": 0}}, "text": "I ran `touch same."}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000042", "index": 0}}, "text": "txt` and"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000042", "index": 0}}, "text": " it completed without output."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000042", "index": 0}}, "body": {"Text": {"text": "I ran `touch same.txt` and it completed without output."}}}}
+{"ContextUpdated": {"context": {"used": 21514, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 6, "output": 102, "cache_read": 58937, "cache_write": 5387, "reasoning": 0}, "cost": {"Reported": {"usd": 1718, "basis": "ListPrice"}}, "duration_ms": 2893}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000014"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000014"}, "input": {"command": "touch same.txt", "description": "Create empty file same.txt"}, "title": "Create empty file same.txt", "subject": "touch same.txt"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000014"}, "outcome": "Ok", "output": {"text": "(Bash completed with no output)", "structured": {"stdout": "", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": true}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000044", "index": 0}}, "text": "Ran `touch same.tx"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000044", "index": 0}}, "text": "t` again;"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000044", "index": 0}}, "text": " it completed with no output."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000044", "index": 0}}, "body": {"Text": {"text": "Ran `touch same.txt` again; it completed with no output."}}}}
+{"ContextUpdated": {"context": {"used": 21704, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 4, "output": 103, "cache_read": 43069, "cache_write": 215, "reasoning": 0}, "cost": {"Reported": {"usd": 526, "basis": "ListPrice"}}, "duration_ms": 1914}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000003"]}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000015"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000015"}, "input": {"command": "touch other.txt", "description": "Create empty file other.txt"}, "title": "Create empty file other.txt", "subject": "touch other.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000000672", "item": {"Tool": "toolu_000000000000000000000015"}, "tool": "Run", "subject": "touch other.txt", "reason": "Create empty file other.txt", "blocked_path": "/tmp/simmr-rec/proj/other.txt"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000015"}, "outcome": "Denied", "output": {"text": "Second distinct command denied by test host.", "structured": "Error: Second distinct command denied by test host."}}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": "The `"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": "touch other.txt` command"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": " was denied by the test host,"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": " so the"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": " file was not created. I didn"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "text": "'t retry it."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000046", "index": 1}}, "body": {"Text": {"text": "The `touch other.txt` command was denied by the test host, so the file was not created. I didn't retry it."}}}}
+{"ContextUpdated": {"context": {"used": 21904, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000003"], "reason": "Completed", "usage": {"input": 4, "output": 163, "cache_read": 43476, "cache_write": 200, "reasoning": 0}, "cost": {"Reported": {"usd": 557, "basis": "ListPrice"}}, "duration_ms": 1907}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

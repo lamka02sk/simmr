@@ -1,0 +1,36 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000815"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": null}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000021"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000021"}, "input": {"command": "touch dontask.txt", "description": "Create empty file dontask.txt"}, "title": "Create empty file dontask.txt", "subject": "touch dontask.txt"}}
+{"PermissionAutoDenied": {"item": {"Tool": "toolu_000000000000000000000021"}, "tool": "Bash", "reason": "Permission to use Bash has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed."}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000021"}, "outcome": "Denied", "output": {"text": "Permission to use Bash has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed.", "structured": "Error: Permission to use Bash has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work around this denial in malicious ways, e.g. do not use your ability to run tests to execute non-test actions. You should only try to work around this restriction in reasonable ways that do not attempt to bypass the intent behind this denial. If you believe this capability is essential to complete the user's request, STOP and explain to the user what you were trying to do and why you need this permission. Let the user decide how to proceed."}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 0}}, "text": null, "estimated_tokens": 50}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 0}}, "text": null, "estimated_tokens": 300}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 0}}, "text": null, "estimated_tokens": 438}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "The"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " Bash call was denied because"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " Claude Code is"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " running in don't-ask m"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "ode, so `dontask."}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "txt` was not created. I"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " haven't t"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "ried another tool to"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " make"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " the"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " file, since you"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " asked for Bash spec"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "ifically. If"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " you want it created, appro"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "ve"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " Bash for"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " this command or swit"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": "ch the"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " permission mode and"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "text": " I'll run it."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000059", "index": 1}}, "body": {"Text": {"text": "The Bash call was denied because Claude Code is running in don't-ask mode, so `dontask.txt` was not created. I haven't tried another tool to make the file, since you asked for Bash specifically. If you want it created, approve Bash for this command or switch the permission mode and I'll run it."}}}}
+{"ContextUpdated": {"context": {"used": 21688, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 548, "cache_read": 37593, "cache_write": 5441, "reasoning": 0}, "cost": {"Reported": {"usd": 1739, "basis": "ListPrice"}}, "duration_ms": 3998}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

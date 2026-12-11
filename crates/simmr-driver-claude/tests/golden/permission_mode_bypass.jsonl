@@ -1,0 +1,21 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000763"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "FullAccess"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000020"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000020"}, "input": {"command": "echo bypass > bp.txt", "description": "Write \"bypass\" into bp.txt"}, "title": "Write \"bypass\" into bp.txt", "subject": "echo bypass > bp.txt"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000020"}, "outcome": "Ok", "output": {"text": "(Bash completed with no output)", "structured": {"stdout": "", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}}}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000056", "index": 0}}, "text": null, "estimated_tokens": 50}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000056", "index": 0}}, "text": null, "estimated_tokens": 255}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000056", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 0}}, "text": null, "estimated_tokens": 50}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 0}}, "text": null, "estimated_tokens": 219}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 1}}, "text": "Done."}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 1}}, "text": " `b"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 1}}, "text": "p.txt` now"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 1}}, "text": " contains `bypass`."}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000057", "index": 1}}, "body": {"Text": {"text": "Done. `bp.txt` now contains `bypass`."}}}}
+{"ContextUpdated": {"context": {"used": 21525, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 6, "output": 349, "cache_read": 58941, "cache_write": 5407, "reasoning": 0}, "cost": {"Reported": {"usd": 1846, "basis": "ListPrice"}}, "duration_ms": 4233}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

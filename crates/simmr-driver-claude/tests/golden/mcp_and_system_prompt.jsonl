@@ -1,0 +1,29 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000443"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000030", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000010"}, "tool": {"Other": "ToolSearch"}, "name": "ToolSearch", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000010"}, "input": {"query": "select:mcp__simmr-echo__echo"}, "title": "select:mcp__simmr-echo__echo", "subject": "select:mcp__simmr-echo__echo"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000010"}, "outcome": "Ok", "output": {"text": "", "structured": {"matches": ["mcp__simmr-echo__echo"], "query": "select:mcp__simmr-echo__echo", "total_deferred_tools": 19}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000011"}, "tool": {"Mcp": {"server": "simmr-echo", "tool": "echo"}}, "name": "mcp__simmr-echo__echo", "mcp_server": "simmr-echo", "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000011"}, "input": {"text": "simmr"}, "title": "{\"text\":\"simmr\"}", "subject": "{\"text\":\"simmr\"}"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000000471", "item": {"Tool": "toolu_000000000000000000000011"}, "tool": {"Mcp": {"server": "simmr-echo", "tool": "echo"}}, "subject": "{\"text\":\"simmr\"}", "reason": null, "blocked_path": null}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000011"}, "outcome": "Ok", "output": {"text": "SIMMR", "structured": [{"type": "text", "text": "SIMMR"}]}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": "The"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " sim"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": "mr-echo server returned"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " `SIMMR`,"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " the"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " input"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " \""}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": "simmr\" u"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": "ppercased."}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " The tool's"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " description says it echoes text back"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " uppercased, so this"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "text": " matches.\n\nOVER"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000032", "index": 0}}, "body": {"Text": {"text": "The simmr-echo server returned `SIMMR`, the input \"simmr\" uppercased. The tool's description says it echoes text back uppercased, so this matches.\n\nOVER"}}}}
+{"ContextUpdated": {"context": {"used": 21726, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 6, "output": 221, "cache_read": 56506, "cache_write": 8242, "reasoning": 0}, "cost": {"Reported": {"usd": 2325, "basis": "ListPrice"}}, "duration_ms": 3259}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

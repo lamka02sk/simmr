@@ -1,0 +1,10 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000207"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000015", "index": 0}}, "text": "surv"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000015", "index": 0}}, "text": "ived"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000015", "index": 0}}, "body": {"Text": {"text": "survived"}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21335, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 2, "output": 4, "cache_read": 16245, "cache_write": 5088, "reasoning": 0}, "cost": {"Reported": {"usd": 1182, "basis": "ListPrice"}}, "duration_ms": 905}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

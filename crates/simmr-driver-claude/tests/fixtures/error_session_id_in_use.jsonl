@@ -1,0 +1,5 @@
+{"t_ms": 0, "dir": "meta", "event": "spawn", "argv": ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", "haiku", "--strict-mcp-config", "--setting-sources", "project,local", "--permission-prompt-tool", "stdio", "--session-id", "00000000-0000-4000-8000-000000000268"], "cwd": "/tmp/simmr-rec/proj"}
+{"t_ms": 1, "dir": "send", "line": {"type": "control_request", "request_id": "req_1", "request": {"subtype": "initialize", "hooks": null}}, "after": "spawn", "delivered": true}
+{"t_ms": 57, "dir": "stderr", "text": "Error: Session ID 00000000-0000-4000-8000-000000000268 is already in use."}
+{"t_ms": 261, "dir": "meta", "event": "close_stdin", "after": "spawn"}
+{"t_ms": 561, "dir": "meta", "event": "exit", "code": 1}

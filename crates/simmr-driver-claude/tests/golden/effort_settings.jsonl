@@ -1,0 +1,12 @@
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": "Low", "mode": null}}
+{"ConfigChanged": {"model": null, "effort": "High", "mode": null}}
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000079"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": null, "effort": null, "mode": "AskFirst"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000005", "index": 0}}, "text": "eff"}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000005", "index": 0}}, "text": "ort"}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000005", "index": 0}}, "body": {"Text": {"text": "effort"}}}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 21335, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 2, "output": 4, "cache_read": 16245, "cache_write": 5088, "reasoning": 0}, "cost": {"Reported": {"usd": 1182, "basis": "ListPrice"}}, "duration_ms": 993}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}
