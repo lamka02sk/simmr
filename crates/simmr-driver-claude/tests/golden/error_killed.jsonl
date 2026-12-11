@@ -1,0 +1,9 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000170"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000003"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000003"}, "input": {"command": "sleep 20", "description": "Pause for 20 seconds"}, "title": "Pause for 20 seconds", "subject": "sleep 20"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000003"}, "outcome": "StoppedDuringRun", "output": {"text": "", "structured": null}}}
+{"Error": {"ProcessExited": {"exit": {"code": null, "signal": 9}, "stderr_tail": ""}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Failed", "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": "Lost", "duration_ms": 0}}
+{"SessionEnded": {"exit": {"code": null, "signal": 9}}}

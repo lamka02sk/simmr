@@ -1,0 +1,15 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001795"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000008"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000008"}, "input": {"command": "sh /tmp/simmr-rec/slow.sh", "description": "Run slow.sh script in foreground"}, "title": "Run slow.sh script in foreground", "subject": "sh /tmp/simmr-rec/slow.sh"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000008"}, "outcome": "StoppedDuringRun", "output": {"text": "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed. Correction to the text above: this call was stopped while running, not refused before it ran. It may have run in part or in full, and its changes may have been written. No permission prompt was involved. Work it started elsewhere (a remote command, a background process) may still be running, so check before starting the same work again. The instruction to stop and wait still stands.\n\nNote: The user's next message may contain a correction or preference. Pay close attention — if they explain what went wrong or how they'd prefer you to work, consider saving that to memory for future sessions.", "structured": "User rejected tool use"}}}
+{"ContextUpdated": {"context": {"used": 21280, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": {"Interrupted": "User"}, "usage": {"input": 2, "output": 97, "cache_read": 21278, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 261, "basis": "ListPrice"}}, "duration_ms": 6559}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000027", "index": 0}}, "text": "still alive", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000027", "index": 0}}, "body": {"Text": {"text": "still alive"}}, "parent": null}}
+{"ContextUpdated": {"context": {"used": 21678, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 2, "output": 5, "cache_read": 21278, "cache_write": 398, "reasoning": 0}, "cost": {"Reported": {"usd": 295, "basis": "ListPrice"}}, "duration_ms": 742}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

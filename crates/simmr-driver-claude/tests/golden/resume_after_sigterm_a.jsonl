@@ -1,0 +1,10 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001481"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000048"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000048"}, "input": {"command": "sh /tmp/simmr-rec/slow.sh", "description": "Run slow.sh script in foreground"}, "title": "Run slow.sh script in foreground", "subject": "sh /tmp/simmr-rec/slow.sh"}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000048"}, "outcome": "StoppedDuringRun", "output": {"text": "Exit code 137\ntick 1\ntick 2\ntick 3\ntick 4\ntick 5", "structured": "Error: Exit code 137\ntick 1\ntick 2\ntick 3\ntick 4\ntick 5"}}}
+{"Error": {"ProcessExited": {"exit": {"code": 143, "signal": null}, "stderr_tail": ""}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Failed", "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": "Lost", "duration_ms": 0}}
+{"SessionEnded": {"exit": {"code": 143, "signal": null}}}

@@ -1,0 +1,72 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000001142"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000029"}, "tool": "Write", "name": "Write", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000029"}, "input": {"file_path": "/tmp/simmr-rec/proj/a.txt", "content": "one\n"}, "title": "/tmp/simmr-rec/proj/a.txt", "subject": "/tmp/simmr-rec/proj/a.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000001155", "item": {"Tool": "toolu_000000000000000000000029"}, "tool": "Write", "subject": "/tmp/simmr-rec/proj/a.txt", "reason": "a.txt", "blocked_path": null}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000029"}, "outcome": "Ok", "output": {"text": "File created successfully at: /tmp/simmr-rec/proj/a.txt (file state is current in your context — no need to Read it back)", "structured": {"type": "create", "filePath": "/tmp/simmr-rec/proj/a.txt", "content": "one\n", "structuredPatch": [], "originalFile": null, "userModified": false}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "text": "Created `/", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "text": "tmp/simmr-", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "text": "rec/proj/a", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "text": ".txt` containing the lin", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "text": "e `one`.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000071", "index": 0}}, "body": {"Text": {"text": "Created `/tmp/simmr-rec/proj/a.txt` containing the line `one`."}}, "parent": null}}
+{"ContextUpdated": {"context": {"used": 21511, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 121, "cache_read": 37594, "cache_write": 5264, "reasoning": 0}, "cost": {"Reported": {"usd": 1490, "basis": "ListPrice"}}, "duration_ms": 2042}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000030"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000030"}, "input": {"command": "touch b.txt", "description": "Create empty file b.txt"}, "title": "Create empty file b.txt", "subject": "touch b.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000001185", "item": {"Tool": "toolu_000000000000000000000030"}, "tool": "Run", "subject": "touch b.txt", "reason": "Create empty file b.txt", "blocked_path": "/tmp/simmr-rec/proj/b.txt"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000030"}, "outcome": "Denied", "output": {"text": "The host denied this command: touching files is not allowed here.", "structured": "Error: The host denied this command: touching files is not allowed here."}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000073", "index": 0}}, "text": "The host", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000073", "index": 0}}, "text": " denied the `touch b.", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000073", "index": 0}}, "text": "txt` command, so I st", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000073", "index": 0}}, "text": "opped there.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000073", "index": 0}}, "body": {"Text": {"text": "The host denied the `touch b.txt` command, so I stopped there."}}, "parent": null}}
+{"ContextUpdated": {"context": {"used": 21742, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 4, "output": 105, "cache_read": 43116, "cache_write": 231, "reasoning": 0}, "cost": {"Reported": {"usd": 530, "basis": "ListPrice"}}, "duration_ms": 1726}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000003"]}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000031"}, "tool": "Write", "name": "Write", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000031"}, "input": {"file_path": "/tmp/simmr-rec/proj/c.txt", "content": "original\n"}, "title": "/tmp/simmr-rec/proj/c.txt", "subject": "/tmp/simmr-rec/proj/c.txt"}}
+{"PermissionRequested": {"req": "00000000-0000-4000-8000-000000001213", "item": {"Tool": "toolu_000000000000000000000031"}, "tool": "Write", "subject": "/tmp/simmr-rec/proj/c.txt", "reason": "c.txt", "blocked_path": null}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000031"}, "outcome": "Ok", "output": {"text": "File created successfully at: /tmp/simmr-rec/proj/c.txt The user modified your proposed content before accepting it.", "structured": {"type": "create", "filePath": "/tmp/simmr-rec/proj/c.txt", "content": "rewritten by the host\n", "structuredPatch": [], "originalFile": null, "userModified": true}}}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 0}}, "text": null, "estimated_tokens": 50, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 0}}, "text": null, "estimated_tokens": 191, "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 0}}, "body": {"Thinking": {"text": null}}, "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": "The", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " write re", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": "ported", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " that you", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " changed the content before accepting", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " it, so I'll read", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " the file to see what it", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "text": " actually contains.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000075", "index": 1}}, "body": {"Text": {"text": "The write reported that you changed the content before accepting it, so I'll read the file to see what it actually contains."}}, "parent": null}}
+{"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000032"}, "tool": "Read", "name": "Read", "mcp_server": null, "parent": null}}
+{"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000032"}, "input": {"file_path": "/tmp/simmr-rec/proj/c.txt"}, "title": "/tmp/simmr-rec/proj/c.txt", "subject": "/tmp/simmr-rec/proj/c.txt"}}
+{"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000032"}, "outcome": "Ok", "output": {"text": "1\trewritten by the host\n2\t", "structured": {"type": "text", "file": {"filePath": "/tmp/simmr-rec/proj/c.txt", "content": "rewritten by the host\n", "numLines": 2, "startLine": 1, "totalLines": 2}}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "I created `/tmp/", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "simmr-rec/pr", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "oj/c.txt`", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": ", but it doe", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "s not contain `original`. Th", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "e write wa", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "s mo", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "dified befor", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "e i", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "t was accepted, and the fil", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "e now r", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "eads ", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "`rewritten by the host", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "`. I lef", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "t it as is", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": ". If you want i", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "t to sa", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "y `original`, ", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "tell me and I'll ove", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "text": "rwrite it.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000076", "index": 0}}, "body": {"Text": {"text": "I created `/tmp/simmr-rec/proj/c.txt`, but it does not contain `original`. The write was modified before it was accepted, and the file now reads `rewritten by the host`. I left it as is. If you want it to say `original`, tell me and I'll overwrite it."}}, "parent": null}}
+{"ContextUpdated": {"context": {"used": 22175, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000003"], "reason": "Completed", "usage": {"input": 6, "output": 338, "cache_read": 65532, "cache_write": 433, "reasoning": 0}, "cost": {"Reported": {"usd": 912, "basis": "ListPrice"}}, "duration_ms": 3253}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

@@ -1,0 +1,33 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000334"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 50, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 200, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 350, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 550, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 700, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 850, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 1050, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 1350, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 1650, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 2150, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 2450, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 2600, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 2900, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "text": null, "estimated_tokens": 3100, "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 0}}, "body": {"Thinking": {"text": null}}, "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "text": "For", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "text": " thirty-one years", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "text": " Elspeth Marr clim", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "text": "bed the one hundred and", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "text": " twelve iron steps of", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000021", "index": 1}}, "body": {"Text": {"text": "For thirty-one years Elspeth Marr climbed the one hundred and twelve iron steps of"}}, "parent": null}}
+{"ContextUpdated": {"context": {"used": 21348, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": {"Interrupted": "User"}, "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 2746, "basis": "ListPrice"}}, "duration_ms": 17504}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000022", "index": 0}}, "text": "ok", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000022", "index": 0}}, "body": {"Text": {"text": "ok"}}, "parent": null}}
+{"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
+{"ContextUpdated": {"context": {"used": 24606, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 2, "output": 4, "cache_read": 21346, "cache_write": 3258, "reasoning": 0}, "cost": {"Reported": {"usd": 867, "basis": "ListPrice"}}, "duration_ms": 964}}
+{"SessionEnded": {"exit": {"code": 0, "signal": null}}}

@@ -1,0 +1,9 @@
+{"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000394"}}
+{"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
+{"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000023", "index": 0}}, "text": null, "estimated_tokens": 50, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000023", "index": 0}}, "text": null, "estimated_tokens": 300, "parent": null}}
+{"ThinkingDelta": {"item": {"Block": {"message": "msg_000000000000000000000023", "index": 0}}, "text": null, "estimated_tokens": 600, "parent": null}}
+{"ContextUpdated": {"context": {"used": 21359, "window": 1000000}}}
+{"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": {"Interrupted": "User"}, "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 1485, "basis": "ListPrice"}}, "duration_ms": 3604}}
+{"SessionEnded": {"exit": {"code": 1, "signal": null}}}
