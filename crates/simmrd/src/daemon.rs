@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,14 +22,26 @@ use crate::server::{HeadlessRouter, Limits, Server};
 use crate::shutdown::{self, Shutdown};
 use crate::source::StoreSource;
 
+/// Takes the socket systemd passed, if any. It must run before the tokio runtime is built:
+/// `ListenFd::from_env` removes `LISTEN_*` from the environment, which edition 2024 only
+/// allows in a single-threaded process.
+#[must_use]
+pub fn take_activation(fd: &mut listenfd::ListenFd) -> Option<std::os::unix::net::UnixListener> {
+    // The argument is an index into the passed descriptors, and systemd passes the
+    // listening socket as the first one.
+    fd.take_unix_listener(0).ok().flatten()
+}
+
 /// Runs the daemon until it is told to stop.
 ///
 /// # Errors
 ///
-/// [`DaemonError`] when a path, the store, the socket or a signal handler cannot be set up.
+/// [`DaemonError`] when a path, the store, the socket, a signal handler or a process setting
+/// cannot be set up, and [`DaemonError::RestartRequested`] after a restart request.
 pub async fn serve(
     options: ServeOptions,
     socket: Option<std::path::PathBuf>,
+    activated: Option<std::os::unix::net::UnixListener>,
 ) -> Result<(), DaemonError> {
     let paths = Paths::resolve(socket, options.data_dir)?;
     paths.prepare()?;
@@ -41,13 +53,10 @@ pub async fn serve(
     };
     // The lock lives as long as this value.
     let _instance = instance;
+    confine_process()?;
 
     // Under socket activation systemd already listens on the socket, so it is live by
     // design and must not be checked or removed.
-    let activated = listenfd::ListenFd::from_env()
-        .take_unix_listener(3)
-        .ok()
-        .flatten();
     if activated.is_none() {
         clear_stale_socket(&paths.socket).await?;
     }
@@ -67,6 +76,12 @@ pub async fn serve(
     let shutdown = Shutdown::new();
     install_signals(&shutdown)?;
     spawn_watchdog(&shutdown);
+    // Tell systemd as soon as the stop starts, not after the drain.
+    let mut stopping = shutdown.subscribe();
+    tokio::spawn(async move {
+        shutdown::wait(&mut stopping).await;
+        notify::stopping();
+    });
 
     let server = Server::new(
         listener,
@@ -76,14 +91,33 @@ pub async fn serve(
         Limits::default(),
     );
     notify::ready();
-    let result = server.run(shutdown).await;
-    notify::stopping();
+    let result = server.run(shutdown.clone()).await;
     if own_socket {
         let _ = std::fs::remove_file(&paths.socket);
     }
     drop(store);
     info!("simmrd stopped");
-    result.map_err(DaemonError::Io)
+    result.map_err(DaemonError::Io)?;
+    if shutdown.restart_requested() {
+        // A failure is what makes systemd's Restart=on-failure start it again.
+        return Err(DaemonError::RestartRequested);
+    }
+    Ok(())
+}
+
+/// Sets the process up the way the design asks: not dumpable, so no core dumps and no other
+/// process of this user can read its memory through `/proc`, and a child subreaper, so
+/// orphaned agent descendants reparent to the daemon instead of init and stay inside the
+/// tree the role check walks.
+fn confine_process() -> Result<(), DaemonError> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|errno| {
+            DaemonError::Process(io::Error::from_raw_os_error(errno.raw_os_error()))
+        })?;
+    rustix::process::set_child_subreaper(None).map_err(|errno| {
+        DaemonError::Process(io::Error::from_raw_os_error(errno.raw_os_error()))
+    })?;
+    Ok(())
 }
 
 /// Takes the single-instance lock, or reports that another daemon holds it.
@@ -119,8 +153,14 @@ impl SingleInstance {
 
 /// Removes a socket left by a daemon that died, and refuses one a live process owns.
 async fn clear_stale_socket(path: &Path) -> Result<(), DaemonError> {
-    if !path.exists() {
-        return Ok(());
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(DaemonError::Io(err)),
+    };
+    // Never unlink something that is not a socket, whatever its name.
+    if !metadata.file_type().is_socket() {
+        return Err(DaemonError::SocketInUse(path.to_path_buf()));
     }
     match UnixStream::connect(path).await {
         Ok(_) => Err(DaemonError::SocketInUse(path.to_path_buf())),
@@ -192,4 +232,14 @@ fn spawn_watchdog(shutdown: &Shutdown) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_descriptor_set_has_no_activated_socket() {
+        assert!(take_activation(&mut listenfd::ListenFd::empty()).is_none());
+    }
 }

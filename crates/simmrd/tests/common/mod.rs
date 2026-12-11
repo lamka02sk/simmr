@@ -89,6 +89,25 @@ impl Client {
         write_msg(&mut self.stream, &msg).await
     }
 
+    /// Sends any serializable value as a frame, for a malformed or unknown message.
+    ///
+    /// # Errors
+    ///
+    /// The transport or encoding error.
+    pub async fn send_value<M: serde::Serialize>(&mut self, msg: &M) -> Result<(), Box<dyn Error>> {
+        write_msg(&mut self.stream, msg).await
+    }
+
+    /// Sends raw bytes, for a frame that is not valid MessagePack.
+    ///
+    /// # Errors
+    ///
+    /// The transport error.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+        self.stream.write_all(bytes).await?;
+        Ok(())
+    }
+
     /// Reads the next frame, or `None` at end of stream.
     ///
     /// # Errors

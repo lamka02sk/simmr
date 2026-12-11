@@ -59,13 +59,22 @@ fn binary_digest() -> Sha256Digest {
 ///
 /// [`DaemonError::Io`] when the file cannot be read or written.
 pub fn load_or_create_daemon_id(path: &Path) -> Result<DaemonId, DaemonError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     if let Ok(text) = std::fs::read_to_string(path)
         && let Ok(uuid) = uuid::Uuid::parse_str(text.trim())
     {
         return Ok(DaemonId::from_uuid(uuid));
     }
     let id = DaemonId::generate();
-    std::fs::write(path, id.as_uuid().to_string())?;
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    // Created 0600 from the first byte, never world-readable even briefly.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(id.as_uuid().to_string().as_bytes())?;
     Ok(id)
 }

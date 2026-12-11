@@ -9,6 +9,7 @@
 mod common;
 
 use std::fs::File;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -28,9 +29,8 @@ fn socket(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("run/simmr/simmrd.sock")
 }
 
-/// A `serve` command with isolated XDG directories.
-fn daemon(dir: &tempfile::TempDir) -> Command {
-    let mut command = Command::new(bin());
+/// Points a command at isolated XDG directories.
+fn isolated(command: &mut Command, dir: &tempfile::TempDir) {
     command
         .env("HOME", dir.path().join("home"))
         .env("XDG_RUNTIME_DIR", dir.path().join("run"))
@@ -39,8 +39,14 @@ fn daemon(dir: &tempfile::TempDir) -> Command {
         .env_remove("NOTIFY_SOCKET")
         .env_remove("RUST_LOG")
         .env_remove("LISTEN_FDS")
-        .env_remove("LISTEN_PID")
-        .arg("serve");
+        .env_remove("LISTEN_PID");
+}
+
+/// A `serve` command with isolated XDG directories.
+fn daemon(dir: &tempfile::TempDir) -> Command {
+    let mut command = Command::new(bin());
+    isolated(&mut command, dir);
+    command.arg("serve");
     command
 }
 
@@ -67,12 +73,9 @@ impl Daemon {
         }
     }
 
-    /// Sends `SIGTERM`, as systemd does, and waits for the clean exit.
+    /// Sends `SIGTERM` to the process and its descendants, as systemd does, and waits.
     fn terminate(&mut self) {
-        let _ = Command::new("kill")
-            .arg("-TERM")
-            .arg(self.child.id().to_string())
-            .status();
+        kill_tree(self.child.id());
         let _ = self.child.wait();
     }
 }
@@ -82,6 +85,43 @@ impl Drop for Daemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn kill_tree(pid: u32) {
+    for child in children(pid) {
+        kill_tree(child);
+    }
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+}
+
+fn children(pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Ok(candidate) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if parent_of(candidate) == Some(pid) {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn installed(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
 }
 
 async fn wait_for_socket(path: &Path) {
@@ -139,7 +179,11 @@ async fn a_second_daemon_leaves_the_first_running() {
 async fn a_stale_socket_is_removed_and_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = dir.path().join("run/simmr");
-    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&runtime)
+        .unwrap();
     let leftover = std::os::unix::net::UnixListener::bind(socket(&dir)).unwrap();
     drop(leftover);
     assert!(socket(&dir).exists(), "the dead socket file remains");
@@ -151,13 +195,104 @@ async fn a_stale_socket_is_removed_and_replaced() {
 }
 
 #[tokio::test]
+async fn a_file_that_is_not_a_socket_is_never_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("run/simmr");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&runtime)
+        .unwrap();
+    let file = socket(&dir);
+    std::fs::write(&file, b"not a socket").unwrap();
+
+    let status = daemon(&dir).output().unwrap();
+    assert!(!status.status.success(), "the daemon refuses to start");
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+}
+
+#[tokio::test]
+async fn socket_activation_passes_the_listening_socket() {
+    if !installed("systemd-socket-activate") {
+        eprintln!("skipping: systemd-socket-activate is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket(&dir);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
+    let mut command = Command::new("systemd-socket-activate");
+    isolated(&mut command, &dir);
+    command
+        .arg("--now")
+        .arg("-l")
+        .arg(&socket)
+        .arg("--")
+        .arg(bin())
+        .arg("serve")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut activator = Daemon::spawn(command);
+    wait_for_socket(&socket).await;
+
+    let ping = ctl(&dir, &["ctl", "ping"]);
+    assert!(
+        ping.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    activator.terminate();
+}
+
+#[tokio::test]
+async fn a_transient_accept_error_does_not_stop_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    // A small descriptor limit makes accept fail with EMFILE while many clients connect.
+    let mut command = Command::new("sh");
+    isolated(&mut command, &dir);
+    command
+        .arg("-c")
+        .arg("ulimit -n 32; exec \"$0\" serve")
+        .arg(bin());
+    let mut daemon = Daemon::spawn(command);
+    wait_for_socket(&socket(&dir)).await;
+
+    let mut raw = Vec::new();
+    for _ in 0..24 {
+        if let Ok(stream) = tokio::net::UnixStream::connect(socket(&dir)).await {
+            raw.push(stream);
+        }
+    }
+    // Descriptors run out, accepts fail, and the loop backs off instead of exiting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(raw);
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        if tokio::time::timeout(Duration::from_secs(1), Client::connect(&socket(&dir)))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(recovered, "the daemon serves again after the error");
+    daemon.terminate();
+}
+
+#[tokio::test]
 async fn logs_never_contain_message_bodies_or_passwords() {
     const BODY: &str = "canary-body-9f3a";
     const PASSWORD: &str = "canary-password-4b7c";
     let dir = tempfile::tempdir().unwrap();
     let stderr = File::create(dir.path().join("stderr.log")).unwrap();
     let mut command = daemon(&dir);
-    command.stderr(Stdio::from(stderr));
+    command.env("RUST_LOG", "debug").stderr(Stdio::from(stderr));
     let mut daemon = Daemon::spawn(command);
     wait_for_socket(&socket(&dir)).await;
 
@@ -196,16 +331,66 @@ async fn logs_never_contain_message_bodies_or_passwords() {
         Some(ServerMsg::Response { .. })
     ));
 
+    // A password-shaped frame that does not decode: its error must not echo the frame.
+    client
+        .send_value(&MalformedClientMsg::Request {
+            id: RequestId::new(3),
+            body: MalformedRequest::Answer(MalformedAnswerItem {
+                command: CommandId::generate(),
+                item: NeedsYouRef::new(HostId::LOCAL, NeedsYouId::generate()),
+                answer: MalformedAnswer::Password {
+                    secret: 7,
+                    scope: "ThisCommand",
+                },
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.next().await.unwrap(),
+        Some(ServerMsg::Response { .. })
+    ));
+
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut logged = String::new();
     for file in walk(&dir.path().join("state")) {
         logged.push_str(&std::fs::read_to_string(file).unwrap());
     }
     logged.push_str(&std::fs::read_to_string(dir.path().join("stderr.log")).unwrap());
-    assert!(logged.contains("listening"), "the daemon did log something");
+    assert!(
+        logged.contains("request"),
+        "debug logging was on and logged kinds"
+    );
     assert!(!logged.contains(BODY), "message bodies are never logged");
     assert!(!logged.contains(PASSWORD), "passwords are never logged");
     daemon.terminate();
+}
+
+/// Mirrors the wire shape of an answer whose password is not a string, so decoding it fails
+/// after the request id was read.
+#[derive(serde::Serialize)]
+enum MalformedAnswer {
+    Password { secret: u32, scope: &'static str },
+}
+
+#[derive(serde::Serialize)]
+struct MalformedAnswerItem {
+    command: CommandId,
+    item: NeedsYouRef,
+    answer: MalformedAnswer,
+}
+
+#[derive(serde::Serialize)]
+enum MalformedRequest {
+    Answer(MalformedAnswerItem),
+}
+
+#[derive(serde::Serialize)]
+enum MalformedClientMsg {
+    Request {
+        id: RequestId,
+        body: MalformedRequest,
+    },
 }
 
 /// Every file under `dir`, recursively.

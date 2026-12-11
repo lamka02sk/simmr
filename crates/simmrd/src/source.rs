@@ -80,7 +80,8 @@ pub enum SourceError {
 
 /// Serves a topic's snapshot and the deltas of changes to it.
 ///
-/// Implementations must be cheap to call and safe from several connection tasks at once.
+/// Implementations must be safe from several connection tasks at once. They may block, for
+/// example on SQLite reads: the hub calls them on blocking threads, never on an async worker.
 pub trait TopicSource: Send + Sync {
     /// The whole view of `topic` at the source's current position, or a resumed transcript.
     ///

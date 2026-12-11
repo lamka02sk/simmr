@@ -1,6 +1,7 @@
 //! The one signal that stops accepting, drains and closes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::watch;
 
@@ -9,6 +10,7 @@ use tokio::sync::watch;
 #[derive(Clone, Debug)]
 pub struct Shutdown {
     tx: Arc<watch::Sender<bool>>,
+    restart: Arc<AtomicBool>,
 }
 
 impl Shutdown {
@@ -16,7 +18,10 @@ impl Shutdown {
     #[must_use]
     pub fn new() -> Self {
         let (tx, _) = watch::channel(false);
-        Self { tx: Arc::new(tx) }
+        Self {
+            tx: Arc::new(tx),
+            restart: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Fires the signal. Later calls do nothing.
@@ -26,6 +31,19 @@ impl Shutdown {
             *value = true;
             changed
         });
+    }
+
+    /// Fires the signal and asks the process to start again afterwards. The binary then
+    /// exits with a failure, which is what makes systemd's `Restart=on-failure` restart it.
+    pub fn trigger_restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        self.trigger();
+    }
+
+    /// Whether a restart was asked for.
+    #[must_use]
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::SeqCst)
     }
 
     /// Whether it has fired.
@@ -48,10 +66,6 @@ impl Default for Shutdown {
 }
 
 /// Waits until the signal fires, for a `select!` branch.
-///
-/// # Errors
-///
-/// Never in practice: the sender lives as long as this future.
 pub async fn wait(receiver: &mut watch::Receiver<bool>) {
     let _ = receiver.wait_for(|fired| *fired).await;
 }

@@ -613,6 +613,8 @@ name = "simmrd"
 version = "0.0.0"
 dependencies = [
  "listenfd",
+ "rmp-serde",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

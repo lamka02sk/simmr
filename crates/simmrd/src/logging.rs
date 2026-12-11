@@ -25,6 +25,9 @@ const KEEP_DAYS: usize = 7;
 ///
 /// The file system's error when the log file cannot be opened.
 pub fn init(log_dir: &Path) -> std::io::Result<()> {
+    if let Err(err) = crate::paths::ensure_dir(log_dir) {
+        return Err(std::io::Error::other(err));
+    }
     prune(log_dir);
     let file = OpenOptions::new()
         .create(true)

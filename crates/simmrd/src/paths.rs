@@ -82,15 +82,32 @@ impl Paths {
     ///
     /// [`DaemonError::Path`] when a directory cannot be created.
     pub fn prepare(&self) -> Result<(), DaemonError> {
-        for dir in [&self.runtime_dir, &self.data_dir, &self.log_dir] {
+        for dir in [&self.runtime_dir, &self.data_dir] {
             ensure_dir(dir)?;
         }
-        Ok(())
+        // The socket, the lock and (when overridden) the socket's parent live here. Another
+        // user who can write it could replace the socket or the lock, so refuse it.
+        check_private(&self.runtime_dir)
     }
 }
 
+/// Refuses a directory owned by someone else or accessible to group or others.
+fn check_private(path: &Path) -> Result<(), DaemonError> {
+    use std::os::unix::fs::MetadataExt;
+    let insecure = || DaemonError::InsecureRuntimeDir(path.to_path_buf());
+    let meta = std::fs::metadata(path).map_err(|source| DaemonError::Path {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let uid = crate::role::process_uid().ok_or_else(insecure)?;
+    if meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(insecure());
+    }
+    Ok(())
+}
+
 /// Creates `path`, making it private when it did not exist.
-fn ensure_dir(path: &Path) -> Result<(), DaemonError> {
+pub(crate) fn ensure_dir(path: &Path) -> Result<(), DaemonError> {
     let existed = path.exists();
     DirBuilder::new()
         .recursive(true)
@@ -118,4 +135,38 @@ fn ensure_dir(path: &Path) -> Result<(), DaemonError> {
 /// The file system's error when the permissions cannot be set.
 pub fn secure_socket(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, Permissions::from_mode(0o600))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn a_private_runtime_directory_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths::resolve(
+            Some(dir.path().join("simmrd.sock")),
+            Some(dir.path().join("data")),
+        )
+        .unwrap();
+        paths.prepare().unwrap();
+    }
+
+    #[test]
+    fn a_runtime_directory_open_to_others_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::resolve(
+            Some(dir.path().join("simmrd.sock")),
+            Some(dir.path().join("data")),
+        )
+        .unwrap();
+        assert!(matches!(
+            paths.prepare(),
+            Err(DaemonError::InsecureRuntimeDir(_))
+        ));
+    }
 }

@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use simmr_proto::{
     BuildId, ClientMsg, ClientRole, CodecError, DaemonId, DaemonState, EndReason, ErrorCode,
-    ErrorDetail, Grant, LinkKind, Noise, PreambleError, PreambleScan, ProtoError, ProtoVersion,
-    Rejected, Reply, Request, RequestId, Resume, ServerMsg, SubId, Timestamp, Topic, VersionRange,
-    Welcome, check_major, decode_frame, encode_frame, negotiate, preamble, scan_preamble,
+    ErrorDetail, FRAME_HEADER_LEN, Grant, LinkKind, Noise, Notice, PreambleError, PreambleScan,
+    ProtoError, ProtoVersion, Rejected, Reply, Request, RequestId, Resume, Retry, ServerMsg, SubId,
+    Timestamp, Topic, VersionRange, Welcome, check_major, decode_frame, encode_frame, negotiate,
+    preamble, scan_preamble,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{
@@ -23,8 +25,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::hub;
-use crate::outbound::{Outbound, OutboundQueue, SendError};
-use crate::role;
+use crate::outbound::{Outbound, OutboundQueue, ReleaseHandle, SendError};
+use crate::role::{self, Ancestry};
 use crate::shutdown::{self, Shutdown};
 use crate::source::TopicSource;
 
@@ -34,11 +36,20 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a closing connection may take to write what is queued before it is cut.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a client has to send its preamble and `Hello`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the accept loop waits after a failed accept.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
 /// How many read bytes are buffered between frames.
 const READ_CHUNK: usize = 8 * 1024;
 
 /// How long an applied command is remembered for a retry.
 const COMMAND_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often expired commands are swept, instead of on every lookup.
+const COMMAND_PRUNE_EVERY: Duration = Duration::from_secs(60);
 
 /// How one daemon names itself to clients.
 #[derive(Clone, Debug)]
@@ -53,17 +64,23 @@ pub struct Identity {
     pub build: BuildId,
 }
 
-/// The limits of one connection.
+/// The limits of one daemon and one connection.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// How many bytes may wait for one client before its subscriptions lag.
     pub outbound_bytes: usize,
+    /// How many subscriptions one connection may hold.
+    pub max_subscriptions: usize,
+    /// How many connections the daemon serves at once.
+    pub max_connections: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             outbound_bytes: 4 * 1024 * 1024,
+            max_subscriptions: 64,
+            max_connections: 128,
         }
     }
 }
@@ -125,9 +142,8 @@ impl Server {
 
     /// Accepts connections until `shutdown` fires, then drains them and closes.
     ///
-    /// # Errors
-    ///
-    /// The listener's error when accepting fails.
+    /// A failed accept is logged and retried: a transient file descriptor shortage must not
+    /// take the daemon down.
     pub async fn run(self, shutdown: Shutdown) -> Result<(), io::Error> {
         let Server {
             listener,
@@ -154,7 +170,19 @@ impl Server {
                 _ = shutdown::wait(&mut stop) => break,
                 joined = tasks.join_next(), if !tasks.is_empty() => { let _ = joined; }
                 accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
+                    let (stream, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            warn!(error = %err, "accepting a connection failed; retrying");
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                            continue;
+                        }
+                    };
+                    while tasks.try_join_next().is_some() {}
+                    if tasks.len() >= limits.max_connections {
+                        debug!(limit = limits.max_connections, "connection limit reached; refusing a client");
+                        continue;
+                    }
                     tasks.spawn(handle_connection(stream, Arc::clone(&context)));
                 }
             }
@@ -205,13 +233,15 @@ async fn handle_connection(stream: UnixStream, context: Arc<ConnectionContext>) 
         warn!(uid = peer.uid(), "refusing a connection from another user");
         return;
     }
-    let Some(peer_pid) = peer.pid().and_then(|pid| u32::try_from(pid).ok()) else {
-        debug!("the peer has no process id");
-        return;
-    };
-    match serve(stream, &context, peer_pid).await {
+    // Classify the peer before reading anything: the client must not choose when the check
+    // runs by delaying its frames.
+    let ancestry = peer
+        .pid()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .map_or(Ancestry::Unknown, |pid| role::ancestry(pid, context.pid));
+    match serve(stream, &context, ancestry).await {
         Ok(()) => debug!("connection closed"),
-        Err(err) => debug!(error = %err, "connection ended"),
+        Err(err) => debug!(error = err.kind(), "connection ended"),
     }
 }
 
@@ -219,18 +249,23 @@ async fn handle_connection(stream: UnixStream, context: Arc<ConnectionContext>) 
 async fn serve(
     mut stream: UnixStream,
     context: &ConnectionContext,
-    peer_pid: u32,
+    ancestry: Ancestry,
 ) -> Result<(), ConnError> {
-    let (session, buffered) = handshake(&mut stream, context, peer_pid).await?;
+    let (session, buffered) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, context, ancestry))
+            .await
+            .map_err(|_| ConnError::HandshakeTimeout)??;
     debug!(role = ?session.role, proto = %session.proto, "client connected");
     let (read, write) = stream.into_split();
     let (queue, out) = OutboundQueue::new(context.limits.outbound_bytes);
-    let mut writer = tokio::spawn(write_loop(write, out, queue.clone()));
+    let mut writer = tokio::spawn(write_loop(write, out, queue.release_handle()));
     Connection {
         context,
         session,
         queue,
-        subs: HashMap::new(),
+        subs: Subscriptions::default(),
+        shutting_down: false,
+        restart: false,
     }
     .run(read, buffered, &mut writer)
     .await
@@ -240,11 +275,11 @@ async fn serve(
 async fn write_loop(
     mut write: OwnedWriteHalf,
     mut out: mpsc::Receiver<Outbound>,
-    queue: OutboundQueue,
+    release: ReleaseHandle,
 ) -> io::Result<()> {
     while let Some(queued) = out.recv().await {
         write.write_all(&queued.frame).await?;
-        queue.release(queued.frame.len());
+        release.release(queued.frame.len());
     }
     write.shutdown().await
 }
@@ -254,7 +289,7 @@ async fn write_loop(
 async fn handshake(
     stream: &mut UnixStream,
     context: &ConnectionContext,
-    peer_pid: u32,
+    ancestry: Ancestry,
 ) -> Result<(Session, Vec<u8>), ConnError> {
     let mut pre = [0u8; simmr_proto::PREAMBLE_LEN];
     stream.read_exact(&mut pre).await?;
@@ -271,7 +306,7 @@ async fn handshake(
     let Some(first) = read_msg(stream, &mut buffered).await? else {
         return Err(ConnError::Closed);
     };
-    let ClientMsg::Hello(hello) = first else {
+    let Incoming::Frame(ClientMsg::Hello(hello)) = first else {
         reject(
             stream,
             ProtoError::new(ErrorCode::BadRequest, "the first frame must be Hello"),
@@ -288,7 +323,7 @@ async fn handshake(
             return Err(ConnError::Closed);
         }
     };
-    if let Some(reason) = role::role_rejection(hello.role, &hello.auth, peer_pid, context.pid) {
+    if let Some(reason) = role::role_rejection(hello.role, &hello.auth, ancestry) {
         reject(stream, ProtoError::new(ErrorCode::Unauthorized, reason)).await?;
         return Err(ConnError::Closed);
     }
@@ -329,38 +364,96 @@ async fn reject(stream: &mut UnixStream, error: ProtoError) -> Result<(), ConnEr
     .await
 }
 
+/// The connection's subscriptions, owned so that every exit path aborts them.
+#[derive(Debug, Default)]
+struct Subscriptions {
+    tasks: HashMap<SubId, JoinHandle<()>>,
+}
+
+impl Subscriptions {
+    /// Ends one subscription and waits until its task is gone.
+    async fn end(&mut self, sub: SubId) {
+        if let Some(task) = self.tasks.remove(&sub) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Ends every subscription and waits until the tasks are gone.
+    async fn end_all(&mut self) {
+        let tasks: Vec<_> = self.tasks.drain().map(|(_, task)| task).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// Forgets subscriptions whose task has ended, so their id can be used again.
+    fn prune_finished(&mut self) {
+        self.tasks.retain(|_, task| !task.is_finished());
+    }
+}
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        for task in self.tasks.values() {
+            task.abort();
+        }
+    }
+}
+
 /// One client connection after the handshake.
 struct Connection<'a> {
     context: &'a ConnectionContext,
     session: Session,
     queue: OutboundQueue,
-    subs: HashMap<SubId, JoinHandle<()>>,
+    subs: Subscriptions,
+    shutting_down: bool,
+    restart: bool,
 }
 
 impl Connection<'_> {
     /// The frame loop: reads client frames until the client or the daemon closes, then
-    /// stops the writer.
+    /// stops the writer. Cleanup runs on every exit path.
     async fn run(
         mut self,
+        read: OwnedReadHalf,
+        buffered: Vec<u8>,
+        writer: &mut JoinHandle<io::Result<()>>,
+    ) -> Result<(), ConnError> {
+        let outcome = self.read_loop(read, buffered).await;
+        self.finish(writer).await;
+        outcome
+    }
+
+    async fn read_loop(
+        &mut self,
         mut read: OwnedReadHalf,
         mut buffered: Vec<u8>,
-        writer: &mut JoinHandle<io::Result<()>>,
     ) -> Result<(), ConnError> {
         let mut stop = self.context.shutdown.subscribe();
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown::wait(&mut stop) => break,
-                msg = read_msg(&mut read, &mut buffered) => {
-                    match msg? {
-                        Some(msg) => self.handle(msg).await?,
-                        None => break,
+                _ = shutdown::wait(&mut stop) => {
+                    self.shutting_down = true;
+                    self.restart = self.context.shutdown.restart_requested();
+                    return Ok(());
+                }
+                incoming = read_msg(&mut read, &mut buffered) => {
+                    match incoming? {
+                        Some(Incoming::Frame(msg)) => self.handle(msg).await?,
+                        Some(Incoming::UnknownRequest(id)) => {
+                            let error = ProtoError::new(ErrorCode::BadRequest, "unknown request");
+                            self.respond(id, Err(error)).await?;
+                        }
+                        Some(Incoming::Unreadable) | None => return Ok(()),
                     }
                 }
             }
         }
-        self.stop(writer).await;
-        Ok(())
     }
 
     /// Handles one client frame.
@@ -370,14 +463,11 @@ impl Connection<'_> {
                 debug!("a second Hello was ignored");
                 Ok(())
             }
-            ClientMsg::Ping { nonce } => self.send(ServerMsg::Pong { nonce }, None).await,
+            ClientMsg::Ping { nonce } => self.send(ServerMsg::Pong { nonce }).await,
             ClientMsg::Request { id, body } => self.request(id, body).await,
             ClientMsg::Subscribe { sub, topic, resume } => self.subscribe(sub, topic, resume).await,
             ClientMsg::Unsubscribe { sub } => {
-                if let Some(task) = self.subs.remove(&sub) {
-                    task.abort();
-                    let _ = task.await;
-                }
+                self.subs.end(sub).await;
                 Ok(())
             }
         }
@@ -402,30 +492,33 @@ impl Connection<'_> {
             }
             return self.respond(id, Err(error)).await;
         }
-        if let Some(command) = request.command()
-            && let Some(reply) = self.context.commands.reply(command)
-        {
-            debug!(
-                request = request.kind(),
-                "a repeated command got its recorded reply"
-            );
-            return self.respond(id, Ok(reply)).await;
+        match self.context.commands.begin(&request) {
+            Ok(Some(reply)) => {
+                debug!(
+                    request = request.kind(),
+                    "a repeated command got its recorded reply"
+                );
+                return self.respond(id, Ok(reply)).await;
+            }
+            Ok(None) => {}
+            Err(error) => return self.respond(id, Err(error)).await,
         }
-        let shuts_down = matches!(request, Request::Shutdown(_));
-        debug!(request = request.kind(), "request");
-        let result = if shuts_down {
-            Ok(Reply::Done)
+        let (result, restart) = if let Request::Shutdown(shutdown) = &request {
+            (Ok(Reply::Done), Some(shutdown.restart))
         } else {
-            self.context.router.route(&request)
+            (self.context.router.route(&request), None)
         };
-        if let Ok(reply) = &result
-            && let Some(command) = request.command()
-        {
-            self.context.commands.record(command, reply);
-        }
+        debug!(request = request.kind(), "request");
+        self.context.commands.finish(&request, &result);
         self.respond(id, result).await?;
-        if shuts_down {
-            self.context.shutdown.trigger();
+        if let Some(restart) = restart {
+            self.shutting_down = true;
+            self.restart = restart;
+            if restart {
+                self.context.shutdown.trigger_restart();
+            } else {
+                self.context.shutdown.trigger();
+            }
         }
         Ok(())
     }
@@ -436,37 +529,38 @@ impl Connection<'_> {
         id: RequestId,
         result: Result<Reply, ProtoError>,
     ) -> Result<(), ConnError> {
-        self.send(ServerMsg::Response { id, result }, None).await
+        self.send(ServerMsg::Response { id, result }).await
     }
 
-    /// Starts one subscription, or ends it with the reason it cannot run.
+    /// Starts one subscription, replacing an ended one with the same id, or ends it with the
+    /// reason it cannot run.
     async fn subscribe(
         &mut self,
         sub: SubId,
         topic: Topic,
         resume: Option<Resume>,
     ) -> Result<(), ConnError> {
-        if self.subs.contains_key(&sub) {
-            debug!(sub = sub.get(), "a subscription id was reused");
+        self.subs.prune_finished();
+        if self.subs.tasks.contains_key(&sub) {
+            // The client asked again for an id that is still live: replace it, so a client
+            // that resubscribes after lagging always gets a fresh snapshot.
+            self.subs.end(sub).await;
+        }
+        if self.subs.tasks.len() >= self.context.limits.max_subscriptions {
+            debug!(sub = sub.get(), "subscription limit reached");
             return self
-                .send(
-                    ServerMsg::SubscriptionEnded {
-                        sub,
-                        reason: EndReason::Closed,
-                    },
-                    Some(sub),
-                )
+                .send(ServerMsg::SubscriptionEnded {
+                    sub,
+                    reason: EndReason::Forbidden,
+                })
                 .await;
         }
         if !topic_allowed(self.session.role) {
             return self
-                .send(
-                    ServerMsg::SubscriptionEnded {
-                        sub,
-                        reason: EndReason::Forbidden,
-                    },
-                    Some(sub),
-                )
+                .send(ServerMsg::SubscriptionEnded {
+                    sub,
+                    reason: EndReason::Forbidden,
+                })
                 .await;
         }
         match hub::spawn(
@@ -475,43 +569,40 @@ impl Connection<'_> {
             sub,
             topic,
             resume,
-        ) {
+        )
+        .await
+        {
             Ok(task) => {
-                self.subs.insert(sub, task);
+                self.subs.tasks.insert(sub, task);
                 Ok(())
             }
             Err(reason) => {
-                self.send(ServerMsg::SubscriptionEnded { sub, reason }, Some(sub))
+                self.send(ServerMsg::SubscriptionEnded { sub, reason })
                     .await
             }
         }
     }
 
     /// Queues a frame. The writer drains the queue, so this waits, never deadlocks.
-    async fn send(&mut self, msg: ServerMsg, sub: Option<SubId>) -> Result<(), ConnError> {
-        self.queue.send(msg, sub).await?;
+    async fn send(&mut self, msg: ServerMsg) -> Result<(), ConnError> {
+        self.queue.send(msg, None).await?;
         Ok(())
     }
 
-    /// Ends the connection cleanly: tells the client, stops the subscriptions, and gives
-    /// the writer a moment to flush before it is cut.
-    async fn stop(self, writer: &mut JoinHandle<io::Result<()>>) {
-        let Self {
-            queue, mut subs, ..
-        } = self;
-        let notice = queue.send(
-            ServerMsg::Notice(simmr_proto::Notice::ShuttingDown { restart: false }),
-            None,
-        );
-        let _ = tokio::time::timeout(WRITE_TIMEOUT, notice).await;
-        let tasks: Vec<_> = subs.drain().map(|(_, task)| task).collect();
-        for task in &tasks {
-            task.abort();
+    /// Ends the connection cleanly: when the daemon is stopping it tells the client, stops
+    /// the subscriptions, and gives the writer a moment to flush before cutting it.
+    async fn finish(mut self, writer: &mut JoinHandle<io::Result<()>>) {
+        if self.shutting_down {
+            let notice = self.queue.send(
+                ServerMsg::Notice(Notice::ShuttingDown {
+                    restart: self.restart,
+                }),
+                None,
+            );
+            let _ = tokio::time::timeout(WRITE_TIMEOUT, notice).await;
         }
-        for task in tasks {
-            let _ = task.await;
-        }
-        drop(queue);
+        self.subs.end_all().await;
+        drop(self.queue);
         if tokio::time::timeout(WRITE_TIMEOUT, &mut *writer)
             .await
             .is_err()
@@ -530,32 +621,148 @@ fn topic_allowed(role: ClientRole) -> bool {
     )
 }
 
-/// Remembers applied commands, so a client that retries after a dropped link gets the same
-/// reply instead of the command running twice.
+/// The identity of a command attempt: its id and a fingerprint of what it asked for, so the
+/// same id used for a different request is a conflict, not a stale reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CommandKey {
+    command: simmr_proto::CommandId,
+    fingerprint: u64,
+}
+
+/// What the log knows about a command.
+enum CommandEntry {
+    /// A request is handling it right now.
+    InFlight,
+    /// It finished with this reply.
+    Applied(Reply),
+}
+
+/// Remembers commands, so a client that retries after a dropped link gets the same reply
+/// instead of the command running twice.
 struct CommandLog {
     ttl: Duration,
-    entries: Mutex<HashMap<simmr_proto::CommandId, (Instant, Reply)>>,
+    state: Mutex<CommandState>,
+}
+
+struct CommandState {
+    entries: HashMap<CommandKey, (Instant, CommandEntry)>,
+    last_prune: Instant,
 }
 
 impl CommandLog {
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(CommandState {
+                entries: HashMap::new(),
+                last_prune: Instant::now(),
+            }),
         }
     }
 
-    fn reply(&self, command: simmr_proto::CommandId) -> Option<Reply> {
-        let mut entries = self.entries.lock().ok()?;
+    /// Marks a command as running, or returns a recorded reply, or a conflict.
+    fn begin(&self, request: &Request) -> Result<Option<Reply>, ProtoError> {
+        let Some(key) = CommandKey::of(request)? else {
+            return Ok(None);
+        };
+        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        state.prune(self.ttl);
         let now = Instant::now();
-        entries.retain(|_, (at, _)| now.duration_since(*at) < self.ttl);
-        entries.get(&command).map(|(_, reply)| reply.clone())
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|(at, _)| now.duration_since(*at) >= self.ttl)
+        {
+            state.entries.remove(&key);
+        }
+        match state.entries.get(&key) {
+            Some((_, CommandEntry::Applied(reply))) => Ok(Some(reply.clone())),
+            Some((_, CommandEntry::InFlight)) => Err(ProtoError::new(
+                ErrorCode::Conflict,
+                "the command is still running",
+            )
+            .with_retry(Retry::After { ms: 100 })),
+            None => {
+                if state
+                    .entries
+                    .keys()
+                    .any(|entry| entry.command == key.command)
+                {
+                    return Err(ProtoError::new(
+                        ErrorCode::Conflict,
+                        "the command id was used for a different request",
+                    ));
+                }
+                state.entries.insert(key, (now, CommandEntry::InFlight));
+                Ok(None)
+            }
+        }
     }
 
-    fn record(&self, command: simmr_proto::CommandId, reply: &Reply) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(command, (Instant::now(), reply.clone()));
+    /// Records the reply of a finished command, or forgets it after an error so a retry may
+    /// run again.
+    fn finish(&self, request: &Request, result: &Result<Reply, ProtoError>) {
+        let Ok(Some(key)) = CommandKey::of(request) else {
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        match result {
+            Ok(reply) => {
+                state
+                    .entries
+                    .insert(key, (Instant::now(), CommandEntry::Applied(reply.clone())));
+            }
+            Err(_) => {
+                state.entries.remove(&key);
+            }
         }
+    }
+}
+
+impl CommandKey {
+    /// The key of a request that changes something, `None` for a read.
+    fn of(request: &Request) -> Result<Option<Self>, ProtoError> {
+        let Some(command) = request.command() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            command,
+            fingerprint: fingerprint(request)?,
+        }))
+    }
+}
+
+/// A stable-in-one-process hash of a request, including a password but keeping no copy of
+/// it: the encoded frame is hashed and then zeroed.
+fn fingerprint(request: &Request) -> Result<u64, ProtoError> {
+    use std::hash::{Hash, Hasher};
+    let mut frame = Vec::new();
+    encode_frame(request, &mut frame)
+        .map_err(|_| ProtoError::new(ErrorCode::BadRequest, "the request cannot be encoded"))?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    request.kind().hash(&mut hasher);
+    frame.hash(&mut hasher);
+    frame.fill(0);
+    Ok(hasher.finish())
+}
+
+/// The error of a poisoned command log: refuse the request rather than run it twice.
+fn poisoned() -> ProtoError {
+    ProtoError::new(ErrorCode::Internal, "the command log is unavailable")
+}
+
+impl CommandState {
+    /// Drops commands older than `ttl`, at most every [`COMMAND_PRUNE_EVERY`].
+    fn prune(&mut self, ttl: Duration) {
+        let now = Instant::now();
+        if now.duration_since(self.last_prune) < COMMAND_PRUNE_EVERY {
+            return;
+        }
+        self.entries
+            .retain(|_, (at, _)| now.duration_since(*at) < ttl);
+        self.last_prune = now;
     }
 }
 
@@ -567,18 +774,61 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Reads one `ClientMsg` from `stream`, buffering until a whole frame is there.
+/// What one read produced.
+enum Incoming {
+    /// A whole, decodable client frame.
+    Frame(ClientMsg),
+    /// A request whose body this build cannot read; it is answered by its id.
+    UnknownRequest(RequestId),
+    /// A frame that is not a request and cannot be read; the connection ends.
+    Unreadable,
+}
+
+/// A request envelope that reads the id even when the body holds a variant or a shape this
+/// build does not know.
+#[derive(Deserialize)]
+enum LenientClientMsg {
+    Request {
+        id: RequestId,
+        #[serde(rename = "body", default)]
+        _body: serde::de::IgnoredAny,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// Reads one client frame from `stream`, buffering until a whole frame is there.
+///
+/// A frame that decodes as a request but whose body this build cannot read becomes
+/// [`Incoming::UnknownRequest`], so the client gets a typed error instead of a dropped
+/// connection. Framing errors end the connection.
 async fn read_msg<R: AsyncRead + Unpin>(
     stream: &mut R,
     buf: &mut Vec<u8>,
-) -> Result<Option<ClientMsg>, ConnError> {
+) -> Result<Option<Incoming>, ConnError> {
     loop {
-        if let Some(decoded) = decode_frame::<ClientMsg>(buf)? {
-            // A frame from a role that can send a secret may hold one; do not leave a copy
-            // in the buffer after it is decoded.
-            buf[..decoded.consumed].fill(0);
-            buf.drain(..decoded.consumed);
-            return Ok(Some(decoded.msg));
+        match decode_frame::<ClientMsg>(buf) {
+            Ok(Some(decoded)) => {
+                // A frame from a role that can send a secret may hold one; do not leave a
+                // copy in the buffer after it is decoded.
+                buf[..decoded.consumed].fill(0);
+                buf.drain(..decoded.consumed);
+                return Ok(Some(Incoming::Frame(decoded.msg)));
+            }
+            Ok(None) => {}
+            Err(CodecError::Decode(_)) => {
+                let payload = frame_payload(buf).ok_or(ConnError::ShortFrame)?.to_vec();
+                let lenient = rmp_serde::from_slice::<LenientClientMsg>(&payload);
+                // The whole frame is here, so it can be dropped and the stream continues.
+                let consumed = FRAME_HEADER_LEN + payload.len();
+                buf[..consumed].fill(0);
+                buf.drain(..consumed);
+                return Ok(Some(match lenient {
+                    Ok(LenientClientMsg::Request { id, .. }) => Incoming::UnknownRequest(id),
+                    _ => Incoming::Unreadable,
+                }));
+            }
+            Err(err) => return Err(err.into()),
         }
         let mut chunk = [0u8; READ_CHUNK];
         let read = stream.read(&mut chunk).await?;
@@ -587,6 +837,16 @@ async fn read_msg<R: AsyncRead + Unpin>(
         }
         buf.extend_from_slice(&chunk[..read]);
     }
+}
+
+/// The payload of the frame at the front of `buf`, when it is complete.
+fn frame_payload(buf: &[u8]) -> Option<&[u8]> {
+    let header = buf.get(..FRAME_HEADER_LEN)?;
+    let len = usize::try_from(u32::from_be_bytes([
+        header[0], header[1], header[2], header[3],
+    ]))
+    .ok()?;
+    buf.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN + len)
 }
 
 /// Writes one `ServerMsg` as a frame.
@@ -615,10 +875,71 @@ enum ConnError {
     /// The preamble was too short, which cannot happen after `read_exact`.
     #[error("incomplete preamble")]
     ShortPreamble,
+    /// A frame's header announced a payload that is not all there, which cannot happen after
+    /// a decode error.
+    #[error("incomplete frame")]
+    ShortFrame,
+    /// The client did not finish the handshake in time.
+    #[error("the handshake timed out")]
+    HandshakeTimeout,
     /// The other side closed the connection.
     #[error("the connection is closed")]
     Closed,
     /// The outbound queue refused a frame.
     #[error(transparent)]
     Outbound(#[from] SendError),
+}
+
+impl ConnError {
+    /// The kind of failure, for logs: never the message, which a decoder error could fill
+    /// with frame content.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Codec(_) => "codec",
+            Self::Preamble(_) | Self::ShortPreamble => "preamble",
+            Self::ShortFrame => "short frame",
+            Self::HandshakeTimeout => "handshake timeout",
+            Self::Closed => "closed",
+            Self::Outbound(_) => "outbound",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use simmr_proto::{ChatId, CommandId, Target};
+
+    use super::*;
+
+    fn compact(command: CommandId, chat: ChatId) -> Request {
+        Request::Compact(simmr_proto::Compact {
+            command,
+            target: Target::Chat(chat),
+        })
+    }
+
+    #[test]
+    fn a_repeated_command_gets_its_reply_and_a_reused_id_conflicts() {
+        let log = CommandLog::new(COMMAND_TTL);
+        let command = CommandId::generate();
+        let request = compact(command, ChatId::generate());
+        assert_eq!(log.begin(&request).unwrap(), None);
+        // The same command while it runs is a conflict, not a second run.
+        assert_eq!(log.begin(&request).unwrap_err().code, ErrorCode::Conflict);
+        log.finish(&request, &Ok(Reply::Done));
+        assert_eq!(log.begin(&request).unwrap(), Some(Reply::Done));
+        // The same id for a different body is a conflict, not the old reply.
+        let other = compact(command, ChatId::generate());
+        assert_eq!(log.begin(&other).unwrap_err().code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn a_failed_command_may_run_again() {
+        let log = CommandLog::new(COMMAND_TTL);
+        let request = compact(CommandId::generate(), ChatId::generate());
+        assert_eq!(log.begin(&request).unwrap(), None);
+        log.finish(&request, &Err(ProtoError::new(ErrorCode::Busy, "busy")));
+        assert_eq!(log.begin(&request).unwrap(), None);
+    }
 }

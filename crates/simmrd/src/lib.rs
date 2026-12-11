@@ -23,6 +23,12 @@
 //!
 //! Logs are structured and never carry message bodies, answers or secrets: only ids, kinds
 //! and counts. The default level is `info`; `RUST_LOG` filters it.
+//!
+//! # What the engine must keep out of agent environments
+//!
+//! The daemon's own environment holds `NOTIFY_SOCKET`, `WATCHDOG_*` and `LISTEN_*` while it
+//! runs under systemd. Agents started by the engine must not inherit them, or a child could
+//! pose as the daemon to systemd or read the activation socket.
 
 #![warn(missing_docs)]
 
@@ -52,9 +58,12 @@ use cli::{Cli, Command};
 /// # Errors
 ///
 /// [`RunError`] from the daemon or the debug client.
-pub async fn run(cli: Cli) -> Result<(), RunError> {
+pub async fn run(
+    cli: Cli,
+    activation: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), RunError> {
     match cli.command {
-        Command::Serve(options) => daemon::serve(options, cli.socket).await?,
+        Command::Serve(options) => daemon::serve(options, cli.socket, activation).await?,
         Command::Ctl(command) => client::run(command, cli.socket).await?,
         Command::Version | Command::Help => {}
     }

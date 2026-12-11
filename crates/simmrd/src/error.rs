@@ -38,6 +38,15 @@ pub enum DaemonError {
     /// The log could not be set up.
     #[error("cannot set up logging in {0}")]
     Logging(PathBuf),
+    /// The runtime directory is readable by someone other than its owner.
+    #[error("the runtime directory {0} must be owned by this user and private to it")]
+    InsecureRuntimeDir(PathBuf),
+    /// The process could not be confined.
+    #[error("cannot confine the daemon process")]
+    Process(#[source] std::io::Error),
+    /// A restart was asked for: exit with a failure so the service manager starts it again.
+    #[error("restart requested")]
+    RestartRequested,
 }
 
 /// Something went wrong in `ctl`.

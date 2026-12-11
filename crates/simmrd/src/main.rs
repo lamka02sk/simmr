@@ -23,6 +23,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
+            // `listenfd` removes its variables from the environment, which edition 2024
+            // only allows before any thread exists: take the socket now, run later.
+            let activation = match &cli.command {
+                Command::Serve(_) => {
+                    simmrd::daemon::take_activation(&mut listenfd::ListenFd::from_env())
+                }
+                _ => None,
+            };
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -33,7 +41,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match runtime.block_on(simmrd::run(cli)) {
+            match runtime.block_on(simmrd::run(cli, activation)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("simmrd: {err}");

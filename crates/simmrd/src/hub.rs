@@ -1,9 +1,16 @@
 //! One subscription's task: send the snapshot, then deltas, and end when it cannot keep up.
 //!
 //! The change stream is opened before the snapshot is read. A change that lands in between
-//! is queued, and then skipped by its position because the snapshot already holds it. That
-//! is the whole ordering guarantee: snapshot at a position, then every later change, with
-//! no gap and no duplicate.
+//! is queued, and then skipped by its position because the snapshot already holds it. After
+//! the snapshot, every change is forwarded in order.
+//!
+//! **What the ordering guarantee is.** The client gets exactly one snapshot at position P,
+//! then every change after P, in order, with `seq` increasing by one. Some deltas may repeat
+//! a row another delta already carried, because a store delta can reflect a later position
+//! than its own commit; topic deltas are whole replacements, so applying one twice is
+//! harmless. What cannot happen is a missing change.
+//!
+//! Source calls may block (SQLite reads), so they run on blocking threads.
 
 use std::sync::Arc;
 
@@ -12,16 +19,18 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::outbound::OutboundQueue;
-use crate::source::{SourceError, TopicSource};
+use crate::outbound::{OutboundQueue, SendError};
+use crate::source::{SourceError, SourceEvent, TopicSource};
 
 /// Starts the task that sends `sub`'s snapshot and then its deltas.
 ///
+/// The snapshot is charged against the connection's byte budget before it is queued; a
+/// client that cannot take it is ended as lagging instead of growing the queue.
+///
 /// # Errors
 ///
-/// [`EndReason`] when the subscription cannot start: the topic does not exist, its query is
-/// not available, or the role may not read it.
-pub fn spawn(
+/// [`EndReason`] when the subscription cannot start.
+pub async fn spawn(
     source: Arc<dyn TopicSource>,
     queue: OutboundQueue,
     sub: SubId,
@@ -29,43 +38,45 @@ pub fn spawn(
     resume: Option<Resume>,
 ) -> Result<JoinHandle<()>, EndReason> {
     let mut events = source.subscribe();
-    let snapshot = match source.snapshot(&topic, resume) {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            warn!(sub = sub.get(), topic = ?topic, error = %err, "cannot take the snapshot");
-            return Err(end_reason(&err));
-        }
+    let snapshot_source = Arc::clone(&source);
+    let snapshot_topic = topic.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        snapshot_source.snapshot(&snapshot_topic, resume)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(err)) => return Err(report(sub, &err)),
+        Err(_) => return Err(EndReason::Closed),
     };
+    let snapshot_pos = snapshot.as_of;
+    if let Err(err) = queue.try_send(
+        ServerMsg::Snapshot {
+            sub,
+            seq: 0,
+            as_of: snapshot.as_of,
+            body: Box::new(snapshot.body),
+        },
+        Some(sub),
+    ) {
+        return Err(match err {
+            SendError::Full => EndReason::Lagging,
+            SendError::Closed | SendError::Encode(_) => EndReason::Closed,
+        });
+    }
+
     Ok(tokio::spawn(async move {
-        let snapshot_pos = snapshot.as_of;
         let mut started = false;
-        if queue
-            .send(
-                ServerMsg::Snapshot {
-                    sub,
-                    seq: 0,
-                    as_of: snapshot.as_of,
-                    body: Box::new(snapshot.body),
-                },
-                Some(sub),
-            )
-            .await
-            .is_err()
-        {
-            return;
-        }
         let mut seq = 0u64;
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    // Changes already in the snapshot are skipped. After the first delta
-                    // every change is forwarded: a store delta may reflect a later
-                    // position than its commit, and skipping by position then would lose
-                    // rows that no earlier delta carried.
+                    // Changes already in the snapshot are skipped.
                     if !started && event.as_of() <= snapshot_pos {
                         continue;
                     }
-                    match source.deltas(&topic, &event) {
+                    let deltas = deltas_of(Arc::clone(&source), topic.clone(), event).await;
+                    match deltas {
                         Ok(deltas) => {
                             for delta in deltas {
                                 let next = seq + 1;
@@ -98,15 +109,9 @@ pub fn spawn(
                             }
                         }
                         Err(err) => {
-                            warn!(sub = sub.get(), error = %err, "cannot read the deltas");
+                            let reason = report(sub, &err);
                             let _ = queue
-                                .send(
-                                    ServerMsg::SubscriptionEnded {
-                                        sub,
-                                        reason: end_reason(&err),
-                                    },
-                                    Some(sub),
-                                )
+                                .send(ServerMsg::SubscriptionEnded { sub, reason }, Some(sub))
                                 .await;
                             return;
                         }
@@ -134,14 +139,34 @@ pub fn spawn(
     }))
 }
 
-/// The reason a source error ends a subscription with. `EndReason` has no "error" case, so
-/// an unavailable query reads as `NotFound` and anything else as `Closed`; the log line has
-/// the real error.
-fn end_reason(err: &SourceError) -> EndReason {
+/// Reads one change's deltas on a blocking thread.
+async fn deltas_of(
+    source: Arc<dyn TopicSource>,
+    topic: Topic,
+    event: SourceEvent,
+) -> Result<Vec<crate::source::Delta>, SourceError> {
+    match tokio::task::spawn_blocking(move || source.deltas(&topic, &event)).await {
+        Ok(result) => result,
+        Err(_) => Err(SourceError::Poisoned),
+    }
+}
+
+/// Reports a source error and says how the subscription ends.
+///
+/// [`EndReason`] has no "unavailable" case, so a store failure ends as `Closed`; the incident
+/// id in the log is the only handle on it, and clients should back off before resubscribing.
+fn report(sub: SubId, err: &SourceError) -> EndReason {
     match err {
         SourceError::Store(
             simmr_store::StoreError::TopicNotStored(_) | simmr_store::StoreError::NotImplemented(_),
-        ) => EndReason::NotFound,
-        SourceError::Store(_) | SourceError::Poisoned => EndReason::Closed,
+        ) => {
+            debug!(sub = sub.get(), error = %err, "the topic is not available");
+            EndReason::NotFound
+        }
+        SourceError::Store(_) | SourceError::Poisoned => {
+            let incident = uuid::Uuid::now_v7();
+            warn!(sub = sub.get(), incident = %incident, error = %err, "subscription ended after a source error");
+            EndReason::Closed
+        }
     }
 }

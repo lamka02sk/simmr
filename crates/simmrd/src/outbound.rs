@@ -23,7 +23,7 @@ pub struct Outbound {
     pub sub: Option<SubId>,
 }
 
-/// Why a delta could not be queued.
+/// Why a frame could not be queued.
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
     /// The queue or the byte budget is full; the subscription should end.
@@ -35,6 +35,21 @@ pub enum SendError {
     /// The frame could not be encoded.
     #[error(transparent)]
     Encode(#[from] CodecError),
+}
+
+/// The writer's half of the byte accounting: it gives back the bytes of a frame once the
+/// socket has taken them. It holds no sender, so dropping the last [`OutboundQueue`] closes
+/// the channel even while the writer is alive.
+#[derive(Clone, Debug)]
+pub struct ReleaseHandle {
+    queued: Arc<AtomicUsize>,
+}
+
+impl ReleaseHandle {
+    /// Returns the bytes of a written frame to the budget.
+    pub fn release(&self, bytes: usize) {
+        self.queued.fetch_sub(bytes, Ordering::AcqRel);
+    }
 }
 
 /// A cloneable handle to one connection's outbound queue.
@@ -58,6 +73,14 @@ impl OutboundQueue {
             },
             rx,
         )
+    }
+
+    /// The writer's release handle.
+    #[must_use]
+    pub fn release_handle(&self) -> ReleaseHandle {
+        ReleaseHandle {
+            queued: Arc::clone(&self.queued),
+        }
     }
 
     /// Encodes `msg` and waits for room in the queue. Use it for replies and for notices,
@@ -112,17 +135,6 @@ impl OutboundQueue {
                 Err(SendError::Closed)
             }
         }
-    }
-
-    /// Returns the bytes of a frame that has been written to the socket.
-    pub fn release(&self, bytes: usize) {
-        self.queued.fetch_sub(bytes, Ordering::AcqRel);
-    }
-
-    /// The byte budget.
-    #[must_use]
-    pub fn limit(&self) -> usize {
-        self.limit
     }
 }
 
