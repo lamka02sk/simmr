@@ -8,20 +8,18 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::fmt::Write as _;
 
 use rusqlite::OptionalExtension;
-use simmr_proto::{
-    CommandId, HostId, JournalPos, Reply, Resume, Timestamp, Topic, TopicSnapshot, TranscriptPage,
-    TranscriptWindow,
-};
+use simmr_proto::{CommandId, HostId, JournalPos, Reply, Timestamp};
 use uuid::Uuid;
 
-use crate::envelope::{Appended, AppliedCommand, Change, Commit, Deltas, StoredEvent};
+use crate::envelope::{Appended, AppliedCommand, Commit, StoredEvent};
 use crate::error::StoreError;
 use crate::journal::{self, Outcome};
 use crate::migrate::{JOURNAL_MIGRATIONS, Migration, migrate};
 use crate::projection::{self, ProjectionDump};
+use crate::read::Reader;
 
 /// How long a connection waits for a lock before failing.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many events a rebuild replays per transaction.
 pub const REBUILD_BATCH: u32 = 10_000;
@@ -114,10 +112,10 @@ impl Store {
     ///
     /// - [`StoreError::SeqConflict`], [`StoreError::EventIdReused`] and
     ///   [`StoreError::WrongAggregate`] from the checks above;
-    ///   [`StoreError::NeedsYouNotOpen`] from a second answer.
+    ///   [`StoreError::NeedsYouNotOpen`] or [`StoreError::NeedsYouUnknown`] from a second
+    ///   answer or a void of an item that was never raised.
     /// - [`StoreError::CommandReused`] and [`StoreError::UnrecordableReply`] for the
     ///   applied command.
-    /// - [`StoreError::NotImplemented`] for events whose projector is not written yet.
     /// - [`StoreError::Sqlite`] and encoding errors.
     pub fn append(&mut self, commit: &Commit) -> Result<Appended, StoreError> {
         let tx = self
@@ -281,130 +279,6 @@ impl Store {
     }
 }
 
-/// A read-only connection: snapshots, deltas, transcript pages and journal reads.
-///
-/// The daemon keeps a few, one per blocking thread. Each read runs in its own read
-/// transaction, so the rows it returns and the journal position it reports are from the
-/// same commit.
-pub struct Reader {
-    conn: Connection,
-}
-
-impl std::fmt::Debug for Reader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Reader").finish_non_exhaustive()
-    }
-}
-
-/// A topic's whole view and the journal position it reflects.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Snapshot {
-    /// The last journal position the view includes; the subscription's `as_of`.
-    pub as_of: JournalPos,
-    /// The view.
-    pub body: TopicSnapshot,
-}
-
-impl Reader {
-    /// Opens a read-only connection to `simmr.db` at `path`.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Sqlite`] if the file cannot be opened.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        Self::from_connection(Connection::open_with_flags(path, flags)?)
-    }
-
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "query_only", true)?;
-        Ok(Self { conn })
-    }
-
-    /// The journal's last position, or 0 when it is empty.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Sqlite`] if the journal cannot be read.
-    pub fn last_pos(&self) -> Result<JournalPos, StoreError> {
-        journal::last_pos(&self.conn)
-    }
-
-    /// Up to `limit` journal events after `after`, in order and upcast to current schemas.
-    ///
-    /// Serves a host's journal stream to home (from its last mirrored position) and any
-    /// consumer that catches up on events.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Sqlite`], or a decoding error for a row this build cannot read.
-    pub fn events_after(
-        &self,
-        after: JournalPos,
-        limit: u32,
-    ) -> Result<Vec<StoredEvent>, StoreError> {
-        journal::read_after(&self.conn, after, limit)
-    }
-
-    /// The whole view of a topic, as the subscription's first message.
-    ///
-    /// With `resume`, a transcript resubscription after a reconnect gets only the items
-    /// after the one named, instead of the newest `tail`; other topics ignore it and send
-    /// their whole view. A transcript snapshot holds completed items only; the hub adds the
-    /// items still streaming from its live buffer. The rows and `as_of` come from one read
-    /// transaction.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::TopicNotStored`] for [`Topic::Agents`], which comes from probing, and
-    /// [`StoreError::NotImplemented`] until the queries are written.
-    pub fn snapshot(&self, topic: &Topic, _resume: Option<Resume>) -> Result<Snapshot, StoreError> {
-        match topic {
-            Topic::Agents => Err(StoreError::TopicNotStored(topic.clone())),
-            Topic::Sidebar | Topic::Chat(_) | Topic::Transcript { .. } => {
-                Err(StoreError::NotImplemented("topic snapshots"))
-            }
-        }
-    }
-
-    /// The deltas a subscriber to `topic` gets for the changes of one commit, in order,
-    /// each carrying the whole new row, with the journal position those rows reflect.
-    /// Changes that do not touch the topic yield nothing.
-    ///
-    /// Call it after the commit that produced `changes`. The rows and `as_of` are read in
-    /// one read transaction, so a delta never carries a row newer than the position it
-    /// reports. Streaming text deltas are not from the store.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::TopicNotStored`] for [`Topic::Agents`], and
-    /// [`StoreError::NotImplemented`] until the queries are written.
-    pub fn deltas(&self, topic: &Topic, _changes: &[Change]) -> Result<Deltas, StoreError> {
-        match topic {
-            Topic::Agents => Err(StoreError::TopicNotStored(topic.clone())),
-            Topic::Sidebar | Topic::Chat(_) | Topic::Transcript { .. } => {
-                Err(StoreError::NotImplemented("topic deltas"))
-            }
-        }
-    }
-
-    /// A page of completed transcript items before `window.before` (or the newest), oldest
-    /// first, with whether older ones exist. Needs-you items carry their current state.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotImplemented`] until the query is written.
-    pub fn transcript_page(
-        &self,
-        _window: &TranscriptWindow,
-    ) -> Result<TranscriptPage, StoreError> {
-        Err(StoreError::NotImplemented("transcript pages"))
-    }
-}
-
 /// Records an applied command in the commit's transaction.
 fn record_applied(conn: &Connection, applied: &AppliedCommand) -> Result<(), StoreError> {
     let kind = match &applied.reply {
@@ -562,45 +436,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn readers_see_the_journal_and_refuse_to_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("simmr.db")).unwrap();
-        let reader = store.reader().unwrap();
-        assert_eq!(reader.last_pos().unwrap(), JournalPos::new(0));
-        assert!(
-            reader
-                .events_after(JournalPos::new(0), 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(reader.conn.execute("DELETE FROM journal", []).is_err());
-
-        let memory = Store::open_in_memory().unwrap();
-        let reader = memory.reader().unwrap();
-        assert_eq!(reader.last_pos().unwrap(), JournalPos::new(0));
-    }
-
-    #[test]
-    fn queries_not_written_yet_say_so() {
-        let store = Store::open_in_memory().unwrap();
-        let reader = store.reader().unwrap();
-        assert!(matches!(
-            reader.snapshot(&Topic::Agents, None),
-            Err(StoreError::TopicNotStored(Topic::Agents))
-        ));
-        assert!(matches!(
-            reader.snapshot(&Topic::Sidebar, None),
-            Err(StoreError::NotImplemented(_))
-        ));
-        assert!(matches!(
-            reader.deltas(&Topic::Sidebar, &[]),
-            Err(StoreError::NotImplemented(_))
-        ));
-    }
-
-    /// A `session.limits_observed` event, which no projection reads, so it goes through the
-    /// whole append path before the projectors exist.
     fn limits(session: SessionId, seq: u32) -> NewEvent {
         NewEvent {
             event_id: EventId::generate(),
@@ -633,13 +468,38 @@ mod tests {
     #[test]
     fn a_failed_commit_leaves_nothing_behind() {
         let mut store = Store::open_in_memory().unwrap();
-        let events = sample::chat_sequence();
+        let session = SessionId::generate();
+        let unknown = simmr_proto::NeedsYouId::generate();
+        let bad = NewEvent {
+            event_id: EventId::generate(),
+            at: Timestamp::new(2),
+            aggregate: Aggregate::NeedsYou(unknown),
+            agg_seq: AggSeq::new(1),
+            actor: Actor::Engine,
+            cause: None,
+            event: crate::payload::NeedsYouAnswered {
+                by: simmr_proto::Answerer::Desktop,
+                answer: simmr_proto::RecordedAnswer::Permission(
+                    simmr_proto::PermissionDecision::AllowOnce,
+                ),
+            }
+            .into(),
+        };
         assert!(matches!(
-            store.append(&commit(events)),
-            Err(StoreError::NotImplemented(_))
+            store.append(&commit(vec![limits(session, 1), bad])),
+            Err(StoreError::NeedsYouUnknown(item)) if item.id == unknown
         ));
         let reader = store.reader().unwrap();
         assert_eq!(reader.last_pos().unwrap(), JournalPos::new(0));
+        assert!(
+            store
+                .dump_projections()
+                .unwrap()
+                .tables
+                .values()
+                .all(Vec::is_empty),
+            "nothing was projected"
+        );
     }
 
     #[test]
@@ -758,5 +618,48 @@ mod tests {
             reader.events_after(JournalPos::new(0), 100).unwrap().len(),
             7
         );
+    }
+
+    /// Simulates a projection version change by putting an older version in `meta`:
+    /// the projection SQL is a compile-time constant, so the version cannot be changed
+    /// from a test.
+    #[test]
+    fn a_projection_version_change_rebuilds_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("simmr.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            for chunk in sample::chat_sequence().chunks(3) {
+                store
+                    .append(&Commit {
+                        events: chunk.to_vec(),
+                        applied: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let live = {
+            let store = Store::open(&path).unwrap();
+            store.dump_projections().unwrap()
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE meta SET value = 0 WHERE key = 'projection_version.chats'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(!projection::needs_rebuild(&store.conn).unwrap());
+        assert_eq!(store.dump_projections().unwrap(), live);
+    }
+
+    #[test]
+    fn a_batched_rebuild_of_the_sample_matches_the_live_tables() {
+        let (_dir, mut store) = sample::seeded_store();
+        let live = store.dump_projections().unwrap();
+        store.rebuild_in_batches(3).unwrap();
+        assert_eq!(store.dump_projections().unwrap(), live);
     }
 }

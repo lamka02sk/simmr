@@ -510,6 +510,7 @@ dependencies = [
 name = "simmr-store"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "rmp-serde",
  "rusqlite",
  "serde",

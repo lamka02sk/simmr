@@ -162,6 +162,10 @@ pub enum StoreError {
     #[error("topic {0:?} is not served from the store")]
     TopicNotStored(Topic),
 
+    /// The topic's entity does not exist.
+    #[error("topic {0:?} does not exist")]
+    TopicNotFound(Topic),
+
     /// The behaviour exists in the API but is not written yet.
     #[error("{0} is not implemented yet")]
     NotImplemented(&'static str),
