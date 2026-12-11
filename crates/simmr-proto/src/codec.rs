@@ -183,6 +183,10 @@ pub struct Decoded<T> {
 /// Decodes one frame from the front of `buf`, or returns `None` when the buffer does not hold
 /// a whole frame yet.
 ///
+/// Decoding copies strings out of `buf`, a password included. A reader that accepts frames
+/// from a role that can send a secret should keep its buffer in a `Zeroizing<Vec<u8>>`, or
+/// zero the consumed bytes, so no copy outlives the frame.
+///
 /// # Errors
 ///
 /// [`CodecError::FrameTooLarge`] as soon as the header announces an oversized payload, so a
@@ -396,5 +400,92 @@ mod tests {
         .unwrap();
         let err = decode_frame::<ClientMsg>(&buf).unwrap_err();
         assert!(matches!(err, CodecError::Decode(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_zero_length_frame_is_a_decode_error() {
+        assert!(matches!(
+            decode_frame::<ClientMsg>(&[0, 0, 0, 0]),
+            Err(CodecError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn the_largest_header_is_refused_without_waiting() {
+        assert!(matches!(
+            decode_frame::<ClientMsg>(&u32::MAX.to_be_bytes()),
+            Err(CodecError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn a_truncated_payload_waits_for_more() {
+        let mut buf = Vec::new();
+        encode_frame(&ClientMsg::Ping { nonce: 1 }, &mut buf).unwrap();
+        buf.pop();
+        assert!(decode_frame::<ClientMsg>(&buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_major_split_across_reads_after_noise() {
+        let mut stream = b"motd\n".to_vec();
+        stream.extend_from_slice(&preamble(0x0203));
+        let whole = stream.len();
+        // Everything up to the first byte of the major, then the rest.
+        assert_eq!(
+            scan_preamble(&stream[..whole - 2], Noise::Allowed),
+            Ok(PreambleScan::NeedMore)
+        );
+        assert_eq!(
+            scan_preamble(&stream[..whole - 1], Noise::Allowed),
+            Ok(PreambleScan::NeedMore)
+        );
+        assert_eq!(
+            scan_preamble(&stream, Noise::Allowed),
+            Ok(PreambleScan::Found {
+                major: 0x0203,
+                consumed: whole
+            })
+        );
+    }
+
+    mod never_panics {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::wire::ServerMsg;
+
+        proptest! {
+            #[test]
+            fn decode_frame_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+                let _ = decode_frame::<ClientMsg>(&bytes);
+                let _ = decode_frame::<ServerMsg>(&bytes);
+            }
+
+            #[test]
+            fn decode_frame_on_arbitrary_payloads(payload in proptest::collection::vec(any::<u8>(), 0..512)) {
+                let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+                frame.extend_from_slice(&payload);
+                let _ = decode_frame::<ClientMsg>(&frame);
+                let _ = decode_frame::<ServerMsg>(&frame);
+            }
+
+            #[test]
+            fn scan_preamble_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+                let _ = scan_preamble(&bytes, Noise::Forbidden);
+                let _ = scan_preamble(&bytes, Noise::Allowed);
+            }
+
+            #[test]
+            fn scan_preamble_finds_it_after_any_noise(
+                noise in proptest::collection::vec(any::<u8>(), 0..256),
+                major in any::<u16>(),
+            ) {
+                let mut stream = noise;
+                stream.extend_from_slice(&preamble(major));
+                let found = scan_preamble(&stream, Noise::Allowed);
+                prop_assert!(matches!(found, Ok(PreambleScan::Found { .. })), "{found:?}");
+            }
+        }
     }
 }

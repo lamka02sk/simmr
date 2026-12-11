@@ -14,9 +14,11 @@ workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 serde_json.workspace = true

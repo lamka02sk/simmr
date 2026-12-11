@@ -1,5 +1,7 @@
 //! A user message as an ordered list of typed parts.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, ErrorDetail, ProtoError};
@@ -115,6 +117,18 @@ pub enum PartKind {
     Annotation,
 }
 
+impl fmt::Display for PartKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Text => "text",
+            Self::Image => "an image",
+            Self::File => "a file",
+            Self::Skill => "a skill",
+            Self::Annotation => "an annotation",
+        })
+    }
+}
+
 impl PartKind {
     /// The part kinds this version of Simmr can deliver to an agent. The others are part of
     /// the wire shape already, and a message that holds one is refused with
@@ -173,7 +187,7 @@ pub enum MessageError {
     #[error("the message is empty")]
     Empty,
     /// A part's kind is not supported yet.
-    #[error("message part {index} is {kind:?}, which is not supported yet")]
+    #[error("message part {index} is {kind}, which is not supported yet")]
     UnsupportedPart {
         /// Position of the part.
         index: u32,
@@ -244,6 +258,10 @@ mod tests {
                 index: 1,
                 kind: PartKind::Image
             }
+        );
+        assert_eq!(
+            err.to_string(),
+            "message part 1 is an image, which is not supported yet"
         );
         let proto = ProtoError::from(err);
         assert_eq!(proto.code, ErrorCode::Unsupported);

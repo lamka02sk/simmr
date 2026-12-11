@@ -301,8 +301,20 @@ fn client_samples() -> Vec<ClientMsg> {
         }),
         Request::Shutdown(Shutdown { restart: true }),
     ];
+    let mcp_hello = match hello() {
+        ClientMsg::Hello(hello) => ClientMsg::Hello(Hello {
+            role: ClientRole::Mcp,
+            auth: ClientAuth::McpToken {
+                token: SecretString::new("token".to_owned()),
+            },
+            features: vec![],
+            ..hello
+        }),
+        other => other,
+    };
     let mut samples = vec![
         hello(),
+        mcp_hello,
         send_message(),
         ClientMsg::Subscribe {
             sub: SubId::new(8),
@@ -499,7 +511,19 @@ fn server_samples() -> Vec<ServerMsg> {
     samples
 }
 
-fn round_trip<T>(msg: &T)
+/// Whether a sample carries a secret, which may only be written to binary frames.
+fn carries_secret(msg: &ClientMsg) -> bool {
+    match msg {
+        ClientMsg::Request {
+            body: Request::Answer(item),
+            ..
+        } => item.answer.carries_secret(),
+        ClientMsg::Hello(hello) => matches!(hello.auth, ClientAuth::McpToken { .. }),
+        _ => false,
+    }
+}
+
+fn round_trip_frame<T>(msg: &T)
 where
     T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
 {
@@ -508,7 +532,13 @@ where
     let decoded = decode_frame::<T>(&frame).unwrap().unwrap();
     assert_eq!(&decoded.msg, msg, "MessagePack");
     assert_eq!(decoded.consumed, frame.len());
+}
 
+fn round_trip<T>(msg: &T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    round_trip_frame(msg);
     let json = serde_json::to_string(msg).unwrap();
     assert_eq!(
         &serde_json::from_str::<T>(&json).unwrap(),
@@ -519,8 +549,21 @@ where
 
 #[test]
 fn every_client_frame_round_trips() {
-    for msg in client_samples() {
-        round_trip(&msg);
+    let samples = client_samples();
+    assert!(
+        samples.iter().any(carries_secret),
+        "the samples include a secret"
+    );
+    for msg in samples {
+        if carries_secret(&msg) {
+            round_trip_frame(&msg);
+            assert!(
+                serde_json::to_string(&msg).is_err(),
+                "a secret never goes to JSON"
+            );
+        } else {
+            round_trip(&msg);
+        }
     }
 }
 

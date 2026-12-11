@@ -10,6 +10,9 @@ use crate::session::{Effort, ModelId, PermissionMode, SessionConfig};
 use crate::transcript::TranscriptItem;
 
 /// A request. Each variant wraps one body type; the reply type is listed on each.
+///
+/// Wire-only: never embed it in a journal event, a snapshot or a delta, because
+/// [`Request::Answer`] can carry a password. Journal what the request did instead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     /// Starts a chat. Replies [`Reply::Created`].
@@ -88,11 +91,11 @@ impl Request {
             Self::Answer(item) if item.answer.carries_secret() => Access {
                 // `ctl` is for debugging and never handles passwords.
                 roles: &[ClientRole::Desktop, ClientRole::Phone],
-                phone_grant: Some(Grant::TypePasswords),
+                phone_grants: &[Grant::AnswerPrompts, Grant::TypePasswords],
             },
             Self::Answer(_) => Access {
                 roles: READ,
-                phone_grant: Some(Grant::AnswerPrompts),
+                phone_grants: &[Grant::AnswerPrompts],
             },
             Self::ReadTranscript(_) | Self::ReadBlob(_) => Access::roles(READ),
             Self::ClientPresence(_) => Access::roles(&[ClientRole::Desktop, ClientRole::Phone]),
@@ -105,15 +108,15 @@ impl Request {
 pub struct Access {
     /// Roles allowed to send it.
     pub roles: &'static [ClientRole],
-    /// The grant a phone needs on top of its role, if any.
-    pub phone_grant: Option<Grant>,
+    /// Every grant a phone needs on top of its role; empty when the role is enough.
+    pub phone_grants: &'static [Grant],
 }
 
 impl Access {
     const fn roles(roles: &'static [ClientRole]) -> Self {
         Self {
             roles,
-            phone_grant: None,
+            phone_grants: &[],
         }
     }
 
@@ -123,10 +126,7 @@ impl Access {
         if !self.roles.contains(&role) {
             return false;
         }
-        match (role, self.phone_grant) {
-            (ClientRole::Phone, Some(grant)) => grants.contains(&grant),
-            _ => true,
-        }
+        role != ClientRole::Phone || self.phone_grants.iter().all(|grant| grants.contains(grant))
     }
 }
 
@@ -346,8 +346,13 @@ mod tests {
         .access();
         assert!(access.allows(ClientRole::Desktop, &[]));
         assert!(!access.allows(ClientRole::Ctl, &[]));
+        assert!(!access.allows(ClientRole::Phone, &[]));
         assert!(!access.allows(ClientRole::Phone, &[Grant::AnswerPrompts]));
-        assert!(access.allows(ClientRole::Phone, &[Grant::TypePasswords]));
+        assert!(!access.allows(ClientRole::Phone, &[Grant::TypePasswords]));
+        assert!(access.allows(
+            ClientRole::Phone,
+            &[Grant::AnswerPrompts, Grant::TypePasswords]
+        ));
         assert!(!access.allows(ClientRole::Mcp, &[]));
         assert!(!access.allows(ClientRole::Askpass, &[]));
     }

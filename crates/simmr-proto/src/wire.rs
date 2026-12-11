@@ -9,6 +9,9 @@ use crate::request::{Reply, Request};
 use crate::topic::{EndReason, Resume, Topic, TopicDelta, TopicSnapshot};
 
 /// A frame from a client to a daemon.
+///
+/// Wire-only: never embed it in a journal event, a snapshot or a delta. A request can carry
+/// a secret.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// The first frame of every connection.

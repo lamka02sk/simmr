@@ -1,15 +1,18 @@
 //! Errors returned to clients in responses.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::handshake::{ClientRole, Grant};
 use crate::ids::Timestamp;
+use crate::lenient::Variants;
 use crate::message::PartKind;
 use crate::version::VersionRange;
 
 /// An error the daemon returns for a request, a subscription or a stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{code:?}: {message}")]
+#[error("{code}: {message}")]
 pub struct ProtoError {
     /// What went wrong, as a code clients branch on.
     pub code: ErrorCode,
@@ -86,6 +89,40 @@ pub enum ErrorCode {
     ShuttingDown,
     /// A bug or an unexpected failure; see the incident id.
     Internal,
+    /// A code this build does not know, sent by a newer daemon. Clients treat it like
+    /// [`ErrorCode::Internal`]; nobody sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ErrorCode {
+    /// A short description for messages and logs.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad request",
+            Self::VersionMismatch => "version mismatch",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not found",
+            Self::Conflict => "conflict",
+            Self::HostOffline => "host offline",
+            Self::HostIncompatible => "host incompatible",
+            Self::AgentUnavailable => "agent unavailable",
+            Self::Unsupported => "unsupported",
+            Self::LimitReached => "limit reached",
+            Self::Busy => "busy",
+            Self::ShuttingDown => "shutting down",
+            Self::Internal => "internal error",
+            Self::Unknown => "unknown error",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
+    }
 }
 
 /// Whether retrying may help.
@@ -133,4 +170,48 @@ pub enum ErrorDetail {
         /// Reset time, if the agent reported one.
         at: Option<Timestamp>,
     },
+}
+
+impl Variants for ErrorDetail {
+    const NAMES: &'static [&'static str] = &[
+        "Versions",
+        "MissingRole",
+        "MissingGrant",
+        "UnsupportedPart",
+        "LimitResets",
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_read_as_words() {
+        let err = ProtoError::new(ErrorCode::NotFound, "No such chat");
+        assert_eq!(err.to_string(), "not found: No such chat");
+    }
+
+    #[test]
+    fn detail_names_match_the_variants() {
+        let details = [
+            ErrorDetail::Versions {
+                supported: VersionRange::exactly(crate::ProtoVersion::CURRENT),
+            },
+            ErrorDetail::MissingRole { allowed: vec![] },
+            ErrorDetail::MissingGrant {
+                grant: Grant::AnswerPrompts,
+            },
+            ErrorDetail::UnsupportedPart {
+                index: 0,
+                kind: PartKind::Image,
+            },
+            ErrorDetail::LimitResets { at: None },
+        ];
+        assert_eq!(details.len(), ErrorDetail::NAMES.len());
+        for (detail, name) in details.iter().zip(ErrorDetail::NAMES) {
+            let json = serde_json::to_value(detail).unwrap();
+            assert!(json.get(name).is_some(), "{json}");
+        }
+    }
 }

@@ -2,18 +2,23 @@
 //! journal and the views keep it.
 //!
 //! The two are separate types. An answer can carry a secret on the wire (a sudo password);
-//! the recorded form has no field that could hold one, and [`SecretString`] cannot be
-//! serialized by any type outside this crate. So an event built from an answer can only be
-//! built from a [`RecordedAnswer`], and the secret goes to its one consumer through
-//! [`Answer::into_record`].
+//! the recorded form has no field that could hold one. [`Answer`] does not implement
+//! `Serialize`, and [`SecretString`] does not either, so no event, snapshot or delta can
+//! embed one and still derive `Serialize`. Only [`AnswerItem`], a request body, serializes
+//! an answer, through a serializer private to this crate that refuses human-readable formats
+//! such as JSON. The secret goes to its one consumer through [`Answer::into_record`].
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::ids::{CommandId, NeedsYouRef};
 use crate::secret::SecretString;
 use crate::session::PermissionMode;
 
 /// Request body that answers one needs-you item.
+///
+/// Wire-only, like [`Request`](crate::Request) and [`ClientMsg`](crate::ClientMsg) that
+/// carry it: never embed it in a journal event, a snapshot or a delta. Record
+/// [`Answer::into_record`] instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerItem {
     /// Idempotency key.
@@ -21,14 +26,15 @@ pub struct AnswerItem {
     /// The item being answered.
     pub item: NeedsYouRef,
     /// The answer.
+    #[serde(serialize_with = "wire::serialize")]
     pub answer: Answer,
 }
 
 /// An answer as a client sends it.
 ///
-/// `Debug` never shows a secret. There is deliberately no `Serialize` path from this type
-/// into the journal: convert it with [`Answer::into_record`] first.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` never shows a secret. The type does not implement `Serialize`, so it cannot be
+/// written into the journal by accident: convert it with [`Answer::into_record`] first.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub enum Answer {
     /// Answer to a permission request.
     Permission(PermissionDecision),
@@ -39,11 +45,51 @@ pub enum Answer {
     /// A password for a command that needs one.
     Password {
         /// The password. Never journaled, logged or sent to an agent.
-        #[serde(with = "crate::secret::wire")]
+        #[serde(deserialize_with = "crate::secret::wire::deserialize")]
         secret: SecretString,
         /// How long the daemon may reuse it.
         scope: SecretScope,
     },
+}
+
+/// The serializer for [`Answer`], private to the crate so only wire types can use it.
+mod wire {
+    use super::{
+        Answer, PermissionDecision, PlanDecision, QuestionAnswer, SecretScope, Serialize,
+        Serializer,
+    };
+    use crate::secret::SecretString;
+
+    /// Mirrors [`Answer`] by reference with the same encoding.
+    #[derive(Serialize)]
+    #[serde(rename = "Answer")]
+    enum AnswerRef<'a> {
+        Permission(&'a PermissionDecision),
+        Question(&'a [QuestionAnswer]),
+        Plan(&'a PlanDecision),
+        Password {
+            #[serde(serialize_with = "write_secret")]
+            secret: &'a SecretString,
+            scope: SecretScope,
+        },
+    }
+
+    fn write_secret<S: Serializer>(secret: &&SecretString, s: S) -> Result<S::Ok, S::Error> {
+        crate::secret::wire::serialize(secret, s)
+    }
+
+    pub(super) fn serialize<S: Serializer>(answer: &Answer, s: S) -> Result<S::Ok, S::Error> {
+        match answer {
+            Answer::Permission(d) => AnswerRef::Permission(d),
+            Answer::Question(a) => AnswerRef::Question(a),
+            Answer::Plan(d) => AnswerRef::Plan(d),
+            Answer::Password { secret, scope } => AnswerRef::Password {
+                secret,
+                scope: *scope,
+            },
+        }
+        .serialize(s)
+    }
 }
 
 impl Answer {
@@ -196,6 +242,17 @@ mod tests {
     }
 
     #[test]
+    fn a_password_cannot_be_dumped_as_json() {
+        let item = AnswerItem {
+            command: CommandId::from_uuid(Uuid::nil()),
+            item: NeedsYouRef::new(HostId::LOCAL, NeedsYouId::from_uuid(Uuid::nil())),
+            answer: password_answer(),
+        };
+        let err = serde_json::to_string(&item).unwrap_err();
+        assert!(!err.to_string().contains(CANARY));
+    }
+
+    #[test]
     fn converting_to_a_recorded_answer_drops_the_secret() {
         let (recorded, secret) = password_answer().into_record();
 
@@ -236,9 +293,17 @@ mod tests {
             assert!(!answer.carries_secret());
             let (recorded, secret) = answer.clone().into_record();
             assert!(secret.is_none());
-            let wire = serde_json::to_value(&answer).unwrap();
+            let item = AnswerItem {
+                command: CommandId::from_uuid(Uuid::nil()),
+                item: NeedsYouRef::new(HostId::LOCAL, NeedsYouId::from_uuid(Uuid::nil())),
+                answer,
+            };
+            let wire = serde_json::to_value(&item).unwrap();
             let kept = serde_json::to_value(&recorded).unwrap();
-            assert_eq!(wire, kept, "same shape on the wire and in the journal");
+            assert_eq!(
+                wire["answer"], kept,
+                "same shape on the wire and in the journal"
+            );
         }
     }
 }

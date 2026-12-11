@@ -39,8 +39,11 @@
 //! - A sender never sends a variant, or a field that changes meaning, that the negotiated
 //!   version does not include. An unknown variant is therefore a protocol error: the
 //!   reader fails with [`CodecError::Decode`] and drops the connection.
-//! - [`Hello`] is read before any version is agreed, so it only grows by defaulted fields,
-//!   and unknown [`Feature`] names in it are dropped.
+//! - [`Hello`] and [`Rejected`] are read before any version is agreed, so they only grow by
+//!   defaulted fields, and the enums inside them tolerate variants this build does not know:
+//!   unknown [`Feature`] names are dropped, an unknown role or error code reads as
+//!   `Unknown`, an unknown credential as [`ClientAuth::None`] and an unknown error detail as
+//!   `None`.
 //!
 //! # Hosts
 //!
@@ -51,8 +54,13 @@
 //! # Secrets
 //!
 //! A secret typed by the user travels in a [`SecretString`], which zeroes itself on drop,
-//! prints as `[redacted]`, and cannot be serialized except inside [`Answer::Password`].
-//! Journal and view types use [`RecordedAnswer`], which has no field for a secret.
+//! prints as `[redacted]` and does not implement `Serialize`. Neither does [`Answer`], which
+//! carries a password. Only the wire types [`AnswerItem`] and [`ClientAuth`] write a secret,
+//! through a serializer private to this crate that refuses human-readable formats such as
+//! JSON. Journal and view types use [`RecordedAnswer`], which has no field for a secret.
+//!
+//! [`ClientMsg`], [`Request`] and [`AnswerItem`] are wire-only: never embed them in a
+//! journal event, a snapshot or a delta.
 
 #![warn(missing_docs)]
 
@@ -61,6 +69,7 @@ mod codec;
 mod error;
 mod handshake;
 mod ids;
+mod lenient;
 mod message;
 mod needs_you;
 mod request;
