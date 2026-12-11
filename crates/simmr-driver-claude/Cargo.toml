@@ -11,10 +11,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nix.workspace = true
 serde_json.workspace = true
 simmr-driver.workspace = true
 simmr-proto.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
 regex.workspace = true

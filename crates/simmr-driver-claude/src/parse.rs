@@ -136,7 +136,19 @@
 //! output), and every unknown type and field. Credential-adjacent fields such as
 //! `credential_expires_at` and account details are dropped and never logged.
 
-use simmr_driver::{DriverError, DriverEvent, DriverResult, ExitInfo, NativeSessionId};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
+use serde_json::Value;
+use simmr_driver::{
+    AgentError, AgentRequestId, BlockBody, CompactTrigger, CostBasis, DriverError, DriverEvent,
+    DriverResult, ExitInfo, InputId, InterruptCause, ItemKey, LimitStatus, LimitWindow,
+    LimitsReading, NativeSessionId, ToolResult, TurnCost, TurnEnd, WindowKind,
+};
+use simmr_proto::{
+    ContextUse, Effort, ModelId, PermissionMode, Question, QuestionOption, Timestamp, ToolKind,
+    ToolOutcome, Usage, UsdMicros,
+};
 
 /// Turns one Claude Code process's stream into [`DriverEvent`]s, following the rules of
 /// the [module documentation](self).
@@ -145,13 +157,120 @@ pub struct StreamParser {
     /// The session id Simmr already knows: the one it chose for a new session, or the one
     /// it resumes. `None` for a fork.
     expected: Option<NativeSessionId>,
+    /// Whether the first `system/init` has been handled.
+    first_init: bool,
+    /// The model, effort and permission mode last reported in effect.
+    model: Option<ModelId>,
+    effort: Option<Effort>,
+    mode: Option<PermissionMode>,
+    /// Inputs sent while no turn ran, waiting for the next turn to start.
+    pending: Vec<InputId>,
+    /// Inputs sent while a turn ran, not yet confirmed as folded into it.
+    unconfirmed: Vec<InputId>,
+    /// The turn in progress.
+    turn: Option<Turn>,
+    /// Tool calls by the agent's id.
+    tools: HashMap<String, ToolState>,
+    /// Tool ids in the order they were first seen, for deterministic output.
+    tool_order: Vec<String>,
+    /// Requests from the CLI waiting on Simmr, in the order they arrived.
+    open_requests: Vec<OpenRequest>,
+    /// Control requests Simmr sent, by request id, awaiting the CLI's response.
+    our_requests: HashMap<String, OurRequest>,
+    /// Content block indexes per message id, from the stream events.
+    blocks: HashMap<String, BlockIndexes>,
+    /// The thinking block that is open, and its parent, for `system/thinking_tokens`.
+    open_thinking: Option<(ItemKey, Option<ItemKey>)>,
+    /// The last context reading emitted, to not repeat it.
+    last_context: Option<ContextUse>,
+    /// Whether the process has ended.
+    ended: bool,
+}
+
+/// The state of one turn.
+#[derive(Debug, Default)]
+struct Turn {
+    /// Every input the turn answers: the ones that started it, then folded ones.
+    inputs: Vec<InputId>,
+    /// Simmr sent an interrupt during the turn.
+    interrupt_sent: bool,
+    /// Simmr signalled the process during the turn.
+    signal_sent: bool,
+    /// The context was compacted during the turn.
+    compacted: bool,
+    /// An `Error` was already emitted for the turn.
+    error_reported: bool,
+    /// The last usage seen in the turn, from `message_start` or an `assistant` line.
+    last_usage: Option<LastUsage>,
+}
+
+/// Token counts of one message, with the model that produced it.
+#[derive(Debug)]
+struct LastUsage {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    model: Option<ModelId>,
+}
+
+/// What the parser remembers about one tool call.
+#[derive(Debug, Default)]
+struct ToolState {
+    /// `ToolCallStarted` was emitted.
+    started: bool,
+    /// The request for it was withdrawn by the CLI.
+    withdrawn: bool,
+    /// Simmr denied its request.
+    denied: bool,
+    /// A tool result was seen.
+    finished: bool,
+}
+
+/// A request from the CLI an answer is still expected for.
+#[derive(Debug)]
+struct OpenRequest {
+    id: AgentRequestId,
+    tool_use_id: String,
+    /// The input the agent proposed, which an allow echoes back.
+    input: Value,
+}
+
+/// A control request Simmr sent.
+#[derive(Debug)]
+struct OurRequest {
+    subtype: String,
+}
+
+/// Block indexes of one message: the stream's indexes in arrival order and how many
+/// assistant lines were already seen.
+#[derive(Debug, Default)]
+struct BlockIndexes {
+    indexes: VecDeque<u32>,
+    seen: u32,
 }
 
 impl StreamParser {
     /// A parser for a process expected to report `expected` as its session id.
     #[must_use]
-    pub const fn new(expected: Option<NativeSessionId>) -> Self {
-        Self { expected }
+    pub fn new(expected: Option<NativeSessionId>) -> Self {
+        Self {
+            expected,
+            first_init: false,
+            model: None,
+            effort: None,
+            mode: None,
+            pending: Vec::new(),
+            unconfirmed: Vec::new(),
+            turn: None,
+            tools: HashMap::new(),
+            tool_order: Vec::new(),
+            open_requests: Vec::new(),
+            our_requests: HashMap::new(),
+            blocks: HashMap::new(),
+            open_thinking: None,
+            last_context: None,
+            ended: false,
+        }
     }
 
     /// The session id the parser expects.
@@ -160,24 +279,114 @@ impl StreamParser {
         self.expected.as_ref()
     }
 
+    /// The input the agent proposed for an open request, which an allow echoes back.
+    #[must_use]
+    pub fn open_request_input(&self, req: &AgentRequestId) -> Option<&Value> {
+        self.open_requests
+            .iter()
+            .find(|open| &open.id == req)
+            .map(|open| &open.input)
+    }
+
+    /// Whether a turn is in progress.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.turn.is_some()
+    }
+
     /// Records a line Simmr wrote to the agent's stdin.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NotImplemented`] until the parser is written.
-    pub fn sent(&mut self, line: &serde_json::Value) -> DriverResult<()> {
-        let _ = line;
-        Err(not_implemented())
+    /// Nothing fails yet: a line of an unknown shape is ignored.
+    pub fn sent(&mut self, line: &Value) -> DriverResult<()> {
+        match line.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                let Some(id) = line.get("uuid").and_then(Value::as_str).and_then(input_id) else {
+                    return Ok(());
+                };
+                if self.turn.is_some() {
+                    self.unconfirmed.push(id);
+                } else {
+                    self.pending.push(id);
+                }
+            }
+            Some("control_request") => {
+                let Some(request_id) = line.get("request_id").and_then(Value::as_str) else {
+                    return Ok(());
+                };
+                let Some(request) = line.get("request") else {
+                    return Ok(());
+                };
+                let subtype = request
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if subtype == "interrupt"
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.interrupt_sent = true;
+                }
+                self.our_requests
+                    .insert(request_id.to_owned(), OurRequest { subtype });
+            }
+            Some("control_response") => {
+                let Some(response) = line.get("response") else {
+                    return Ok(());
+                };
+                let Some(request_id) = response.get("request_id").and_then(Value::as_str) else {
+                    return Ok(());
+                };
+                let Some(position) = self
+                    .open_requests
+                    .iter()
+                    .position(|open| open.id.as_str() == request_id)
+                else {
+                    return Ok(());
+                };
+                let open = self.open_requests.remove(position);
+                let success = response.get("subtype").and_then(Value::as_str) == Some("success");
+                let behavior = response
+                    .get("response")
+                    .and_then(|payload| payload.get("behavior"))
+                    .and_then(Value::as_str);
+                if (!success || behavior == Some("deny"))
+                    && let Some(tool) = self.tools.get_mut(&open.tool_use_id)
+                {
+                    tool.denied = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Parses one line the agent wrote to stdout, returning the events it means.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NotImplemented`] until the parser is written.
+    /// [`DriverError::Protocol`] when the line is not a JSON object the parser can read.
+    /// Unknown message types and fields are not an error: they are skipped.
     pub fn received(&mut self, line: &str) -> DriverResult<Vec<DriverEvent>> {
-        let _ = line;
-        Err(not_implemented())
+        let value: Value = serde_json::from_str(line.trim()).map_err(|err| {
+            DriverError::Protocol(format!("unreadable line from the agent: {err}"))
+        })?;
+        let mut out = Vec::new();
+        match value.get("type").and_then(Value::as_str) {
+            Some("system") => self.system(&value, &mut out),
+            Some("assistant") => self.assistant(&value, &mut out),
+            Some("user") => self.user(&value, &mut out),
+            Some("stream_event") => self.stream_event(&value, &mut out),
+            Some("result") => self.result(&value, &mut out),
+            Some("rate_limit_event") => self.rate_limit(&value, &mut out),
+            Some("control_response") => self.control_response(&value, &mut out),
+            Some("control_request") => self.control_request(&value, &mut out),
+            Some("control_cancel_request") => self.cancel_request(&value, &mut out),
+            Some("tool_progress") => self.tool_progress(&value, &mut out),
+            _ => {}
+        }
+        Ok(out)
     }
 
     /// Records that the driver sent the process a signal, such as `SIGTERM` while
@@ -185,10 +394,13 @@ impl StreamParser {
     ///
     /// # Errors
     ///
-    /// [`DriverError::NotImplemented`] until the parser is written.
+    /// Nothing fails: the signal is remembered for the turn in progress.
     pub fn signalled(&mut self, signal: i32) -> DriverResult<()> {
         let _ = signal;
-        Err(not_implemented())
+        if let Some(turn) = &mut self.turn {
+            turn.signal_sent = true;
+        }
+        Ok(())
     }
 
     /// Closes the stream when the process has ended: `exit` is how it ended and
@@ -196,16 +408,1066 @@ impl StreamParser {
     ///
     /// # Errors
     ///
-    /// [`DriverError::NotImplemented`] until the parser is written.
+    /// Nothing fails: closing is always possible.
     pub fn exited(&mut self, exit: ExitInfo, stderr_tail: &str) -> DriverResult<Vec<DriverEvent>> {
-        let _ = (exit, stderr_tail);
-        Err(not_implemented())
+        let mut out = Vec::new();
+        if let Some(turn) = self.turn.take() {
+            for request in std::mem::take(&mut self.open_requests) {
+                if let Some(tool) = self.tools.get_mut(&request.tool_use_id) {
+                    tool.withdrawn = true;
+                }
+                out.push(DriverEvent::RequestCancelled { req: request.id });
+            }
+            for tool_id in &self.tool_order {
+                let Some(tool) = self.tools.get_mut(tool_id) else {
+                    continue;
+                };
+                if !tool.started || tool.finished {
+                    continue;
+                }
+                tool.finished = true;
+                let outcome = if tool.withdrawn {
+                    ToolOutcome::StoppedBeforeRun
+                } else {
+                    ToolOutcome::StoppedDuringRun
+                };
+                out.push(DriverEvent::ToolCallFinished {
+                    item: ItemKey::Tool(tool_id.clone()),
+                    outcome,
+                    output: ToolResult {
+                        text: String::new(),
+                        structured: None,
+                    },
+                });
+            }
+            out.push(DriverEvent::Error(AgentError::ProcessExited {
+                exit,
+                stderr_tail: stderr_tail.to_owned(),
+            }));
+            out.push(DriverEvent::TurnEnded {
+                inputs: turn.inputs,
+                reason: TurnEnd::Failed,
+                usage: Usage::default(),
+                cost: TurnCost::Lost,
+                duration_ms: 0,
+            });
+            self.pending = std::mem::take(&mut self.unconfirmed);
+        }
+        out.push(DriverEvent::SessionEnded { exit });
+        self.ended = true;
+        Ok(out)
+    }
+
+    /// Starts a turn from the inputs waiting for one, if any.
+    fn start_turn(&mut self, out: &mut Vec<DriverEvent>) {
+        if self.turn.is_some() || self.pending.is_empty() {
+            return;
+        }
+        let inputs = std::mem::take(&mut self.pending);
+        self.turn = Some(Turn {
+            inputs: inputs.clone(),
+            ..Turn::default()
+        });
+        out.push(DriverEvent::TurnStarted { inputs });
+    }
+
+    /// Marks an input sent during a turn as folded into it.
+    fn confirm_fold(&mut self, id: InputId, out: &mut Vec<DriverEvent>) {
+        if self.turn.is_none() {
+            return;
+        }
+        let Some(position) = self
+            .unconfirmed
+            .iter()
+            .position(|candidate| *candidate == id)
+        else {
+            return;
+        };
+        self.unconfirmed.remove(position);
+        if let Some(turn) = &mut self.turn {
+            turn.inputs.push(id);
+        }
+        out.push(DriverEvent::InputFolded { input: id });
+    }
+
+    /// Reports a settings change for the fields that changed.
+    fn config(
+        &mut self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        mode: Option<&str>,
+        out: &mut Vec<DriverEvent>,
+    ) {
+        let mut changed_model = None;
+        if let Some(model) = model {
+            let model = ModelId(model.to_owned());
+            if self.model.as_ref() != Some(&model) {
+                self.model = Some(model.clone());
+                changed_model = Some(model);
+            }
+        }
+        let mut changed_effort = None;
+        if let Some(effort) = effort.and_then(effort_of)
+            && self.effort != Some(effort)
+        {
+            self.effort = Some(effort);
+            changed_effort = Some(effort);
+        }
+        let mut changed_mode = None;
+        if let Some(mode) = mode.and_then(mode_of)
+            && self.mode != Some(mode)
+        {
+            self.mode = Some(mode);
+            changed_mode = Some(mode);
+        }
+        if changed_model.is_some() || changed_effort.is_some() || changed_mode.is_some() {
+            out.push(DriverEvent::ConfigChanged {
+                model: changed_model,
+                effort: changed_effort,
+                mode: changed_mode,
+            });
+        }
+    }
+
+    /// The index of the next assistant block of message `id`.
+    fn block_index(&mut self, id: &str) -> u32 {
+        let entry = self.blocks.entry(id.to_owned()).or_default();
+        let index = entry.indexes.pop_front().unwrap_or(entry.seen);
+        entry.seen = entry.seen.saturating_add(1);
+        index
+    }
+
+    /// Notes the usage of a message, for the context reading at the end of the turn.
+    fn note_usage(&mut self, message: &Value) {
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
+        let Some(usage) = message.get("usage") else {
+            return;
+        };
+        turn.last_usage = Some(LastUsage {
+            input: number(usage, "input_tokens"),
+            cache_read: number(usage, "cache_read_input_tokens"),
+            cache_write: number(usage, "cache_creation_input_tokens"),
+            model: message
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|model| ModelId(model.to_owned())),
+        });
+    }
+
+    /// Emits `ToolCallStarted` for a call if it was not reported yet.
+    fn ensure_started(
+        &mut self,
+        tool_id: &str,
+        name: &str,
+        parent: Option<ItemKey>,
+        out: &mut Vec<DriverEvent>,
+    ) {
+        {
+            let state = self.tools.entry(tool_id.to_owned()).or_default();
+            if state.started {
+                return;
+            }
+            state.started = true;
+        }
+        self.tool_order.push(tool_id.to_owned());
+        let tool = tool_kind(name);
+        let mcp_server = match &tool {
+            ToolKind::Mcp { server, .. } => Some(server.clone()),
+            _ => None,
+        };
+        out.push(DriverEvent::ToolCallStarted {
+            item: ItemKey::Tool(tool_id.to_owned()),
+            tool,
+            name: name.to_owned(),
+            mcp_server,
+            parent,
+        });
+    }
+
+    fn system(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        match line.get("subtype").and_then(Value::as_str) {
+            Some("init") => {
+                if !self.first_init {
+                    self.first_init = true;
+                    if let Some(id) = line.get("session_id").and_then(Value::as_str) {
+                        let native = NativeSessionId::new(id);
+                        if self.expected.as_ref() != Some(&native) {
+                            out.push(DriverEvent::NativeSessionAssigned { native });
+                        }
+                    }
+                }
+                if self.turn.is_none() {
+                    self.start_turn(out);
+                }
+                self.config(
+                    line.get("model").and_then(Value::as_str),
+                    None,
+                    line.get("permissionMode").and_then(Value::as_str),
+                    out,
+                );
+            }
+            Some("status") => {
+                if line.get("status").and_then(Value::as_str) == Some("compacting") {
+                    if self.turn.is_none() {
+                        self.start_turn(out);
+                    }
+                    out.push(DriverEvent::Compacting);
+                }
+                if let Some(mode) = line.get("permissionMode").and_then(Value::as_str) {
+                    self.config(None, None, Some(mode), out);
+                }
+                if let Some(uuids) = line.get("user_message_uuids").and_then(Value::as_array) {
+                    for id in uuids.iter().filter_map(Value::as_str).filter_map(input_id) {
+                        self.confirm_fold(id, out);
+                    }
+                }
+            }
+            Some("thinking_tokens") => {
+                if self.turn.is_none() {
+                    return;
+                }
+                let Some((item, parent)) = &self.open_thinking else {
+                    return;
+                };
+                let estimated = line
+                    .get("estimated_tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|tokens| u32::try_from(tokens).ok());
+                out.push(DriverEvent::ThinkingDelta {
+                    item: item.clone(),
+                    text: None,
+                    estimated_tokens: estimated,
+                    parent: parent.clone(),
+                });
+            }
+            Some("compact_boundary") => {
+                let metadata = line.get("compact_metadata");
+                let trigger = match metadata
+                    .and_then(|meta| meta.get("trigger"))
+                    .and_then(Value::as_str)
+                {
+                    Some("auto") => CompactTrigger::Auto,
+                    _ => CompactTrigger::Manual,
+                };
+                let before = metadata
+                    .and_then(|meta| meta.get("pre_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let after = metadata
+                    .and_then(|meta| meta.get("post_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if let Some(turn) = &mut self.turn {
+                    turn.compacted = true;
+                }
+                out.push(DriverEvent::Compacted {
+                    trigger,
+                    before,
+                    after,
+                });
+            }
+            Some("permission_denied") => {
+                let Some(tool_use_id) = line.get("tool_use_id").and_then(Value::as_str) else {
+                    return;
+                };
+                let tool = line
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let reason = line
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                out.push(DriverEvent::PermissionAutoDenied {
+                    item: ItemKey::Tool(tool_use_id.to_owned()),
+                    tool,
+                    reason,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn assistant(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(message) = line.get("message") else {
+            return;
+        };
+        let id = message
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let parent = parent_of(line);
+        let error = line
+            .get("error")
+            .or_else(|| message.get("error"))
+            .and_then(Value::as_str);
+        if let Some(code) = error {
+            if let Some(turn) = &mut self.turn {
+                turn.error_reported = true;
+            }
+            out.push(DriverEvent::Error(self.agent_error(code, message)));
+            return;
+        }
+        self.note_usage(message);
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        for block in blocks {
+            let index = self.block_index(&id);
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    out.push(DriverEvent::ItemCompleted {
+                        item: ItemKey::Block {
+                            message: id.clone(),
+                            index,
+                        },
+                        body: BlockBody::Text { text },
+                        parent: parent.clone(),
+                    });
+                }
+                Some("thinking") => {
+                    let text = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let text = if text.is_empty() {
+                        None
+                    } else {
+                        Some(text.to_owned())
+                    };
+                    out.push(DriverEvent::ItemCompleted {
+                        item: ItemKey::Block {
+                            message: id.clone(),
+                            index,
+                        },
+                        body: BlockBody::Thinking { text },
+                        parent: parent.clone(),
+                    });
+                }
+                Some("tool_use") => {
+                    let (Some(tool_id), Some(name)) = (
+                        block.get("id").and_then(Value::as_str),
+                        block.get("name").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    self.ensure_started(tool_id, name, parent.clone(), out);
+                    let input = block.get("input").cloned().unwrap_or(Value::Null);
+                    let subject = subject(name, &input);
+                    let title = title(name, &input, subject.as_deref());
+                    out.push(DriverEvent::ToolCallInput {
+                        item: ItemKey::Tool(tool_id.to_owned()),
+                        input,
+                        title,
+                        subject,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn user(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(message) = line.get("message") else {
+            return;
+        };
+        if line.get("isReplay").and_then(Value::as_bool) == Some(true)
+            && let Some(id) = line.get("uuid").and_then(Value::as_str).and_then(input_id)
+        {
+            self.confirm_fold(id, out);
+        }
+        let Some(Value::Array(blocks)) = message.get("content") else {
+            return;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                self.tool_result(block, line, out);
+            }
+        }
+    }
+
+    fn tool_result(&mut self, block: &Value, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(tool_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+            return;
+        };
+        let text = match block.get("content") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let is_error = block
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let meta = line
+            .get("tool_result_meta")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(tool_id))
+            });
+        let call_ended = meta
+            .and_then(|meta| meta.get("call_ended"))
+            .and_then(Value::as_str);
+        let withdrawn = self
+            .tools
+            .get(tool_id)
+            .map(|tool| tool.withdrawn)
+            .unwrap_or(false);
+        let denied = self
+            .tools
+            .get(tool_id)
+            .map(|tool| tool.denied)
+            .unwrap_or(false);
+        let interrupted = self
+            .turn
+            .as_ref()
+            .map(|turn| turn.interrupt_sent || turn.signal_sent)
+            .unwrap_or(false);
+        let outcome = match call_ended {
+            Some("stopped_during_run") => ToolOutcome::StoppedDuringRun,
+            Some("stopped_before_run") => ToolOutcome::StoppedBeforeRun,
+            _ => {
+                let user_rejected = meta
+                    .and_then(|meta| meta.get("non_execution_kind"))
+                    .and_then(Value::as_str)
+                    == Some("user-rejected");
+                let rejected_by_rule = meta
+                    .and_then(|meta| meta.get("permission_decision"))
+                    .and_then(|decision| decision.get("decision"))
+                    .and_then(Value::as_str)
+                    == Some("reject");
+                if user_rejected && withdrawn {
+                    ToolOutcome::StoppedBeforeRun
+                } else if is_error {
+                    if rejected_by_rule || denied {
+                        ToolOutcome::Denied
+                    } else if interrupted {
+                        ToolOutcome::StoppedDuringRun
+                    } else {
+                        ToolOutcome::Error
+                    }
+                } else {
+                    ToolOutcome::Ok
+                }
+            }
+        };
+        if let Some(tool) = self.tools.get_mut(tool_id) {
+            tool.finished = true;
+        }
+        out.push(DriverEvent::ToolCallFinished {
+            item: ItemKey::Tool(tool_id.to_owned()),
+            outcome,
+            output: ToolResult {
+                text,
+                structured: line.get("tool_use_result").cloned(),
+            },
+        });
+    }
+
+    fn stream_event(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(event) = line.get("event") else {
+            return;
+        };
+        let message = line
+            .get("api_message_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let parent = parent_of(line);
+        match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(message) = event.get("message") {
+                    self.note_usage(message);
+                }
+            }
+            Some("content_block_start") => {
+                let index = index_of(event);
+                self.blocks
+                    .entry(message.clone())
+                    .or_default()
+                    .indexes
+                    .push_back(index);
+                let Some(block) = event.get("content_block") else {
+                    return;
+                };
+                match block.get("type").and_then(Value::as_str) {
+                    Some("thinking") => {
+                        self.open_thinking = Some((ItemKey::Block { message, index }, parent));
+                    }
+                    Some("tool_use") => {
+                        let (Some(tool_id), Some(name)) = (
+                            block.get("id").and_then(Value::as_str),
+                            block.get("name").and_then(Value::as_str),
+                        ) else {
+                            return;
+                        };
+                        self.ensure_started(tool_id, name, parent, out);
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_delta") => {
+                let index = index_of(event);
+                let Some(delta) = event.get("delta") else {
+                    return;
+                };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        let Some(text) = delta.get("text").and_then(Value::as_str) else {
+                            return;
+                        };
+                        out.push(DriverEvent::TextDelta {
+                            item: ItemKey::Block { message, index },
+                            text: text.to_owned(),
+                            parent,
+                        });
+                    }
+                    Some("thinking_delta") => {
+                        let Some(text) = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        else {
+                            return;
+                        };
+                        out.push(DriverEvent::ThinkingDelta {
+                            item: ItemKey::Block { message, index },
+                            text: Some(text.to_owned()),
+                            estimated_tokens: None,
+                            parent,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                let index = index_of(event);
+                if matches!(
+                    &self.open_thinking,
+                    Some((ItemKey::Block { message: open, index: open_index }, _))
+                        if open == &message && *open_index == index
+                ) {
+                    self.open_thinking = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn result(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        if let Some(last) = &turn.last_usage {
+            let used = last
+                .input
+                .saturating_add(last.cache_read)
+                .saturating_add(last.cache_write);
+            let window = last.model.as_ref().and_then(|model| {
+                line.get("modelUsage")
+                    .and_then(|usage| usage.get(&model.0))
+                    .and_then(|entry| entry.get("contextWindow"))
+                    .and_then(Value::as_u64)
+            });
+            if let Some(window) = window {
+                let context = ContextUse { used, window };
+                if self.last_context != Some(context) {
+                    self.last_context = Some(context);
+                    out.push(DriverEvent::ContextUpdated { context });
+                }
+            }
+        }
+        let is_error = line
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let terminal = line
+            .get("terminal_reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let subtype = line
+            .get("subtype")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let num_turns = line.get("num_turns").and_then(Value::as_u64);
+        let reason = if !is_error {
+            if num_turns == Some(0) && turn.compacted {
+                TurnEnd::Compaction
+            } else {
+                TurnEnd::Completed
+            }
+        } else if terminal.starts_with("aborted_") {
+            if turn.interrupt_sent {
+                TurnEnd::Interrupted(InterruptCause::User)
+            } else {
+                TurnEnd::Interrupted(InterruptCause::Agent)
+            }
+        } else if subtype == "error_max_turns" {
+            TurnEnd::MaxTurns
+        } else {
+            TurnEnd::Failed
+        };
+        if reason == TurnEnd::Failed && !turn.error_reported {
+            let text = line
+                .get("result")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(terminal);
+            out.push(DriverEvent::Error(AgentError::Other {
+                message: text.to_owned(),
+                retryable: false,
+            }));
+        }
+        out.push(DriverEvent::TurnEnded {
+            inputs: turn.inputs,
+            reason,
+            usage: usage_of(line.get("usage")),
+            cost: cost_of(line.get("model_usage_since_last_result")),
+            duration_ms: line.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+        });
+        self.pending = std::mem::take(&mut self.unconfirmed);
+    }
+
+    fn rate_limit(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(windows) = line
+            .get("rate_limit_info")
+            .and_then(|info| info.get("unifiedWindows"))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        let reading = windows
+            .iter()
+            .map(|(name, window)| LimitWindow {
+                kind: match name.as_str() {
+                    "five_hour" => WindowKind::Session,
+                    "seven_day" => WindowKind::Week,
+                    other => WindowKind::Other(other.to_owned()),
+                },
+                used_pct: window
+                    .get("utilization")
+                    .and_then(Value::as_f64)
+                    .map(|fraction| (fraction * 100.0) as f32),
+                resets_at: window
+                    .get("resetsAt")
+                    .and_then(Value::as_i64)
+                    .map(|seconds| Timestamp::new(seconds.saturating_mul(1000))),
+                status: match window.get("status").and_then(Value::as_str) {
+                    Some("allowed") => LimitStatus::Allowed,
+                    Some("allowed_warning") => LimitStatus::Warning,
+                    Some("rejected") => LimitStatus::Rejected,
+                    _ => LimitStatus::Unknown,
+                },
+            })
+            .collect();
+        out.push(DriverEvent::LimitsObserved {
+            limits: LimitsReading::Windows(reading),
+        });
+    }
+
+    fn control_response(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(response) = line.get("response") else {
+            return;
+        };
+        let Some(request_id) = response.get("request_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(our) = self.our_requests.remove(request_id) else {
+            return;
+        };
+        if response.get("subtype").and_then(Value::as_str) != Some("success") {
+            return;
+        }
+        let payload = response.get("response");
+        match our.subtype.as_str() {
+            "set_model" => self.config(
+                payload
+                    .and_then(|payload| payload.get("model"))
+                    .and_then(Value::as_str),
+                None,
+                None,
+                out,
+            ),
+            "set_permission_mode" => self.config(
+                None,
+                None,
+                payload
+                    .and_then(|payload| payload.get("mode"))
+                    .and_then(Value::as_str),
+                out,
+            ),
+            "get_settings" => {
+                let applied = payload.and_then(|payload| payload.get("applied"));
+                self.config(
+                    applied
+                        .and_then(|applied| applied.get("model"))
+                        .and_then(Value::as_str),
+                    applied
+                        .and_then(|applied| applied.get("effort"))
+                        .and_then(Value::as_str),
+                    None,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn control_request(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(request) = line.get("request") else {
+            return;
+        };
+        if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+            return;
+        }
+        let request_id = line
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let tool_name = request
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let tool_use_id = request
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let input = request.get("input").cloned().unwrap_or(Value::Null);
+        let req = AgentRequestId::new(request_id);
+        let item = ItemKey::Tool(tool_use_id.to_owned());
+        self.open_requests.push(OpenRequest {
+            id: req.clone(),
+            tool_use_id: tool_use_id.to_owned(),
+            input: input.clone(),
+        });
+        match tool_name {
+            "AskUserQuestion" => out.push(DriverEvent::QuestionAsked {
+                req,
+                item,
+                questions: questions_of(&input),
+            }),
+            "ExitPlanMode" => out.push(DriverEvent::PlanReady {
+                req,
+                item,
+                plan: input
+                    .get("plan")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            }),
+            _ => {
+                let subject = subject(tool_name, &input).unwrap_or_else(|| compact(&input));
+                let reason = request
+                    .get("description")
+                    .or_else(|| request.get("decision_reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let blocked_path = request
+                    .get("blocked_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                out.push(DriverEvent::PermissionRequested {
+                    req,
+                    item,
+                    tool: tool_kind(tool_name),
+                    subject,
+                    reason,
+                    blocked_path,
+                });
+            }
+        }
+    }
+
+    fn cancel_request(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(request_id) = line.get("request_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(position) = self
+            .open_requests
+            .iter()
+            .position(|open| open.id.as_str() == request_id)
+        else {
+            return;
+        };
+        let open = self.open_requests.remove(position);
+        if let Some(tool) = self.tools.get_mut(&open.tool_use_id) {
+            tool.withdrawn = true;
+        }
+        out.push(DriverEvent::RequestCancelled { req: open.id });
+    }
+
+    fn tool_progress(&mut self, line: &Value, out: &mut Vec<DriverEvent>) {
+        let Some(tool_id) = line.get("parent_tool_use_id").and_then(Value::as_str) else {
+            return;
+        };
+        let elapsed_ms = line
+            .get("elapsed_time_seconds")
+            .and_then(Value::as_f64)
+            .map(|seconds| (seconds.max(0.0) * 1000.0) as u64)
+            .unwrap_or(0);
+        out.push(DriverEvent::ToolCallProgress {
+            item: ItemKey::Tool(tool_id.to_owned()),
+            elapsed_ms,
+        });
+    }
+
+    fn agent_error(&self, code: &str, message: &Value) -> AgentError {
+        match code {
+            "authentication_failed" => AgentError::NotSignedIn,
+            "billing_error" => AgentError::Billing,
+            "rate_limit" => AgentError::RateLimited { resets_at: None },
+            "overloaded" => AgentError::Overloaded,
+            "model_not_found" => AgentError::InvalidModel(
+                self.model
+                    .as_ref()
+                    .map(|model| model.0.clone())
+                    .unwrap_or_default(),
+            ),
+            "invalid_request" => AgentError::InvalidRequest(text_of(message)),
+            "server_error" => AgentError::Server(text_of(message)),
+            "max_output_tokens" => AgentError::MaxOutputTokens,
+            other => AgentError::Other {
+                message: other.to_owned(),
+                retryable: false,
+            },
+        }
     }
 }
 
-const fn not_implemented() -> DriverError {
-    DriverError::NotImplemented {
-        what: "the Claude Code stream parser",
+/// Reads an input id from the text of a UUID.
+fn input_id(text: &str) -> Option<InputId> {
+    serde_json::from_value(Value::String(text.to_owned())).ok()
+}
+
+/// Reads a non-negative number field.
+fn number(value: &Value, field: &str) -> u64 {
+    value.get(field).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The `index` of a stream event.
+fn index_of(event: &Value) -> u32 {
+    event
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| u32::try_from(index).ok())
+        .unwrap_or(0)
+}
+
+/// The line's `parent_tool_use_id` as an item key.
+fn parent_of(line: &Value) -> Option<ItemKey> {
+    line.get("parent_tool_use_id")
+        .and_then(Value::as_str)
+        .map(|id| ItemKey::Tool(id.to_owned()))
+}
+
+/// The permission mode a Claude Code name means, if Simmr has one for it.
+pub(crate) fn mode_of(name: &str) -> Option<PermissionMode> {
+    match name {
+        "default" | "manual" => Some(PermissionMode::AskFirst),
+        "acceptEdits" => Some(PermissionMode::AcceptEdits),
+        "plan" => Some(PermissionMode::PlanOnly),
+        "bypassPermissions" => Some(PermissionMode::FullAccess),
+        _ => None,
+    }
+}
+
+/// The effort a Claude Code name means.
+pub(crate) fn effort_of(name: &str) -> Option<Effort> {
+    match name {
+        "minimal" => Some(Effort::Minimal),
+        "low" => Some(Effort::Low),
+        "medium" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "xhigh" => Some(Effort::XHigh),
+        "max" => Some(Effort::Max),
+        _ => None,
+    }
+}
+
+/// The normalised kind of a Claude Code tool.
+fn tool_kind(name: &str) -> ToolKind {
+    match name {
+        "Read" => ToolKind::Read,
+        "Edit" | "MultiEdit" | "NotebookEdit" => ToolKind::Edit,
+        "Write" => ToolKind::Write,
+        "Bash" => ToolKind::Run,
+        "Glob" | "Grep" => ToolKind::Search,
+        "WebFetch" | "WebSearch" => ToolKind::Fetch,
+        "Task" | "Agent" => ToolKind::Subagent,
+        "AskUserQuestion" => ToolKind::Ask,
+        "ExitPlanMode" => ToolKind::Plan,
+        _ => match mcp_name(name) {
+            Some((server, tool)) => ToolKind::Mcp { server, tool },
+            None => ToolKind::Other(name.to_owned()),
+        },
+    }
+}
+
+/// Splits an `mcp__<server>__<tool>` name.
+fn mcp_name(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    Some((server.to_owned(), tool.to_owned()))
+}
+
+/// The exact command, path, address or pattern a call acts on, when it has one.
+fn subject(name: &str, input: &Value) -> Option<String> {
+    let field = match name {
+        "Bash" => "command",
+        "Read" | "Write" | "Edit" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        "Glob" | "Grep" => "pattern",
+        "WebFetch" => "url",
+        "WebSearch" | "ToolSearch" => "query",
+        _ => {
+            return if mcp_name(name).is_some() {
+                Some(compact(input))
+            } else {
+                None
+            };
+        }
+    };
+    input.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// One line describing a call: its description, else its subject, else its name.
+fn title(name: &str, input: &Value, subject: Option<&str>) -> String {
+    input
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|description| !description.is_empty())
+        .map(str::to_owned)
+        .or_else(|| subject.map(str::to_owned))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// The input as compact JSON, with sorted keys.
+fn compact(input: &Value) -> String {
+    serde_json::to_string(input).unwrap_or_default()
+}
+
+/// The text of an assistant message's text blocks.
+fn text_of(message: &Value) -> String {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The questions of an `AskUserQuestion` input.
+fn questions_of(input: &Value) -> Vec<Question> {
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(|questions| {
+            questions
+                .iter()
+                .map(|question| Question {
+                    header: question
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    text: question
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    options: question
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|options| {
+                            options
+                                .iter()
+                                .map(|option| QuestionOption {
+                                    label: option
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    description: option
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    multi_select: question
+                        .get("multiSelect")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The token counts of a usage object.
+fn usage_of(usage: Option<&Value>) -> Usage {
+    let Some(usage) = usage else {
+        return Usage::default();
+    };
+    Usage {
+        input: number(usage, "input_tokens"),
+        output: number(usage, "output_tokens"),
+        cache_read: number(usage, "cache_read_input_tokens"),
+        cache_write: number(usage, "cache_creation_input_tokens"),
+        reasoning: 0,
+    }
+}
+
+/// The cost of a turn from `model_usage_since_last_result`.
+fn cost_of(model_usage: Option<&Value>) -> TurnCost {
+    let Some(entries) = model_usage.and_then(Value::as_object) else {
+        return TurnCost::Reported {
+            usd: UsdMicros::new(0),
+            basis: CostBasis::ListPrice,
+        };
+    };
+    let mut total = 0.0_f64;
+    let mut list_price = true;
+    for entry in entries.values() {
+        total += entry.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0);
+        match entry.get("costBasis").and_then(Value::as_str) {
+            None | Some("list") => {}
+            Some(_) => list_price = false,
+        }
+    }
+    let basis = if list_price {
+        CostBasis::ListPrice
+    } else {
+        CostBasis::Billed
+    };
+    // Halves go to the even micro-dollar: the agent prints cost as a decimal dollar
+    // figure, and a figure that lands exactly on half a micro-dollar should not drift
+    // upward on every turn.
+    TurnCost::Reported {
+        usd: UsdMicros::new((total * 1_000_000.0).round_ties_even() as i64),
+        basis,
     }
 }
 
@@ -214,24 +1476,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_placeholder_reports_a_typed_error() {
-        let mut parser = StreamParser::new(Some(NativeSessionId::new("s")));
-        assert_eq!(parser.expected(), Some(&NativeSessionId::new("s")));
+    fn unknown_messages_and_fields_are_skipped() {
+        let mut parser = StreamParser::new(None);
+        for line in [
+            "{}",
+            "null",
+            "[]",
+            r#"{"type": "something_new", "field": {"nested": [1, 2]}}"#,
+            r#"{"type": "system", "subtype": "a_new_one"}"#,
+            r#"{"type": "stream_event", "event": {"type": "a_new_event"}}"#,
+            r#"{"type": "assistant", "message": "not an object"}"#,
+            r#"{"type": "user", "message": {"content": 7}}"#,
+            r#"{"type": "result", "usage": "not an object"}"#,
+        ] {
+            assert!(parser.received(line).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_broken_line_is_a_protocol_error_not_a_panic() {
+        let mut parser = StreamParser::new(None);
         assert!(matches!(
-            parser.received("{}"),
-            Err(DriverError::NotImplemented { .. })
+            parser.received("this is not json"),
+            Err(DriverError::Protocol(_))
         ));
-        assert!(matches!(
-            parser.sent(&serde_json::json!({})),
-            Err(DriverError::NotImplemented { .. })
-        ));
-        assert!(matches!(
-            parser.signalled(15),
-            Err(DriverError::NotImplemented { .. })
-        ));
-        assert!(matches!(
-            parser.exited(ExitInfo::default(), ""),
-            Err(DriverError::NotImplemented { .. })
-        ));
+    }
+
+    #[test]
+    fn a_canary_in_an_answer_never_reaches_an_event() {
+        const CANARY: &str = "canary-secret-2Xq";
+        let mut parser = StreamParser::new(None);
+        let ask = serde_json::json!({
+            "type": "control_request",
+            "request_id": "ask-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_1",
+                "input": {"questions": [{"question": "Pick", "header": "H", "options": [], "multiSelect": false}]}
+            }
+        });
+        let mut events = parser.received(&ask.to_string()).unwrap();
+        let answer = serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "ask-1",
+                "response": {"behavior": "allow", "updatedInput": {"answers": {"Pick": CANARY}}}
+            }
+        });
+        parser.sent(&answer).unwrap();
+        let result = serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
+            "tool_use_result": "done"
+        });
+        events.extend(parser.received(&result.to_string()).unwrap());
+        events.extend(parser.exited(ExitInfo::default(), "").unwrap());
+        for event in &events {
+            let json = serde_json::to_string(event).unwrap();
+            assert!(!json.contains(CANARY), "{json}");
+            assert!(!format!("{event:?}").contains(CANARY));
+        }
+    }
+
+    #[test]
+    fn mutating_fixture_lines_never_panics() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut checked = 0_u32;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                // Only the agent's own lines reach the parser.
+                if value.get("dir").and_then(Value::as_str) != Some("recv") {
+                    continue;
+                }
+                let Some(inner) = value.get_mut("line").map(Value::take) else {
+                    continue;
+                };
+                for mutation in 0..4 {
+                    let mut parser = StreamParser::new(None);
+                    let mut inner = inner.clone();
+                    match mutation {
+                        0 => inner = Value::String("mutated".to_owned()),
+                        1 => {
+                            if let Some(object) = inner.as_object_mut() {
+                                object.insert("type".to_owned(), Value::from(7_u64));
+                            }
+                        }
+                        2 => {
+                            if let Some(object) = inner.as_object_mut() {
+                                object.clear();
+                            }
+                        }
+                        _ => {
+                            if let Some(object) = inner.as_object_mut() {
+                                for key in ["event", "message", "usage", "request", "response"] {
+                                    if let Some(field) = object.get_mut(key) {
+                                        *field = Value::Array(vec![Value::Null]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let text = inner.to_string();
+                    let _ = parser.received(&text);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100, "the fixtures were exercised");
     }
 }
