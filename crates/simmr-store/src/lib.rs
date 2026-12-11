@@ -88,6 +88,7 @@ pub mod migrate;
 mod no_secret;
 pub mod payload;
 pub mod projection;
+mod read;
 mod store;
 mod upcast;
 
@@ -107,7 +108,8 @@ pub use event::{Event, EventKind, EventPayload};
 pub use migrate::{Migrated, Migration, migrate};
 pub use no_secret::NoSecret;
 pub use projection::{PROJECTIONS, Projection, ProjectionDump};
-pub use store::{REBUILD_BATCH, Reader, Snapshot, Store};
+pub use read::{MAX_TRANSCRIPT_PAGE, Reader, Snapshot};
+pub use store::{REBUILD_BATCH, Store};
 
 #[cfg(test)]
 mod tests {
