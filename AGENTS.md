@@ -16,7 +16,12 @@ cargo test --workspace
 
 - Crates live in `crates/` and are named `simmr-*`. Shared dependency versions go in `[workspace.dependencies]` in the root `Cargo.toml`.
 - Edition 2024. The toolchain is pinned in `rust-toolchain.toml`; do not change it as part of other work.
-- Licenses: every dependency must be permissively licensed (MIT, Apache-2.0 including the LLVM exception, BSD, ISC, Zlib, Unicode). No GPL, LGPL or AGPL code or dependencies. `deny.toml` enforces this in CI.
+- Licenses: every dependency must be permissively licensed (MIT, Apache-2.0 including the LLVM exception, BSD, 0BSD, BSL-1.0, ISC, Zlib, Unicode). No GPL, LGPL or AGPL code or dependencies. `deny.toml` enforces this in CI. The only exceptions, each used unmodified:
+  - per crate: CC0-1.0 for `notify` and `tiny-keccak`; MPL-2.0 for `option-ext`, `cbindgen` and `dwrote`;
+  - OFL-1.1 for embedded font files, with their licence texts committed beside them;
+  - to be added with the browser pane: the CEF runtime, loaded dynamically, downloaded on first use and shipped with its credits and an offer of source.
+
+  A new exception needs the maintainer's approval, and the third-party notices name every exception.
 - No `unsafe` unless the change is about FFI, and then with a `// SAFETY:` comment on each block.
 - Library crates return typed errors with `thiserror`. Do not `unwrap` or `expect` outside tests, except on invariants explained in a comment.
 - Public items get a doc comment that says what the item is for.
