@@ -110,12 +110,15 @@ pub enum VersionSupport {
 /// How the agent is signed in, as the agent itself reports it.
 ///
 /// Simmr never opens credential files to find out. The plan name is held in memory for the
-/// plan badge and is not printed by `Debug`, so it does not reach a log line.
+/// plan badge: `Debug` does not print it and serialising leaves it out, so it reaches no
+/// log line, journal or message. Code that shows it reads the field.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccountKind {
     /// A subscription plan.
     Subscription {
-        /// The plan's name as the agent reports it.
+        /// The plan's name as the agent reports it. Never serialised; empty after
+        /// deserialising.
+        #[serde(skip_serializing, default)]
         plan: String,
     },
     /// An API key.
@@ -224,10 +227,18 @@ mod tests {
     }
 
     #[test]
-    fn debug_hides_the_plan_name() {
+    fn debug_and_serialising_leave_out_the_plan_name() {
         let account = AccountKind::Subscription {
             plan: "canary-plan".to_owned(),
         };
         assert!(!format!("{account:?}").contains("canary-plan"));
+        let json = serde_json::to_string(&account).unwrap();
+        assert_eq!(json, r#"{"Subscription":{}}"#);
+        assert_eq!(
+            serde_json::from_str::<AccountKind>(&json).unwrap(),
+            AccountKind::Subscription {
+                plan: String::new()
+            }
+        );
     }
 }

@@ -22,8 +22,9 @@
 //! ```
 //!
 //! - **Inputs.** The engine chooses its own [`InputId`]s. The fake binds the script's input
-//!   ids to the engine's in order: the first distinct input id the script mentions stands
-//!   for the first input sent, and so on. Emitted events carry the engine's ids.
+//!   ids to the engine's as it emits events: a script id seen for the first time takes the
+//!   oldest input the engine sent that no script id has taken yet. Emitted events carry the
+//!   engine's ids, and branches not taken bind nothing.
 //! - **Requests.** A `PermissionRequested`, `QuestionAsked` or `PlanReady` opens a request
 //!   until it is answered or a `RequestCancelled` closes it. `respond` to a request that is
 //!   not open fails with [`DriverError::UnknownRequest`]. A `respond` expectation matches
@@ -31,12 +32,22 @@
 //!   checks the kind of answer, and `branches` continue the script by the answer given.
 //! - **Interrupts** are honoured at any time while a turn runs. If the script expects one
 //!   later in the turn, the fake skips to it. Otherwise it drops the rest of the turn,
-//!   withdraws open requests and ends the turn as
-//!   [`TurnEnd::Interrupted`]`(`[`InterruptCause::User`]`)`.
+//!   including a turn end that waits in a branch of an answer not given yet, withdraws open
+//!   requests and ends the turn as [`TurnEnd::Interrupted`]`(`[`InterruptCause::User`]`)`.
+//!   Skipping may drop `respond` expectations, whose requests the interrupt withdraws, but
+//!   no other kind: an interrupt that would skip a `send`, `configure`, `compact` or `query`
+//!   the script expects fails with [`DriverError::Script`] and changes nothing.
 //! - **Shutdown** ends the replay at any point.
+//! - **Checking the end.** Every error a call returned is recorded, also when the code
+//!   under test swallowed it. [`FakeDriver::assert_finished`] fails a test when there was
+//!   one, or when a started session still has expectations left.
+//!
+//! The fake runs each session in a task of its own, so [`Driver::start`] must be called
+//! within a Tokio runtime.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -191,7 +202,11 @@ impl FakeScript {
     /// [`DriverError::Io`] when the file cannot be read, and the errors of
     /// [`FakeScript::parse`].
     pub fn load(path: &Path) -> DriverResult<Self> {
-        Self::parse(&std::fs::read_to_string(path)?)
+        let text = std::fs::read_to_string(path).map_err(|source| DriverError::Io {
+            context: "reading a fake agent script",
+            source,
+        })?;
+        Self::parse(&text)
     }
 
     /// A script of the given steps; step `n` counts as line `n + 1`.
@@ -283,32 +298,6 @@ impl FakeScript {
     pub fn steps(&self) -> impl Iterator<Item = &ScriptStep> {
         self.steps.iter().map(|line| &line.step)
     }
-
-    /// Distinct input ids in order of first mention, branches included.
-    fn input_order(&self) -> Vec<InputId> {
-        fn walk(steps: &[&ScriptStep], out: &mut Vec<InputId>) {
-            for step in steps {
-                match step {
-                    ScriptStep::Emit { emit, .. } => {
-                        for input in inputs_of(emit) {
-                            if !out.contains(input) {
-                                out.push(*input);
-                            }
-                        }
-                    }
-                    ScriptStep::Expect(Expect::Respond { branches, .. }) => {
-                        for branch in branches.values() {
-                            walk(&branch.iter().collect::<Vec<_>>(), out);
-                        }
-                    }
-                    ScriptStep::Expect(_) => {}
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(&self.steps().collect::<Vec<_>>(), &mut out);
-        out
-    }
 }
 
 /// Whether the event is one that only happens once a turn is being stopped.
@@ -344,20 +333,32 @@ const fn request_of(event: &DriverEvent) -> Option<&AgentRequestId> {
     }
 }
 
-fn inputs_of(event: &DriverEvent) -> &[InputId] {
-    match event {
-        DriverEvent::TurnStarted { inputs } | DriverEvent::TurnEnded { inputs, .. } => inputs,
-        DriverEvent::InputFolded { input } => std::slice::from_ref(input),
-        _ => &[],
-    }
-}
-
 /// A [`Driver`] that replays a [`FakeScript`] on every start.
+///
+/// [`Driver::start`] spawns a task, so it must run within a Tokio runtime. Clones share
+/// the record [`FakeDriver::assert_finished`] checks.
 #[derive(Clone, Debug)]
 pub struct FakeDriver {
     kind: AgentKind,
     caps: Capabilities,
     script: FakeScript,
+    log: Arc<Mutex<FakeLog>>,
+}
+
+/// What the fake's sessions recorded, for [`FakeDriver::assert_finished`].
+#[derive(Debug, Default)]
+struct FakeLog {
+    /// Errors returned to the engine, in order, with their session.
+    failures: Vec<String>,
+    /// Per started session, the first expectation not met yet, if any.
+    left: Vec<Option<String>>,
+}
+
+impl FakeLog {
+    fn lock(log: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        // A panic elsewhere cannot leave the record half-written in a way that matters.
+        log.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl FakeDriver {
@@ -368,7 +369,37 @@ impl FakeDriver {
             kind: AgentKind::ClaudeCode,
             caps: Self::full_caps(),
             script,
+            log: Arc::default(),
         }
+    }
+
+    /// What went wrong so far, in every session this fake started: errors returned to the
+    /// engine, and expectations not met yet. Empty when everything went as scripted.
+    #[must_use]
+    pub fn problems(&self) -> Vec<String> {
+        let log = FakeLog::lock(&self.log);
+        let mut problems = log.failures.clone();
+        problems.extend(log.left.iter().enumerate().filter_map(|(n, left)| {
+            left.as_ref()
+                .map(|left| format!("session {}: still expects {left}", n + 1))
+        }));
+        problems
+    }
+
+    /// Fails the test unless every session this fake started went exactly as scripted:
+    /// no call returned an error and no expectation is left.
+    ///
+    /// # Panics
+    ///
+    /// When [`FakeDriver::problems`] is not empty, listing them.
+    #[track_caller]
+    pub fn assert_finished(&self) {
+        let problems = self.problems();
+        assert!(
+            problems.is_empty(),
+            "the fake agent did not finish as scripted:\n{}",
+            problems.join("\n")
+        );
     }
 
     /// Uses these capabilities, to test the engine against agents that lack some.
@@ -444,7 +475,14 @@ impl Driver for FakeDriver {
             };
             let (event_tx, events) = mpsc::channel(Session::EVENT_CAPACITY);
             let (command_tx, commands) = mpsc::channel(16);
-            let runner = Runner::new(&self.script, self.caps.clone(), event_tx, commands);
+            let number = {
+                let mut log = FakeLog::lock(&self.log);
+                log.left.push(None);
+                log.left.len()
+            };
+            let mut runner = Runner::new(&self.script, self.caps.clone(), event_tx, commands);
+            runner.log = Some((Arc::clone(&self.log), number));
+            runner.record_left();
             tokio::spawn(runner.run());
             Ok(Session {
                 control: Box::new(FakeControl {
@@ -474,6 +512,20 @@ enum Call {
     Compact,
     Query(SessionQuery),
     Shutdown(Shutdown),
+}
+
+impl Call {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Send(_) => "send",
+            Self::Respond(..) => "respond",
+            Self::Interrupt => "interrupt",
+            Self::Configure(_) => "configure",
+            Self::Compact => "compact",
+            Self::Query(_) => "query",
+            Self::Shutdown(_) => "shutdown",
+        }
+    }
 }
 
 /// What the runner answers a call with.
@@ -568,10 +620,10 @@ struct Runner {
     commands: mpsc::Receiver<Command>,
     /// Calls that arrived while an event was delayed, in order.
     deferred: VecDeque<Command>,
-    /// The script's input ids, in the order engine inputs bind to them.
-    input_order: Vec<InputId>,
+    /// Script input ids bound to the engine's.
     bound: HashMap<InputId, InputId>,
-    sends: usize,
+    /// Inputs the engine sent that no script id has taken yet, oldest first.
+    unbound: VecDeque<InputId>,
     open_requests: Vec<AgentRequestId>,
     /// The inputs of the running turn, when one runs.
     turn: Option<Vec<InputId>>,
@@ -579,6 +631,8 @@ struct Runner {
     ended: Option<ExitInfo>,
     /// The line after the last one in the script, for errors at its end.
     end_line: usize,
+    /// Where to record failures and what is left, with this session's number.
+    log: Option<(Arc<Mutex<FakeLog>>, usize)>,
 }
 
 impl Runner {
@@ -594,13 +648,37 @@ impl Runner {
             events,
             commands,
             deferred: VecDeque::new(),
-            input_order: script.input_order(),
             bound: HashMap::new(),
-            sends: 0,
+            unbound: VecDeque::new(),
             open_requests: Vec::new(),
             turn: None,
             ended: None,
             end_line: script.steps.last().map_or(1, |last| last.line + 1),
+            log: None,
+        }
+    }
+
+    /// Records the first expectation still waiting in the queue.
+    fn record_left(&self) {
+        if let Some((log, number)) = &self.log {
+            let left = self.queue.iter().find_map(|line| match &line.step {
+                ScriptStep::Expect(_) => {
+                    Some(format!("{} (line {})", describe(&line.step), line.line))
+                }
+                ScriptStep::Emit { .. } => None,
+            });
+            if let Some(slot) = FakeLog::lock(log).left.get_mut(number - 1) {
+                *slot = left;
+            }
+        }
+    }
+
+    /// Records an error returned to the engine.
+    fn record_failure(&self, call: &str, err: &DriverError) {
+        if let Some((log, number)) = &self.log {
+            FakeLog::lock(log)
+                .failures
+                .push(format!("session {number}: {call}: {err}"));
         }
     }
 
@@ -618,7 +696,14 @@ impl Runner {
             };
             let (call, reply) = command;
             let shutting_down = matches!(call, Call::Shutdown(_));
+            let name = call.name();
             let answer = self.handle(call).await;
+            if let Err(err) = &answer {
+                self.record_failure(name, err);
+            }
+            if !shutting_down {
+                self.record_left();
+            }
             // The engine may have stopped waiting; nothing to do then.
             let _ = reply.send(answer);
             if shutting_down {
@@ -669,6 +754,10 @@ impl Runner {
                 command = self.commands.recv() => match command {
                     Some((Call::Interrupt, reply)) => {
                         let answer = self.interrupt().await;
+                        if let Err(err) = &answer {
+                            self.record_failure("interrupt", err);
+                        }
+                        self.record_left();
                         let _ = reply.send(answer);
                         return false;
                     }
@@ -691,7 +780,7 @@ impl Runner {
                 self.turn = Some(inputs.clone());
             }
             DriverEvent::InputFolded { input } => {
-                *input = self.bound.get(input).copied().unwrap_or(*input);
+                *input = self.map_input(*input);
                 if let Some(turn) = &mut self.turn {
                     turn.push(*input);
                 }
@@ -714,9 +803,24 @@ impl Runner {
         self.events.send(event).await.is_ok()
     }
 
-    fn map_inputs(&self, inputs: &mut [InputId]) {
+    /// The engine's id for a script input id, binding it to the oldest unbound input when
+    /// the script names it for the first time.
+    fn map_input(&mut self, script_id: InputId) -> InputId {
+        if let Some(real) = self.bound.get(&script_id) {
+            return *real;
+        }
+        match self.unbound.pop_front() {
+            Some(real) => {
+                self.bound.insert(script_id, real);
+                real
+            }
+            None => script_id,
+        }
+    }
+
+    fn map_inputs(&mut self, inputs: &mut [InputId]) {
         for input in inputs {
-            *input = self.bound.get(input).copied().unwrap_or(*input);
+            *input = self.map_input(*input);
         }
     }
 
@@ -733,10 +837,7 @@ impl Runner {
                     return Err(DriverError::WrongState("running a turn"));
                 }
                 self.take_head("send", |expect| matches!(expect, Expect::Send))?;
-                if let Some(script_id) = self.input_order.get(self.sends) {
-                    self.bound.insert(*script_id, input.id);
-                }
-                self.sends += 1;
+                self.unbound.push_back(input.id);
                 Ok(Answer::Done)
             }
             Call::Respond(req, reply) => self.respond(&req, &reply),
@@ -847,35 +948,45 @@ impl Runner {
         if self.turn.is_none() {
             return Ok(Answer::Done);
         }
+        // Where the running turn ends: its `TurnEnded`, or an answer whose branches hold it.
+        let turn_end = self.queue.iter().position(|line| ends_turn(&line.step));
+        let in_turn = turn_end.unwrap_or(self.queue.len());
         // An interrupt the script expects later in this turn: skip to it.
-        let turn_end = self
-            .queue
-            .iter()
-            .position(|line| {
-                matches!(
-                    line.step,
-                    ScriptStep::Emit {
-                        emit: DriverEvent::TurnEnded { .. },
-                        ..
-                    }
-                )
-            })
-            .unwrap_or(self.queue.len());
         let expected = self
             .queue
             .iter()
-            .take(turn_end)
+            .take(in_turn)
             .position(|line| matches!(line.step, ScriptStep::Expect(Expect::Interrupt)));
         if let Some(position) = expected {
+            self.check_skippable(position)?;
             self.queue.drain(..=position);
             return Ok(Answer::Done);
         }
         // Otherwise end the turn here, as an agent would.
-        let drop_to = (turn_end + 1).min(self.queue.len());
+        let drop_to = turn_end.map_or(self.queue.len(), |end| end + 1);
+        self.check_skippable(drop_to)?;
         self.queue.drain(..drop_to);
         self.end_turn(TurnEnd::Interrupted(InterruptCause::User), TurnCost::None)
             .await;
         Ok(Answer::Done)
+    }
+
+    /// Fails when dropping the first `count` steps would skip an expectation other than an
+    /// answer to a request, which the interrupt withdraws.
+    fn check_skippable(&self, count: usize) -> DriverResult<()> {
+        let skipped = self.queue.iter().take(count).find(|line| {
+            matches!(&line.step, ScriptStep::Expect(expect) if !matches!(expect, Expect::Respond { .. }))
+        });
+        match skipped {
+            Some(line) => Err(DriverError::Script {
+                line: line.line,
+                message: format!(
+                    "the interrupt would skip the expected {}",
+                    describe(&line.step)
+                ),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Withdraws open requests and ends the running turn.
@@ -927,9 +1038,25 @@ impl Runner {
                 }
             }
         }
+        self.record_left();
         self.queue.clear();
         self.emit(DriverEvent::SessionEnded { exit }).await;
         exit
+    }
+}
+
+/// Whether the step ends a turn: a `TurnEnded`, or an expected answer one of whose branches
+/// holds a `TurnEnded`.
+fn ends_turn(step: &ScriptStep) -> bool {
+    match step {
+        ScriptStep::Emit {
+            emit: DriverEvent::TurnEnded { .. },
+            ..
+        } => true,
+        ScriptStep::Expect(Expect::Respond { branches, .. }) => {
+            branches.values().flatten().any(ends_turn)
+        }
+        _ => false,
     }
 }
 

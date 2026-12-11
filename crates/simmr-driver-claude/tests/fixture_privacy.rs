@@ -1,11 +1,12 @@
 //! Checks that the recorded sessions and golden files publish nothing personal.
 //!
-//! Every file in `tests/fixtures/` and `tests/golden/` is scanned line by line, and again
+//! Every file in `tests/fixtures/` and `tests/golden/`, and the fixtures' README, is
+//! scanned line by line, and again
 //! with streamed chunks joined: Claude Code streams text and tool input in pieces, and a
 //! value split across two pieces escapes a line-by-line check. The check fails on:
 //!
-//! - the login name and home directory of the machine running the test, read from the
-//!   environment (never written down here);
+//! - the login name, home directory and host name of the machine running the test, read
+//!   from the environment and `/etc/hostname` (never written down here);
 //! - e-mail addresses and `@domain` names;
 //! - API keys, `sk-` tokens, bearer tokens and GitHub tokens;
 //! - real API ids (`msg_`, `req_`, `toolu_` followed by an opaque token) and UUIDs that are
@@ -31,6 +32,9 @@ use serde_json::Value;
 /// Account names that are ordinary words or this check's own placeholders, and so say
 /// nothing about anyone: the fixtures use `user`, and CI machines run as these.
 const GENERIC_LOGINS: &[&str] = &["user", "root", "runner", "runneradmin", "ubuntu", "admin"];
+
+/// Host names that say nothing about anyone; the fixtures use `host`.
+const GENERIC_HOSTS: &[&str] = &["host", "localhost", "localhost.localdomain"];
 
 struct Check {
     name: &'static str,
@@ -117,6 +121,15 @@ fn machine_terms() -> Vec<(&'static str, String)> {
         .to_lowercase();
     if home.len() > 1 && home != "/home/user" {
         terms.push(("this machine's home directory", home));
+    }
+    let host = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if host.len() >= 3 && !GENERIC_HOSTS.contains(&host.as_str()) {
+        terms.push(("this machine's host name", host));
     }
     terms
 }
@@ -221,6 +234,11 @@ fn read_dir_texts(dir: &Path, make: fn(&str, &str) -> Vec<Text>) -> Vec<Text> {
 fn recorded_sessions_and_golden_files_publish_nothing_personal() {
     let mut texts = read_dir_texts(&common::fixtures_dir(), fixture_texts);
     texts.extend(read_dir_texts(&common::golden_dir(), golden_texts));
+    let readme = std::fs::read_to_string(common::fixtures_dir().join("README.md")).unwrap();
+    texts.extend(readme.lines().enumerate().map(|(n, line)| Text {
+        origin: format!("fixtures/README.md:{}", n + 1),
+        text: line.to_owned(),
+    }));
     assert!(texts.len() > 1000, "the fixtures are present");
 
     let findings = scan(&texts, &checks(), &machine_terms());
@@ -258,7 +276,7 @@ fn the_check_catches_each_kind_of_leak() {
         ),
         ("Authorization: Bearer abcdefgh.ijklmnop", "a bearer token"),
         ("ghp_abcdefghijklmnopqrstuvwxyz", "a GitHub token"),
-        ("msg_011ChvN5QwyUsFsupVu9qzqA", "a real API id"),
+        ("msg_01AbCdEfGhIjKlMnOpQrStUv", "a real API id"),
         (
             "01930000-0000-7000-8000-000000000001",
             "a UUID that is not a placeholder",

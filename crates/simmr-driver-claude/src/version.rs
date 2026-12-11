@@ -10,8 +10,9 @@ use simmr_driver::{AgentVersion, VersionError, VersionPolicy};
 /// The oldest Claude Code version the driver supports. Below it the agent is unavailable.
 pub const FLOOR: AgentVersion = AgentVersion::new(2, 1, 337);
 
-/// The newest Claude Code version the driver was tested with.
-pub const HIGHEST_TESTED: AgentVersion = AgentVersion::new(2, 1, 340);
+/// The newest Claude Code version the driver was tested with: the version the recorded
+/// sessions in `tests/fixtures/` report.
+pub const HIGHEST_TESTED: AgentVersion = AgentVersion::new(2, 1, 345);
 
 /// The driver's version policy.
 pub const POLICY: VersionPolicy = VersionPolicy {
@@ -83,7 +84,7 @@ mod tests {
         );
         assert_eq!(POLICY.support(HIGHEST_TESTED), VersionSupport::Supported);
         assert_eq!(
-            POLICY.support(AgentVersion::new(2, 1, 341)),
+            POLICY.support(AgentVersion::new(2, 1, 346)),
             VersionSupport::NewerThanTested
         );
         assert_eq!(
@@ -92,15 +93,44 @@ mod tests {
         );
     }
 
+    /// Every `claude_code_version` the recorded sessions report, in order.
+    fn recorded_versions() -> Vec<AgentVersion> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut versions = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                let line = &entry["line"];
+                let found = line["claude_code_version"]
+                    .as_str()
+                    .or_else(|| line["response"]["response"]["claude_code_version"].as_str());
+                if let Some(found) = found {
+                    versions.push(parse_version_output(found).unwrap());
+                }
+            }
+        }
+        versions.sort();
+        versions.dedup();
+        versions
+    }
+
     #[test]
-    fn every_recorded_version_is_supported() {
-        for recorded in ["2.1.337", "2.1.339", "2.1.340"] {
-            let version = parse_version_output(recorded).unwrap();
+    fn every_recorded_version_is_supported_and_the_newest_is_the_highest_tested() {
+        let versions = recorded_versions();
+        assert!(!versions.is_empty());
+        for version in &versions {
             assert_eq!(
-                POLICY.support(version),
+                POLICY.support(*version),
                 VersionSupport::Supported,
-                "{recorded}"
+                "{version}"
             );
         }
+        assert_eq!(versions.first(), Some(&FLOOR));
+        assert_eq!(versions.last(), Some(&HIGHEST_TESTED));
     }
 }

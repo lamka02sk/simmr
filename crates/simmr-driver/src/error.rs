@@ -44,9 +44,15 @@ pub enum DriverError {
     /// The agent refused a control request, with its own explanation.
     #[error("the agent refused: {0}")]
     Refused(String),
-    /// Starting or talking to the agent process failed.
-    #[error("could not run the agent")]
-    Io(#[from] std::io::Error),
+    /// Starting or talking to the agent process, or reading a file, failed.
+    #[error("{context}")]
+    Io {
+        /// What the driver was doing, such as "starting the agent".
+        context: &'static str,
+        /// The I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// A [`FakeDriver`](crate::FakeDriver) script saw a call it did not expect. The line is
     /// the script's, counted from 1.
     #[error("script line {line}: {message}")]

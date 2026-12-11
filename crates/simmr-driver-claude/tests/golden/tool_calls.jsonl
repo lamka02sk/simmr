@@ -11,14 +11,14 @@
 {"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000051"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
 {"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000051"}, "input": {"command": "python3 -c 'import calc; print(calc.sub(5, 3))'", "description": "Run sub(5, 3) from calc module"}, "title": "Run sub(5, 3) from calc module", "subject": "python3 -c 'import calc; print(calc.sub(5, 3))'"}}
 {"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000051"}, "outcome": "Ok", "output": {"text": "2", "structured": {"stdout": "2", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}}}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "The output"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " is `2`. I read `"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "calc.py`, appended"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " `sub(a, b)"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "` retur"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "ning `a - b`, and"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " ran the check."}}
-{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "body": {"Text": {"text": "The output is `2`. I read `calc.py`, appended `sub(a, b)` returning `a - b`, and ran the check."}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "The output", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " is `2`. I read `", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "calc.py`, appended", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " `sub(a, b)", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "` retur", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": "ning `a - b`, and", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "text": " ran the check.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000111", "index": 0}}, "body": {"Text": {"text": "The output is `2`. I read `calc.py`, appended `sub(a, b)` returning `a - b`, and ran the check."}}, "parent": null}}
 {"ContextUpdated": {"context": {"used": 21910, "window": 1000000}}}
 {"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 8, "output": 385, "cache_read": 80940, "cache_write": 5663, "reasoning": 0}, "cost": {"Reported": {"usd": 2135, "basis": "ListPrice"}}, "duration_ms": 4441}}
 {"SessionEnded": {"exit": {"code": 0, "signal": null}}}

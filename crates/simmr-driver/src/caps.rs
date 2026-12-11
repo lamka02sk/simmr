@@ -9,7 +9,11 @@ use simmr_proto::{PartKind, PermissionMode};
 /// capability changes what the engine offers or how it gets the same result (questions
 /// through Simmr's own tool instead of the agent's, input held until a turn ends, and so
 /// on).
+///
+/// Build one with [`Capabilities::none`] and set the fields that apply, so adding a
+/// capability later does not break existing code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// A running turn can be stopped with the session kept.
     pub interrupt: bool,
@@ -41,6 +45,30 @@ pub struct Capabilities {
     pub cost: CostKind,
     /// What the agent reports about plan or spending limits.
     pub limits: LimitsKind,
+}
+
+impl Capabilities {
+    /// An agent that can do nothing optional: no interrupt, resume, fork, native
+    /// questions, plan approval or compaction; input refused while a turn runs; settings
+    /// changed between turns; no permission modes; text parts only; no cost or limits.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            interrupt: false,
+            resume: false,
+            fork: false,
+            input_while_busy: BusyInput::Reject,
+            configure: ConfigWhen::BetweenTurns,
+            modes: Vec::new(),
+            native_questions: false,
+            plan_approval: false,
+            compact: false,
+            streams_tool_output: false,
+            parts: vec![PartKind::Text],
+            cost: CostKind::None,
+            limits: LimitsKind::Unknown,
+        }
+    }
 }
 
 /// What happens to input sent while a turn runs.

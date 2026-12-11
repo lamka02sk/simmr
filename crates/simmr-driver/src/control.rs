@@ -75,7 +75,9 @@ impl fmt::Debug for Session {
 /// Controls one running session.
 ///
 /// Calls return when the agent has accepted them, not when their effect is over: the
-/// effect arrives as events.
+/// effect arrives as events. A call whose future is dropped before it completes may still
+/// take effect, because the driver may already have written to the agent; the events tell
+/// what happened.
 pub trait SessionControl: Send {
     /// Sends user input. Starts a turn when idle; while a turn runs, does what
     /// [`Capabilities::input_while_busy`](crate::Capabilities::input_while_busy) says.
@@ -159,6 +161,10 @@ pub enum AgentReply {
     Plan {
         /// Whether the agent may carry the plan out.
         approve: bool,
+        /// The permission mode to carry it out in, when approving. Claude Code leaves plan
+        /// mode for its default mode on approval; the driver then applies this one, so the
+        /// next requests already follow it. `None` keeps the agent's choice.
+        then_mode: Option<PermissionMode>,
         /// A note for the agent, such as what to change.
         note: Option<String>,
     },

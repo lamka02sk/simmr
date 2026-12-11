@@ -116,7 +116,8 @@ async fn play(name: &str) -> (Vec<DriverEvent>, Vec<DriverEvent>) {
     let golden = common::read_golden(name);
     let script = FakeScript::from_events(golden.clone());
     let calls: Vec<ScriptStep> = script.steps().cloned().collect();
-    let mut session = start(script).await;
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
     let mut sent = 0;
     for step in calls {
         let ScriptStep::Expect(expect) = step else {
@@ -146,6 +147,7 @@ async fn play(name: &str) -> (Vec<DriverEvent>, Vec<DriverEvent>) {
             break;
         }
     }
+    driver.assert_finished();
     (events, with_engine_ids(&golden))
 }
 

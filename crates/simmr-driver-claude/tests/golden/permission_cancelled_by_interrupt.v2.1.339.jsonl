@@ -10,8 +10,8 @@
 {"ContextUpdated": {"context": {"used": 21303, "window": 1000000}}}
 {"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": {"Interrupted": "User"}, "usage": {"input": 2, "output": 83, "cache_read": 21301, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 255, "basis": "ListPrice"}}, "duration_ms": 2291}}
 {"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000002"]}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000052", "index": 0}}, "text": "after cancel"}}
-{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000052", "index": 0}}, "body": {"Text": {"text": "after cancel"}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000052", "index": 0}}, "text": "after cancel", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000052", "index": 0}}, "body": {"Text": {"text": "after cancel"}}, "parent": null}}
 {"ContextUpdated": {"context": {"used": 21586, "window": 1000000}}}
 {"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000002"], "reason": "Completed", "usage": {"input": 2, "output": 6, "cache_read": 21584, "cache_write": 0, "reasoning": 0}, "cost": {"Reported": {"usd": 219, "basis": "ListPrice"}}, "duration_ms": 659}}
 {"SessionEnded": {"exit": {"code": 0, "signal": null}}}

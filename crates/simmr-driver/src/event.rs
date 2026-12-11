@@ -22,6 +22,9 @@ use crate::ids::{AgentRequestId, InputId, NativeSessionId};
 ///
 /// No variant can hold a secret: the type implements `Serialize`, and
 /// [`SecretString`](simmr_proto::SecretString) does not.
+///
+/// Deliberately not `#[non_exhaustive]`: a new event should break every `match` that
+/// does not handle it yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DriverEvent {
     /// The agent assigned the conversation's id. Sent only when the id was not known at
@@ -46,6 +49,8 @@ pub enum DriverEvent {
         item: ItemKey,
         /// Text to append.
         text: String,
+        /// The tool call this text comes from, for output of a subagent.
+        parent: Option<ItemKey>,
     },
     /// Progress of the agent's reasoning. Not journaled.
     ThinkingDelta {
@@ -55,6 +60,8 @@ pub enum DriverEvent {
         text: Option<String>,
         /// Estimate of the reasoning tokens so far, when the agent sends one.
         estimated_tokens: Option<u32>,
+        /// The tool call this reasoning comes from, for a subagent.
+        parent: Option<ItemKey>,
     },
     /// Output of a running tool. Not journaled. Claude Code sends none.
     ToolOutputDelta {
@@ -69,6 +76,8 @@ pub enum DriverEvent {
         item: ItemKey,
         /// Its whole content.
         body: BlockBody,
+        /// The tool call this block comes from, for output of a subagent.
+        parent: Option<ItemKey>,
     },
     /// The agent called a tool. Its input may not be known yet.
     ToolCallStarted {
@@ -124,7 +133,7 @@ pub enum DriverEvent {
         subject: String,
         /// The agent's explanation, when it gave one.
         reason: Option<String>,
-        /// A path outside the allowed directories the call would touch.
+        /// The path the agent named as the reason it asks, when it named one.
         blocked_path: Option<PathBuf>,
     },
     /// The agent asks the user questions.
@@ -368,6 +377,7 @@ pub enum CompactTrigger {
 
 /// What kind of notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum NoticeKind {
     /// The agent is newer than any version the driver was tested with.
     NewerThanTested,
@@ -379,6 +389,7 @@ pub enum NoticeKind {
 
 /// An error the agent reported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[non_exhaustive]
 pub enum AgentError {
     /// The agent is not signed in.
     #[error("the agent is not signed in")]
@@ -440,11 +451,12 @@ mod tests {
                 index: 0,
             },
             text: "hi".to_owned(),
+            parent: None,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(
             json,
-            r#"{"TextDelta":{"item":{"Block":{"message":"msg_1","index":0}},"text":"hi"}}"#
+            r#"{"TextDelta":{"item":{"Block":{"message":"msg_1","index":0}},"text":"hi","parent":null}}"#
         );
         assert_eq!(serde_json::from_str::<DriverEvent>(&json).unwrap(), event);
         assert_eq!(

@@ -50,6 +50,7 @@ fn text(n: u32, s: &str) -> DriverEvent {
             index: n,
         },
         text: s.to_owned(),
+        parent: None,
     }
 }
 
@@ -471,4 +472,234 @@ fn from_events_infers_the_calls() {
             "an event"
         ]
     );
+}
+
+fn emit(event: DriverEvent) -> ScriptStep {
+    ScriptStep::Emit {
+        emit: event,
+        delay_ms: 0,
+    }
+}
+
+fn respond_with(req: &str, branches: Vec<(ReplyKind, Vec<ScriptStep>)>) -> ScriptStep {
+    ScriptStep::Expect(Expect::Respond {
+        req: AgentRequestId::new(req),
+        reply: None,
+        branches: branches.into_iter().collect(),
+    })
+}
+
+#[tokio::test]
+async fn inputs_bind_as_events_name_them_so_untaken_branches_bind_nothing() {
+    let (a, x, y) = (script_id(1), script_id(2), script_id(3));
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted { inputs: vec![a] }),
+        emit(permission("r1")),
+        respond_with(
+            "r1",
+            vec![(
+                ReplyKind::Allow,
+                vec![
+                    emit(turn_ended(vec![a], TurnEnd::Completed)),
+                    ScriptStep::Expect(Expect::Send),
+                    emit(DriverEvent::TurnStarted { inputs: vec![x] }),
+                ],
+            )],
+        ),
+        emit(turn_ended(vec![a], TurnEnd::Completed)),
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted { inputs: vec![y] }),
+    ]);
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
+    let (first, second) = (input(1), input(2));
+    session.control.send(first.clone()).await.unwrap();
+    next(&mut session.events).await;
+    next(&mut session.events).await;
+    session
+        .control
+        .respond(
+            AgentRequestId::new("r1"),
+            AgentReply::Deny { message: None },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut session.events).await,
+        turn_ended(vec![first.id], TurnEnd::Completed)
+    );
+    session.control.send(second.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut session.events).await,
+        DriverEvent::TurnStarted {
+            inputs: vec![second.id]
+        }
+    );
+    driver.assert_finished();
+}
+
+#[tokio::test]
+async fn an_interrupt_finds_the_turn_end_inside_an_answer_branch() {
+    let a = script_id(1);
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted { inputs: vec![a] }),
+        emit(permission("r1")),
+        respond_with(
+            "r1",
+            vec![(
+                ReplyKind::Allow,
+                vec![emit(turn_ended(vec![a], TurnEnd::Completed))],
+            )],
+        ),
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted {
+            inputs: vec![script_id(2)],
+        }),
+        emit(turn_ended(vec![script_id(2)], TurnEnd::Completed)),
+    ]);
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
+    session.control.send(input(1)).await.unwrap();
+    next(&mut session.events).await;
+    next(&mut session.events).await;
+
+    session.control.interrupt().await.unwrap();
+    assert!(matches!(
+        next(&mut session.events).await,
+        DriverEvent::RequestCancelled { .. }
+    ));
+    assert!(matches!(
+        next(&mut session.events).await,
+        DriverEvent::TurnEnded {
+            reason: TurnEnd::Interrupted(InterruptCause::User),
+            ..
+        }
+    ));
+    // The next turn was not dropped with the interrupted one.
+    let second = input(2);
+    session.control.send(second.clone()).await.unwrap();
+    assert_eq!(
+        next(&mut session.events).await,
+        DriverEvent::TurnStarted {
+            inputs: vec![second.id]
+        }
+    );
+    next(&mut session.events).await;
+    driver.assert_finished();
+}
+
+#[tokio::test]
+async fn an_interrupt_that_would_skip_an_expected_call_fails() {
+    let a = script_id(1);
+    let reply = QueryReply::Context(ContextUse { used: 1, window: 2 });
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted { inputs: vec![a] }),
+        ScriptStep::Expect(Expect::Query {
+            query: None,
+            reply: reply.clone(),
+        }),
+        ScriptStep::Expect(Expect::Interrupt),
+        emit(turn_ended(
+            vec![a],
+            TurnEnd::Interrupted(InterruptCause::User),
+        )),
+    ]);
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
+    session.control.send(input(1)).await.unwrap();
+    next(&mut session.events).await;
+
+    let err = session.control.interrupt().await.unwrap_err();
+    assert!(
+        matches!(&err, DriverError::Script { line: 3, message } if message.contains("query")),
+        "{err}"
+    );
+    // Nothing changed: the query is still expected, then the interrupt.
+    assert_eq!(
+        session.control.query(SessionQuery::Context).await.unwrap(),
+        reply
+    );
+    session.control.interrupt().await.unwrap();
+    assert!(matches!(
+        next(&mut session.events).await,
+        DriverEvent::TurnEnded { .. }
+    ));
+    assert_eq!(driver.problems().len(), 1, "{:?}", driver.problems());
+}
+
+#[tokio::test]
+async fn an_unscripted_interrupt_may_not_skip_an_expected_send() {
+    let a = script_id(1);
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted { inputs: vec![a] }),
+        emit(text(0, "partial")),
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::InputFolded {
+            input: script_id(2),
+        }),
+        emit(turn_ended(vec![a, script_id(2)], TurnEnd::Completed)),
+    ]);
+    let mut session = start(script).await;
+    session.control.send(input(1)).await.unwrap();
+    next(&mut session.events).await;
+    next(&mut session.events).await;
+    let err = session.control.interrupt().await.unwrap_err();
+    assert!(matches!(err, DriverError::Script { line: 4, .. }), "{err}");
+}
+
+#[tokio::test]
+async fn swallowed_errors_and_unmet_expectations_fail_the_check() {
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        ScriptStep::Expect(Expect::Compact),
+    ]);
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
+    assert_eq!(
+        driver.problems(),
+        ["session 1: still expects send (line 1)"]
+    );
+
+    // The code under test ignores this error, but the fake remembers it.
+    let _ = session.control.compact().await;
+    session.control.send(input(1)).await.unwrap();
+    let problems = driver.problems();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with("session 1: compact: script line 1"));
+    assert_eq!(problems[1], "session 1: still expects compact (line 2)");
+
+    let check = std::panic::catch_unwind(|| driver.assert_finished());
+    assert!(check.is_err());
+}
+
+#[tokio::test]
+async fn a_session_that_went_as_scripted_passes_the_check() {
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        emit(DriverEvent::TurnStarted {
+            inputs: vec![script_id(1)],
+        }),
+        emit(turn_ended(vec![script_id(1)], TurnEnd::Completed)),
+    ]);
+    let driver = FakeDriver::new(script);
+    let mut session = driver.start(spec()).await.unwrap();
+    session.control.send(input(1)).await.unwrap();
+    next(&mut session.events).await;
+    next(&mut session.events).await;
+    driver.assert_finished();
+    session.control.shutdown(Shutdown::Graceful).await.unwrap();
+    driver.assert_finished();
+}
+
+#[test]
+fn capabilities_start_from_none() {
+    let mut caps = Capabilities::none();
+    assert!(!caps.interrupt && !caps.compact);
+    assert_eq!(caps.input_while_busy, BusyInput::Reject);
+    caps.interrupt = true;
+    assert_ne!(caps, Capabilities::none());
 }

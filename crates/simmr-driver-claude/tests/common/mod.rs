@@ -111,7 +111,8 @@ pub fn exit_info(code: Option<i64>) -> ExitInfo {
 ///   `00000000-0000-0000-0000-00000000000n` (counting from 1, hexadecimal);
 /// - `recv` lines go to [`StreamParser::received`] as text;
 /// - `stderr` lines are kept, each followed by a newline, and passed as the tail to
-///   [`StreamParser::exited`] at the recorded exit.
+///   [`StreamParser::exited`] at the recorded exit;
+/// - a recorded `signal` goes to [`StreamParser::signalled`].
 ///
 /// Timing and the `after` annotations are ignored: tests check order and content only.
 pub fn replay(entries: &[Value]) -> DriverResult<Vec<DriverEvent>> {
@@ -142,6 +143,10 @@ pub fn replay(entries: &[Value]) -> DriverResult<Vec<DriverEvent>> {
             Some("stderr") => {
                 stderr.push_str(entry["text"].as_str().unwrap_or_default());
                 stderr.push('\n');
+            }
+            Some("meta") if entry["event"] == "signal" => {
+                let signal = entry["signal"].as_i64().and_then(|s| i32::try_from(s).ok());
+                parser.signalled(signal.unwrap_or_default())?;
             }
             Some("meta") if entry["event"] == "exit" => {
                 let exit = exit_info(entry["code"].as_i64());

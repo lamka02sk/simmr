@@ -1,7 +1,7 @@
 {"NativeSessionAssigned": {"native": "00000000-0000-4000-8000-000000000284"}}
 {"TurnStarted": {"inputs": ["00000000-0000-0000-0000-000000000001"]}}
 {"ConfigChanged": {"model": "claude-haiku-5-5", "effort": null, "mode": "AskFirst"}}
-{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000019", "index": 0}}, "body": {"Thinking": {"text": null}}}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000019", "index": 0}}, "body": {"Thinking": {"text": null}}, "parent": null}}
 {"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000005"}, "tool": "Read", "name": "Read", "mcp_server": null, "parent": null}}
 {"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000005"}, "input": {"file_path": "/tmp/simmr-rec/proj/does_not_exist.txt"}, "title": "/tmp/simmr-rec/proj/does_not_exist.txt", "subject": "/tmp/simmr-rec/proj/does_not_exist.txt"}}
 {"ToolCallStarted": {"item": {"Tool": "toolu_000000000000000000000006"}, "tool": "Run", "name": "Bash", "mcp_server": null, "parent": null}}
@@ -9,16 +9,16 @@
 {"ToolCallInput": {"item": {"Tool": "toolu_000000000000000000000006"}, "input": {"command": "false", "description": "Run false command to check exit status"}, "title": "Run false command to check exit status", "subject": "false"}}
 {"LimitsObserved": {"limits": {"Windows": [{"kind": "Week", "used_pct": 25.0, "resets_at": 1798761600000, "status": "Allowed"}]}}}
 {"ToolCallFinished": {"item": {"Tool": "toolu_000000000000000000000006"}, "outcome": "Error", "output": {"text": "Exit code 1", "structured": "Error: Exit code 1"}}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "The"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": " Read fail"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "ed because `does_not_ex"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "ist.txt` is not in"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": " `"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "/tmp/simmr"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "-rec/proj`"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": ", and `false` exited with cod"}}
-{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "e 1, as expected."}}
-{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "body": {"Text": {"text": "The Read failed because `does_not_exist.txt` is not in `/tmp/simmr-rec/proj`, and `false` exited with code 1, as expected."}}}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "The", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": " Read fail", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "ed because `does_not_ex", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "ist.txt` is not in", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": " `", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "/tmp/simmr", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "-rec/proj`", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": ", and `false` exited with cod", "parent": null}}
+{"TextDelta": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "text": "e 1, as expected.", "parent": null}}
+{"ItemCompleted": {"item": {"Block": {"message": "msg_000000000000000000000020", "index": 0}}, "body": {"Text": {"text": "The Read failed because `does_not_exist.txt` is not in `/tmp/simmr-rec/proj`, and `false` exited with code 1, as expected."}}, "parent": null}}
 {"ContextUpdated": {"context": {"used": 21653, "window": 1000000}}}
 {"TurnEnded": {"inputs": ["00000000-0000-0000-0000-000000000001"], "reason": "Completed", "usage": {"input": 4, "output": 223, "cache_read": 37612, "cache_write": 5406, "reasoning": 0}, "cost": {"Reported": {"usd": 1569, "basis": "ListPrice"}}, "duration_ms": 2884}}
 {"SessionEnded": {"exit": {"code": 0, "signal": null}}}

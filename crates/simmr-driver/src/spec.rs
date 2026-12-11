@@ -164,6 +164,10 @@ pub enum ThinkingDisplay {
 }
 
 /// An MCP server given to a session.
+///
+/// The driver hands these to the agent in a configuration file it creates with mode 0600
+/// and passes by path, never inline on the command line, which other users of the host
+/// can read in `/proc/<pid>/cmdline`. The file is removed when the session ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerSpec {
     /// The server's name, as the agent shows it in tool names.
@@ -172,7 +176,8 @@ pub struct McpServerSpec {
     pub command: PathBuf,
     /// Its arguments.
     pub args: Vec<String>,
-    /// Variables for it, such as a token scoped to this session. Never logged.
+    /// Variables for it, such as a token scoped to this session. Never logged, and written
+    /// only to the 0600 configuration file.
     pub env: EnvVars,
 }
 

@@ -12,7 +12,9 @@
 //! - Answers to a question: allow, with the original input plus `answers` mapping each
 //!   question's text to the chosen label (labels of a multi-select question joined with
 //!   `, `).
-//! - Plan: allow to approve; deny with the user's note to reject.
+//! - Plan: allow to approve, then `set_permission_mode` with the reply's `then_mode`, if
+//!   any, before the agent asks its next request (it leaves plan mode for `default` on
+//!   its own); deny with the user's note to reject.
 //! - An unknown request from the CLI gets an error `control_response`, so it never waits.
 
 use simmr_driver::{AgentReply, DriverError, DriverResult, TurnInput};
