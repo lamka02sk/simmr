@@ -95,7 +95,7 @@ fn the_sample_commits_keep_every_event_in_order() {
 /// nothing in the projections.
 #[test]
 fn replaying_the_same_events_changes_nothing() {
-    let (_dir, mut store) = seeded_store();
+    let (_dir, mut store) = sample::seeded_store();
     let before = store.dump_projections().unwrap();
     let last = store.reader().unwrap().last_pos().unwrap();
     for event in sample::chat_sequence() {
@@ -108,20 +108,6 @@ fn replaying_the_same_events_changes_nothing() {
     }
     assert_eq!(store.reader().unwrap().last_pos().unwrap(), last);
     assert_eq!(store.dump_projections().unwrap(), before);
-}
-
-fn seeded_store() -> (tempfile::TempDir, Store) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&dir.path().join("simmr.db")).unwrap();
-    for chunk in sample::chat_sequence().chunks(3) {
-        store
-            .append(&Commit {
-                events: chunk.to_vec(),
-                applied: None,
-            })
-            .unwrap();
-    }
-    (dir, store)
 }
 
 fn config() -> SessionConfig {
@@ -184,12 +170,12 @@ impl Script {
         });
     }
 
-    fn step(&mut self, byte: u8) {
+    fn step(&mut self, op: u8, variant: u8) {
         let desktop = Actor::User {
             device: DeviceRef::Desktop,
         };
         let engine = Actor::Engine;
-        match byte % 18 {
+        match op % 19 {
             0 => self.push(
                 Aggregate::Settings,
                 desktop,
@@ -258,19 +244,34 @@ impl Script {
             8 if self.turn_open => {
                 let idx = self.next_item;
                 self.next_item += 1;
-                self.content_items.push(idx);
-                let content = match byte % 4 {
-                    0 => ItemContent::Assistant {
+                let content = match variant % 6 {
+                    0 => ItemContent::User {
+                        message: Message::text("hello"),
+                        whisper: variant.is_multiple_of(2),
+                    },
+                    1 => ItemContent::Assistant {
                         text: "text".to_owned(),
                     },
-                    1 => ItemContent::Thinking {
+                    2 => ItemContent::Thinking {
                         text: Some("thought".to_owned()),
                     },
-                    2 => ItemContent::Marker(Marker::Interrupted),
+                    3 => ItemContent::ToolCall(ToolCall {
+                        tool: ToolKind::Run,
+                        name: "Bash".to_owned(),
+                        title: "run".to_owned(),
+                        subject: Some("cargo test".to_owned()),
+                        outcome: Some(ToolOutcome::Ok),
+                        output: None,
+                    }),
+                    4 => ItemContent::Marker(Marker::Interrupted),
                     _ => ItemContent::Error {
                         message: "error".to_owned(),
                     },
                 };
+                // Only assistant items are updated later, so an update keeps their kind.
+                if matches!(content, ItemContent::Assistant { .. }) {
+                    self.content_items.push(idx);
+                }
                 self.push(
                     Aggregate::Session(self.session),
                     engine,
@@ -283,7 +284,7 @@ impl Script {
                 );
             }
             9 if !self.content_items.is_empty() => {
-                let idx = self.content_items[usize::from(byte) % self.content_items.len()];
+                let idx = self.content_items[usize::from(variant) % self.content_items.len()];
                 self.push(
                     Aggregate::Session(self.session),
                     engine,
@@ -295,28 +296,40 @@ impl Script {
                     },
                 );
             }
-            10 if self.turn_open => self.push(
-                Aggregate::Session(self.session),
-                engine,
-                UsageRecorded {
-                    turn: TurnIdx::new(self.turn),
-                    usage: Usage {
-                        input: 10,
-                        output: 5,
-                        cache_read: 3,
-                        cache_write: 2,
-                        reasoning: 1,
-                    },
-                    cost: TurnCost::Reported {
+            10 if self.turn_open => {
+                let context = if variant.is_multiple_of(2) {
+                    Some(ContextUse {
+                        used: 100,
+                        window: 1_000,
+                    })
+                } else {
+                    None
+                };
+                let cost = match variant % 3 {
+                    0 => TurnCost::Reported {
                         usd: UsdMicros::new(7),
                         basis: CostBasis::Billed,
                     },
-                    context: Some(ContextUse {
-                        used: 100,
-                        window: 1_000,
-                    }),
-                },
-            ),
+                    1 => TurnCost::Lost,
+                    _ => TurnCost::NotReported,
+                };
+                self.push(
+                    Aggregate::Session(self.session),
+                    engine,
+                    UsageRecorded {
+                        turn: TurnIdx::new(self.turn),
+                        usage: Usage {
+                            input: 10,
+                            output: 5,
+                            cache_read: 3,
+                            cache_write: 2,
+                            reasoning: 1,
+                        },
+                        cost,
+                        context,
+                    },
+                );
+            }
             11 if self.turn_open => {
                 self.push(
                     Aggregate::Session(self.session),
@@ -333,10 +346,19 @@ impl Script {
             12 if self.turn_open => {
                 let id = NeedsYouId::from_uuid(Uuid::from_u128(self.next_item_id));
                 self.next_item_id += 1;
-                let idx = self.next_item;
-                self.next_item += 1;
+                let place = if variant.is_multiple_of(2) {
+                    let idx = self.next_item;
+                    self.next_item += 1;
+                    Some(ItemPlace {
+                        session: SessionRef::new(HostId::LOCAL, self.session),
+                        turn: TurnIdx::new(self.turn),
+                        item: ItemIdx::new(idx),
+                    })
+                } else {
+                    None
+                };
                 self.open_items.push(id);
-                let kind = match byte % 3 {
+                let kind = match variant % 3 {
                     0 => NeedsYouKind::Permission {
                         tool: ToolKind::Run,
                         subject: "cargo test".to_owned(),
@@ -352,11 +374,7 @@ impl Script {
                     Aggregate::NeedsYou(id),
                     engine,
                     NeedsYouRaised {
-                        place: Some(ItemPlace {
-                            session: SessionRef::new(HostId::LOCAL, self.session),
-                            turn: TurnIdx::new(self.turn),
-                            item: ItemIdx::new(idx),
-                        }),
+                        place,
                         owner: NeedsYouOwner::Chat(self.chat),
                         asker: "asker".to_owned(),
                         kind,
@@ -365,7 +383,7 @@ impl Script {
             }
             13 | 14 if !self.open_items.is_empty() => {
                 let id = self.open_items.pop().unwrap();
-                if byte.is_multiple_of(2) {
+                if variant.is_multiple_of(2) {
                     self.push(
                         Aggregate::NeedsYou(id),
                         desktop,
@@ -387,7 +405,7 @@ impl Script {
                 }
             }
             15 if self.started => {
-                let event = match byte % 4 {
+                let event = match variant % 4 {
                     0 => Event::from(SessionSuspended {}),
                     1 => Event::from(SessionResumed { native_id: None }),
                     2 => Event::from(SessionLost {}),
@@ -396,7 +414,7 @@ impl Script {
                 self.push(Aggregate::Session(self.session), engine, event);
             }
             16 if self.started => {
-                if byte.is_multiple_of(2) {
+                if variant.is_multiple_of(2) {
                     self.push(
                         Aggregate::Session(self.session),
                         engine,
@@ -422,6 +440,9 @@ impl Script {
                     session: SessionRef::new(HostId::LOCAL, self.session),
                 },
             ),
+            18 if self.chat_created => {
+                self.push(Aggregate::Chat(self.chat), desktop, ChatArchived {})
+            }
             _ => {}
         }
     }
@@ -429,8 +450,8 @@ impl Script {
 
 fn scripted(script: &[u8]) -> Vec<NewEvent> {
     let mut state = Script::new();
-    for byte in script {
-        state.step(*byte);
+    for pair in script.chunks(2) {
+        state.step(pair[0], pair.get(1).copied().unwrap_or(0));
     }
     state.events
 }
@@ -441,7 +462,7 @@ proptest! {
     /// A random valid sequence gives the same tables whether applied live or rebuilt.
     #[test]
     fn a_random_valid_sequence_rebuilds_to_the_same_tables(
-        script in prop::collection::vec(any::<u8>(), 0..120)
+        script in prop::collection::vec(any::<u8>(), 0..240)
     ) {
         let events = scripted(&script);
         let chunk = 1 + script.len() % 4;

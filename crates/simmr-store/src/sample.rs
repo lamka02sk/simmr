@@ -40,6 +40,22 @@ pub(crate) fn all_kinds() -> Vec<Event> {
     chat_sequence().into_iter().map(|new| new.event).collect()
 }
 
+/// A store with [`chat_sequence`] appended in small commits, shared by tests that read the
+/// projections or rebuild them.
+pub(crate) fn seeded_store() -> (tempfile::TempDir, crate::Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::Store::open(&dir.path().join("simmr.db")).unwrap();
+    for chunk in chat_sequence().chunks(3) {
+        store
+            .append(&crate::Commit {
+                events: chunk.to_vec(),
+                applied: None,
+            })
+            .unwrap();
+    }
+    (dir, store)
+}
+
 /// Builds events with dense aggregate versions, rising times and fixed ids.
 struct Journal {
     events: Vec<NewEvent>,

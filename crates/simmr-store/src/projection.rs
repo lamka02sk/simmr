@@ -385,6 +385,8 @@ pub(crate) fn apply(
                 ],
             )?;
             changes.push(Change::Chat(chat));
+            // The chat's view gained a session, which the session change carries.
+            changes.push(Change::Session(session));
         }
         Event::ChatConfigSet(p) => {
             let chat = chat_of(env.aggregate)?;
@@ -534,10 +536,15 @@ pub(crate) fn apply(
         Event::UsageRecorded(p) => {
             let session = session_ref(env)?;
             let usage = p.usage;
+            // Tokens add, like the session's sums, so a second reading for the same turn
+            // is not lost. Cost is one value per turn and keeps the latest reading.
             conn.execute(
-                "UPDATE turns SET input_tokens = ?1, output_tokens = ?2,
-                                  cache_read_tokens = ?3, cache_write_tokens = ?4,
-                                  reasoning_tokens = ?5, cost = ?6
+                "UPDATE turns SET input_tokens = input_tokens + ?1,
+                                  output_tokens = output_tokens + ?2,
+                                  cache_read_tokens = cache_read_tokens + ?3,
+                                  cache_write_tokens = cache_write_tokens + ?4,
+                                  reasoning_tokens = reasoning_tokens + ?5,
+                                  cost = ?6
                  WHERE host = ?7 AND session = ?8 AND idx = ?9",
                 params![
                     count(usage.input)?,
