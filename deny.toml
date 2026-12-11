@@ -12,13 +12,23 @@ allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
 ]
 unused-allowed-license = "allow"
+# Approved exceptions for crates in the GPUI Kit tree, each used unmodified.
+exceptions = [
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    { crate = "dwrote", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -26,3 +36,4 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/longbridge/gpui-component"]
