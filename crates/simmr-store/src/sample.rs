@@ -124,7 +124,8 @@ fn tool_call(finished: bool) -> ToolCall {
 
 /// One chat through every event kind: created, a message with an image between two
 /// sentences, a session with two turns, a permission answered with "allow always", a
-/// question withdrawn, a plan approved, compaction, suspend, resume, loss, end, archive.
+/// question withdrawn, a plan approved, an approval that belongs to no transcript item,
+/// compaction, suspend, resume, loss, end, archive.
 pub(crate) fn chat_sequence() -> Vec<NewEvent> {
     let desktop = Actor::User {
         device: DeviceRef::Desktop,
@@ -137,6 +138,7 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
     let ask_cargo = NeedsYouId::from_uuid(Uuid::from_u128(1));
     let ask_rounding = NeedsYouId::from_uuid(Uuid::from_u128(2));
     let ask_plan = NeedsYouId::from_uuid(Uuid::from_u128(3));
+    let ask_approval = NeedsYouId::from_uuid(Uuid::from_u128(4));
     let owner = NeedsYouOwner::Chat(CHAT);
 
     let mut j = Journal {
@@ -407,6 +409,29 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
                 then_mode: PermissionMode::AcceptEdits,
                 note: None,
             }),
+        },
+    );
+    j.push(
+        Aggregate::NeedsYou(ask_approval),
+        Actor::Engine,
+        NeedsYouRaised {
+            place: None,
+            owner,
+            asker: "engine".to_owned(),
+            kind: NeedsYouKind::Permission {
+                tool: ToolKind::Run,
+                subject: "git push".to_owned(),
+                reason: None,
+                host_name: "laptop".to_owned(),
+            },
+        },
+    );
+    j.push(
+        Aggregate::NeedsYou(ask_approval),
+        desktop,
+        NeedsYouAnswered {
+            by: Answerer::Desktop,
+            answer: RecordedAnswer::Permission(PermissionDecision::AllowOnce),
         },
     );
     j.push(
