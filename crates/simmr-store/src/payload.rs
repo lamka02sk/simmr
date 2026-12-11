@@ -1,21 +1,20 @@
 //! Payloads of the journal's events, one struct per event kind, and the value types they use.
 //!
 //! Payloads are MessagePack maps with named fields. They reuse the types of
-//! [`simmr_proto`] wherever one exists. None of them can hold a secret: answers are
-//! recorded as [`RecordedAnswer`], which has no field for one, and the wire [`Answer`]
-//! cannot be serialized at all.
+//! [`simmr_proto`] wherever one exists. Every payload and every type inside one implements
+//! [`NoSecret`](crate::NoSecret), which is what keeps secrets out of the journal: answers
+//! are recorded as [`RecordedAnswer`], which has no field for one.
 //!
-//! Payloads of events a host owns (session and needs-you events) never contain a
-//! [`HostId`]: every daemon calls itself host `0`, and the host is stamped into the
-//! envelope when home mirrors the event. Payloads of events home owns may name a host.
-//!
-//! [`Answer`]: simmr_proto::Answer
+//! Host ids in payloads are relative to the daemon that wrote the event: every daemon calls
+//! itself host `0`, and home stamps a remote host's real id into the envelope when it
+//! mirrors the event. A host therefore never writes another host's id; home may, to name a
+//! remote host's entity.
 
 use serde::{Deserialize, Serialize};
 use simmr_proto::{
     Answerer, BlobRef, ChatId, ContextUse, HostId, ItemIdx, Marker, Message, MessagePart,
-    NeedsYouId, NeedsYouKind, NeedsYouOwner, RecordedAnswer, SessionConfig, SessionRef, Timestamp,
-    ToolCall, TurnIdx, Usage, UsdMicros, VoidReason,
+    NeedsYouKind, NeedsYouOwner, RecordedAnswer, SessionConfig, SessionRef, Timestamp, ToolCall,
+    TurnIdx, Usage, UsdMicros, VoidReason,
 };
 
 // ---- chat.* ------------------------------------------------------------------------------
@@ -345,18 +344,13 @@ pub struct SessionEnded {}
 
 // ---- needs_you.* -------------------------------------------------------------------------
 
-/// `needs_you.raised`: the agent waits on the user.
-///
-/// The item takes the next transcript index of its session, so it shows in the transcript
-/// where it was asked.
+/// `needs_you.raised`: something waits on the user. The item's id is the id of its
+/// [`Aggregate::NeedsYou`](crate::Aggregate::NeedsYou).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeedsYouRaised {
-    /// The item.
-    pub id: NeedsYouId,
-    /// Its place in the session's transcript.
-    pub item: ItemIdx,
-    /// The turn that asked.
-    pub turn: TurnIdx,
+    /// Where the item shows in a session's transcript; `None` for an item no session
+    /// raised, such as one about a lost host.
+    pub place: Option<ItemPlace>,
     /// What it belongs to.
     pub owner: NeedsYouOwner,
     /// Who asks, as shown to the user.
@@ -365,13 +359,28 @@ pub struct NeedsYouRaised {
     pub kind: NeedsYouKind,
 }
 
+/// The place of a needs-you item in a session's transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPlace {
+    /// The session that raised the item.
+    ///
+    /// Its host is relative to the daemon that wrote the event, like every host id in a
+    /// payload: [`HostId::LOCAL`] means the event's origin host, so a host names its own
+    /// sessions with `0` and home's projector reads them as the envelope's host. Home names
+    /// a remote host's session by that host's id.
+    pub session: SessionRef,
+    /// The turn that asked.
+    pub turn: TurnIdx,
+    /// The item's index in the session's transcript, taken from the same sequence as the
+    /// session's other items.
+    pub item: ItemIdx,
+}
+
 /// `needs_you.answered`: the user, or a rule, answered the item.
 ///
 /// A password answer is recorded with its scope and no value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeedsYouAnswered {
-    /// The item.
-    pub id: NeedsYouId,
     /// Who answered.
     pub by: Answerer,
     /// The answer, as recorded.
@@ -381,8 +390,6 @@ pub struct NeedsYouAnswered {
 /// `needs_you.voided`: the item no longer needs an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeedsYouVoided {
-    /// The item.
-    pub id: NeedsYouId,
     /// Why.
     pub reason: VoidReason,
 }

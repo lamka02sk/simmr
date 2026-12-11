@@ -35,12 +35,22 @@
 //! | `session.compacted` | `sessions.context_used = after` |
 //! | `session.turn_ended` | `turns` end; `sessions.turns` + 1, `working_ms`, state `ready`; activity |
 //! | `session.suspended`, `.lost`, `.ended` | `sessions.state` |
-//! | `needs_you.raised` | insert `needs_you` (open) and a `needs_you` transcript item; state `waiting` |
-//! | `needs_you.answered` | close `needs_you`; insert `permission_rules` for "allow always"; state back to `in_turn` when no item stays open; activity |
-//! | `needs_you.voided` | close `needs_you`; state as for answered |
+//! | `needs_you.raised` | insert `needs_you` (open), keyed by the envelope's host and the aggregate id; with a place, also a `needs_you` transcript item at that index and the session's state `waiting` |
+//! | `needs_you.answered` | close `needs_you` as answered; insert `permission_rules` for "allow always"; with a place, the session's state back to `in_turn` when none of its items stays open; activity |
+//! | `needs_you.voided` | close `needs_you` as voided; session state as for answered |
 //! | `settings.changed` | upsert `settings` |
 //!
 //! Every write also reports a [`Change`] for the hub.
+//!
+//! A session named in an [`ItemPlace`](crate::payload::ItemPlace) with host `0` is the
+//! envelope's host: host ids in payloads are relative to the daemon that wrote them.
+//!
+//! **First answer wins.** `needs_you.answered` and `needs_you.voided` require the item to
+//! be open. For an answered or voided item the projector fails with
+//! [`StoreError::NeedsYouNotOpen`], and for an item never raised with
+//! [`StoreError::NeedsYouUnknown`], which rolls back the whole commit. This check is what
+//! makes the first answer win and refuses a late one; the aggregate version does not,
+//! because the engine assigns the next version to whichever answer it handles second.
 
 use std::collections::BTreeMap;
 
@@ -249,6 +259,36 @@ mod tests {
                 .unwrap();
             assert_eq!(tables.last().map(String::as_str), Some(projection.name));
         }
+    }
+
+    /// FNV-1a, enough to notice an edit.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Pins each projection's SQL to its version. Editing a file changes its hash: bump the
+    /// projection's version so existing databases rebuild it, then update the hash here.
+    #[test]
+    fn projection_sql_is_pinned_to_its_version() {
+        let actual: Vec<_> = PROJECTIONS
+            .iter()
+            .map(|p| (p.name, p.version, fnv1a(p.sql.as_bytes())))
+            .collect();
+        let pinned: &[(&str, u32, u64)] = &[
+            ("chats", 1, 0xf71c_a301_0d31_35f1),
+            ("sessions", 1, 0x3458_71f9_43fc_2bf2),
+            ("turns", 1, 0xaa8d_5ee7_0686_89b9),
+            ("transcript_items", 1, 0xd52f_a89c_66c6_4d83),
+            ("needs_you", 1, 0x6e2d_7574_f018_49dd),
+            ("permission_rules", 1, 0xe42c_d6ce_8387_b0f1),
+            ("settings", 1, 0x90fd_397e_d154_755d),
+        ];
+        assert_eq!(
+            actual, pinned,
+            "a projection's SQL changed: bump its version and update the pinned hash"
+        );
     }
 
     #[test]

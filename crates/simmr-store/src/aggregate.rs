@@ -2,15 +2,16 @@
 
 use std::fmt;
 
-use simmr_proto::{ChatId, SessionId};
+use simmr_proto::{ChatId, NeedsYouId, SessionId};
 use uuid::Uuid;
 
 use crate::error::StoreError;
 
 /// The kind of an aggregate, stored as an integer in the journal's `agg_kind` column.
 ///
-/// The numbers are part of the file format and never change. Kinds that later features
-/// will use are numbered now, so the numbering does not depend on the order features land.
+/// The numbers are part of the file format and never change; a new kind takes the next
+/// free number. The journal only checks that a code is positive, so adding a kind needs no
+/// migration. Kinds that later features will use are numbered now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AggKind {
     /// A project and its repositories.
@@ -33,6 +34,9 @@ pub enum AggKind {
     Schedule,
     /// A workflow.
     Workflow,
+    /// A needs-you item: something waiting on the user. Owned by the host whose agent
+    /// raised it, or by home for items home raises itself.
+    NeedsYou,
 }
 
 impl AggKind {
@@ -48,6 +52,7 @@ impl AggKind {
         Self::Device,
         Self::Schedule,
         Self::Workflow,
+        Self::NeedsYou,
     ];
 
     /// The number stored in the journal.
@@ -64,6 +69,7 @@ impl AggKind {
             Self::Device => 8,
             Self::Schedule => 9,
             Self::Workflow => 10,
+            Self::NeedsYou => 11,
         }
     }
 
@@ -82,10 +88,10 @@ impl AggKind {
 pub enum Aggregate {
     /// A chat. Owned by home.
     Chat(ChatId),
-    /// An agent session, with its transcript and needs-you items. Owned by the host that
-    /// runs it, which is what lets the optimistic check serialise answers: the first answer
-    /// to a needs-you item wins, a second one conflicts.
+    /// An agent session, with its turns and transcript. Owned by the host that runs it.
     Session(SessionId),
+    /// A needs-you item. Owned by the host whose agent raised it, or by home.
+    NeedsYou(NeedsYouId),
     /// The settings. Owned by home. A single aggregate whose id is the nil UUID.
     Settings,
 }
@@ -97,6 +103,7 @@ impl Aggregate {
         match self {
             Self::Chat(_) => AggKind::Chat,
             Self::Session(_) => AggKind::Session,
+            Self::NeedsYou(_) => AggKind::NeedsYou,
             Self::Settings => AggKind::Settings,
         }
     }
@@ -107,6 +114,7 @@ impl Aggregate {
         match self {
             Self::Chat(id) => id.as_uuid().into_bytes(),
             Self::Session(id) => id.as_uuid().into_bytes(),
+            Self::NeedsYou(id) => id.as_uuid().into_bytes(),
             Self::Settings => Uuid::nil().into_bytes(),
         }
     }
@@ -123,6 +131,7 @@ impl Aggregate {
         match AggKind::from_code(code) {
             Some(AggKind::Chat) => Ok(Self::Chat(ChatId::from_uuid(uuid))),
             Some(AggKind::Session) => Ok(Self::Session(SessionId::from_uuid(uuid))),
+            Some(AggKind::NeedsYou) => Ok(Self::NeedsYou(NeedsYouId::from_uuid(uuid))),
             Some(AggKind::Settings) if uuid.is_nil() => Ok(Self::Settings),
             _ => Err(StoreError::Corrupt(format!(
                 "aggregate kind {code} with id {uuid}"
@@ -192,6 +201,7 @@ mod tests {
                 (AggKind::Device, 8),
                 (AggKind::Schedule, 9),
                 (AggKind::Workflow, 10),
+                (AggKind::NeedsYou, 11),
             ]
         );
         let unique: HashSet<_> = AggKind::ALL.iter().map(|k| k.code()).collect();
@@ -206,7 +216,8 @@ mod tests {
     fn aggregates_read_back_from_their_columns() {
         let chat = Aggregate::Chat(ChatId::generate());
         let session = Aggregate::Session(SessionId::generate());
-        for aggregate in [chat, session, Aggregate::Settings] {
+        let item = Aggregate::NeedsYou(NeedsYouId::generate());
+        for aggregate in [chat, session, item, Aggregate::Settings] {
             let read =
                 Aggregate::from_columns(aggregate.kind().code(), &aggregate.id_bytes()).unwrap();
             assert_eq!(read, aggregate);

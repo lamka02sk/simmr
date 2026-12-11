@@ -8,6 +8,8 @@ CREATE TABLE sessions (
   owner_id            BLOB    NOT NULL CHECK (length(owner_id) = 16),
   native_id           TEXT,   -- the agent's own session id, once known
   config              BLOB    NOT NULL,  -- MessagePack SessionConfig in effect
+  -- SessionState without `starting`, which is never journaled: a session is recorded
+  -- once its agent process is up, and the hub reports `starting` from memory before that.
   state               TEXT    NOT NULL
     CHECK (state IN ('ready', 'in_turn', 'waiting', 'suspended', 'lost', 'ended')),
   context_used        INTEGER,

@@ -30,12 +30,12 @@ CREATE TABLE chats (
 
 -- table journal
 CREATE TABLE journal (
-  pos         INTEGER PRIMARY KEY,                        -- local append order, from 1
+  pos         INTEGER PRIMARY KEY AUTOINCREMENT,          -- local append order; never reused
   host        INTEGER NOT NULL CHECK (host >= 0),         -- origin host; 0 = this daemon
   origin_pos  INTEGER NOT NULL CHECK (origin_pos >= 1),   -- pos in the origin's journal
   event_id    BLOB    NOT NULL UNIQUE CHECK (length(event_id) = 16),  -- UUID v7
   at_ms       INTEGER NOT NULL,                           -- origin wall clock, display only
-  agg_kind    INTEGER NOT NULL CHECK (agg_kind BETWEEN 1 AND 10),
+  agg_kind    INTEGER NOT NULL CHECK (agg_kind >= 1),         -- AggKind code
   agg_id      BLOB    NOT NULL CHECK (length(agg_id) = 16),
   agg_seq     INTEGER NOT NULL CHECK (agg_seq >= 1),      -- version of that aggregate
   kind        TEXT    NOT NULL,                           -- 'session.item_completed'
@@ -56,22 +56,26 @@ CREATE TABLE meta (
 
 -- table needs_you
 CREATE TABLE needs_you (
-  host         INTEGER NOT NULL,
-  id           BLOB    NOT NULL CHECK (length(id) = 16),
-  session      BLOB    NOT NULL,
-  item_idx     INTEGER NOT NULL,   -- its place in the session's transcript
-  owner_kind   TEXT    NOT NULL CHECK (owner_kind IN ('chat')),
-  owner_id     BLOB    NOT NULL CHECK (length(owner_id) = 16),
-  asker        TEXT    NOT NULL,
-  raised_ms    INTEGER NOT NULL,
-  kind         BLOB    NOT NULL,   -- MessagePack NeedsYouKind
-  state        TEXT    NOT NULL CHECK (state IN ('open', 'answered', 'voided')),
-  answered_by  BLOB,               -- MessagePack Answerer
-  answered_ms  INTEGER,
-  answer       BLOB,               -- MessagePack RecordedAnswer; never a secret
-  void_reason  BLOB,               -- MessagePack VoidReason
+  host          INTEGER NOT NULL,
+  id            BLOB    NOT NULL CHECK (length(id) = 16),
+  session_host  INTEGER,
+  session       BLOB    CHECK (session IS NULL OR length(session) = 16),
+  turn          INTEGER,
+  item_idx      INTEGER,   -- its place in the session's transcript
+  owner_kind    TEXT    NOT NULL CHECK (owner_kind IN ('chat')),
+  owner_id      BLOB    NOT NULL CHECK (length(owner_id) = 16),
+  asker         TEXT    NOT NULL,
+  raised_ms     INTEGER NOT NULL,
+  kind          BLOB    NOT NULL,   -- MessagePack NeedsYouKind
+  state         TEXT    NOT NULL CHECK (state IN ('open', 'answered', 'voided')),
+  answered_by   BLOB,               -- MessagePack Answerer
+  answered_ms   INTEGER,
+  answer        BLOB,               -- MessagePack RecordedAnswer; never a secret
+  void_reason   BLOB,               -- MessagePack VoidReason
   PRIMARY KEY (host, id),
-  FOREIGN KEY (host, session) REFERENCES sessions (host, id),
+  CHECK ((session IS NULL) = (session_host IS NULL)),
+  CHECK ((session IS NULL) = (turn IS NULL)),
+  CHECK ((session IS NULL) = (item_idx IS NULL)),
   CHECK ((state = 'answered') = (answer IS NOT NULL)),
   CHECK ((answer IS NULL) = (answered_by IS NULL)),
   CHECK ((answer IS NULL) = (answered_ms IS NULL)),
@@ -105,6 +109,8 @@ CREATE TABLE sessions (
   owner_id            BLOB    NOT NULL CHECK (length(owner_id) = 16),
   native_id           TEXT,   -- the agent's own session id, once known
   config              BLOB    NOT NULL,  -- MessagePack SessionConfig in effect
+  -- SessionState without `starting`, which is never journaled: a session is recorded
+  -- once its agent process is up, and the hub reports `starting` from memory before that.
   state               TEXT    NOT NULL
     CHECK (state IN ('ready', 'in_turn', 'waiting', 'suspended', 'lost', 'ended')),
   context_used        INTEGER,
@@ -135,7 +141,7 @@ CREATE TABLE settings (
 -- table transcript_items
 CREATE TABLE transcript_items (
   host       INTEGER NOT NULL,
-  session    BLOB    NOT NULL,
+  session    BLOB    NOT NULL CHECK (length(session) = 16),
   idx        INTEGER NOT NULL CHECK (idx >= 0),
   turn       INTEGER NOT NULL CHECK (turn >= 0),
   at_ms      INTEGER NOT NULL,   -- when the item started
@@ -153,7 +159,7 @@ CREATE TABLE transcript_items (
 -- table turns
 CREATE TABLE turns (
   host                INTEGER NOT NULL,
-  session             BLOB    NOT NULL,
+  session             BLOB    NOT NULL CHECK (length(session) = 16),
   idx                 INTEGER NOT NULL CHECK (idx >= 0),
   started_ms          INTEGER NOT NULL,
   ended_ms            INTEGER,
@@ -171,6 +177,9 @@ CREATE TABLE turns (
   CHECK ((ended_ms IS NULL) = (end_reason IS NULL))
 ) STRICT, WITHOUT ROWID;
 
+-- index applied_commands_at
+CREATE INDEX applied_commands_at ON applied_commands (at_ms);
+
 -- index blob_refs_pos
 CREATE INDEX blob_refs_pos ON blob_refs (pos);
 
@@ -181,7 +190,8 @@ CREATE INDEX chats_sidebar ON chats (archived, activity_ms DESC);
 CREATE INDEX journal_kind ON journal (kind, pos);
 
 -- index needs_you_item
-CREATE UNIQUE INDEX needs_you_item ON needs_you (host, session, item_idx);
+CREATE UNIQUE INDEX needs_you_item ON needs_you (session_host, session, item_idx)
+  WHERE session IS NOT NULL;
 
 -- index needs_you_open
 CREATE INDEX needs_you_open ON needs_you (owner_kind, owner_id, raised_ms) WHERE state = 'open';

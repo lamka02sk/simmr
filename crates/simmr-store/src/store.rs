@@ -5,12 +5,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::fmt::Write as _;
+
+use rusqlite::OptionalExtension;
 use simmr_proto::{
-    HostId, JournalPos, Topic, TopicDelta, TopicSnapshot, TranscriptPage, TranscriptWindow,
+    CommandId, HostId, JournalPos, Reply, Resume, Timestamp, Topic, TopicSnapshot, TranscriptPage,
+    TranscriptWindow,
 };
 use uuid::Uuid;
 
-use crate::envelope::{Appended, Change, NewEvent, StoredEvent};
+use crate::envelope::{Appended, AppliedCommand, Change, Commit, Deltas, StoredEvent};
 use crate::error::StoreError;
 use crate::journal::{self, Outcome};
 use crate::migrate::{JOURNAL_MIGRATIONS, Migration, migrate};
@@ -86,37 +90,44 @@ impl Store {
         Ok(store)
     }
 
-    /// Appends a batch of this daemon's events and applies them to the projections.
+    /// Appends a commit of this daemon's events, applies them to the projections, and
+    /// records the command they answer.
     ///
-    /// **Transaction boundary.** The whole batch is one `BEGIN IMMEDIATE … COMMIT`: every
-    /// event is appended to the journal and applied by every projector before the commit,
-    /// so the projections are never behind the journal and a reader sees all of a batch or
-    /// none of it. The engine passes everything it decided for one input as one batch. If
-    /// any event fails, nothing of the batch is kept.
+    /// **Transaction boundary.** The whole commit is one `BEGIN IMMEDIATE … COMMIT`: every
+    /// event is appended to the journal and applied by every projector, and the applied
+    /// command is recorded, before the commit. The projections are never behind the journal
+    /// and a reader sees all of a commit or none of it. The engine passes everything it
+    /// decided for one input as one commit. If anything fails, nothing of it is kept.
     ///
     /// **Optimistic check.** Each event names the aggregate version it creates; it must be
     /// one more than the aggregate's version in the journal, counting earlier events of the
-    /// same batch.
+    /// same commit. This catches two writers interleaving on one aggregate; it does not
+    /// decide between two answers to one needs-you item, which the projector does by
+    /// refusing to close an item that is not open.
     ///
     /// **Idempotence.** An event whose id is already in the journal with the same content
-    /// is skipped and reports its first position, so retrying a batch after an error that
-    /// hid a successful commit is safe. The same id with different content is refused.
+    /// is skipped and reports its first position, so retrying a commit after an error that
+    /// hid a successful commit is safe. The same id with different content is refused. An
+    /// applied command already recorded with the same reply is skipped the same way.
     ///
     /// # Errors
     ///
     /// - [`StoreError::SeqConflict`], [`StoreError::EventIdReused`] and
-    ///   [`StoreError::WrongAggregate`] from the checks above.
+    ///   [`StoreError::WrongAggregate`] from the checks above;
+    ///   [`StoreError::NeedsYouNotOpen`] from a second answer.
+    /// - [`StoreError::CommandReused`] and [`StoreError::UnrecordableReply`] for the
+    ///   applied command.
     /// - [`StoreError::NotImplemented`] for events whose projector is not written yet.
     /// - [`StoreError::Sqlite`] and encoding errors.
-    pub fn append(&mut self, batch: &[NewEvent]) -> Result<Appended, StoreError> {
+    pub fn append(&mut self, commit: &Commit) -> Result<Appended, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut appended = Appended {
-            positions: Vec::with_capacity(batch.len()),
+            positions: Vec::with_capacity(commit.events.len()),
             changes: Vec::new(),
         };
-        for new in batch {
+        for new in &commit.events {
             match journal::append_local(&tx, new)? {
                 Outcome::Repeat(pos) => appended.positions.push(pos),
                 Outcome::Appended(stored) => {
@@ -125,8 +136,48 @@ impl Store {
                 }
             }
         }
+        if let Some(applied) = &commit.applied {
+            record_applied(&tx, applied)?;
+        }
         tx.commit()?;
         Ok(appended)
+    }
+
+    /// The reply recorded for a command, if it was applied in the last day, so a retried
+    /// request is answered without deciding again.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`], or [`StoreError::Decode`] for a reply this build cannot read.
+    pub fn applied_reply(&self, command: CommandId) -> Result<Option<Reply>, StoreError> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT reply FROM applied_commands WHERE command_id = ?1",
+                [command.as_uuid().as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        bytes
+            .map(|bytes| {
+                rmp_serde::from_slice(&bytes).map_err(|source| StoreError::Decode {
+                    what: "applied command reply",
+                    source,
+                })
+            })
+            .transpose()
+    }
+
+    /// Forgets applied commands recorded before `before`. Returns how many were removed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Sqlite`] if the delete fails.
+    pub fn prune_applied(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM applied_commands WHERE at_ms < ?1",
+            [before.get()],
+        )?)
     }
 
     /// Appends events mirrored from a remote host, in the order the host wrote them.
@@ -162,6 +213,10 @@ impl Store {
     ///
     /// Any [`StoreError`] from reading the journal or from a projector.
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
+        self.rebuild_in_batches(REBUILD_BATCH)
+    }
+
+    fn rebuild_in_batches(&mut self, batch_len: u32) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -173,13 +228,13 @@ impl Store {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let batch = journal::read_after(&tx, after, REBUILD_BATCH)?;
+            let batch = journal::read_after(&tx, after, batch_len)?;
             let mut changes = Vec::new();
             for stored in &batch {
                 projection::apply(&tx, stored, &mut changes)?;
                 after = stored.envelope.pos;
             }
-            let done = batch.len() < usize::try_from(REBUILD_BATCH).unwrap_or(usize::MAX);
+            let done = batch.len() < usize::try_from(batch_len).unwrap_or(usize::MAX);
             if done {
                 projection::mark_current(&tx)?;
             }
@@ -296,14 +351,17 @@ impl Reader {
 
     /// The whole view of a topic, as the subscription's first message.
     ///
-    /// A transcript snapshot holds completed items only; the hub adds the items still
-    /// streaming from its live buffer.
+    /// With `resume`, a transcript resubscription after a reconnect gets only the items
+    /// after the one named, instead of the newest `tail`; other topics ignore it and send
+    /// their whole view. A transcript snapshot holds completed items only; the hub adds the
+    /// items still streaming from its live buffer. The rows and `as_of` come from one read
+    /// transaction.
     ///
     /// # Errors
     ///
     /// [`StoreError::TopicNotStored`] for [`Topic::Agents`], which comes from probing, and
     /// [`StoreError::NotImplemented`] until the queries are written.
-    pub fn snapshot(&self, topic: &Topic) -> Result<Snapshot, StoreError> {
+    pub fn snapshot(&self, topic: &Topic, _resume: Option<Resume>) -> Result<Snapshot, StoreError> {
         match topic {
             Topic::Agents => Err(StoreError::TopicNotStored(topic.clone())),
             Topic::Sidebar | Topic::Chat(_) | Topic::Transcript { .. } => {
@@ -313,20 +371,18 @@ impl Reader {
     }
 
     /// The deltas a subscriber to `topic` gets for the changes of one commit, in order,
-    /// each carrying the whole new row. Changes that do not touch the topic yield nothing.
+    /// each carrying the whole new row, with the journal position those rows reflect.
+    /// Changes that do not touch the topic yield nothing.
     ///
-    /// Call it after the commit that produced `changes`, on a connection that sees that
-    /// commit. Streaming text deltas are not from the store.
+    /// Call it after the commit that produced `changes`. The rows and `as_of` are read in
+    /// one read transaction, so a delta never carries a row newer than the position it
+    /// reports. Streaming text deltas are not from the store.
     ///
     /// # Errors
     ///
     /// [`StoreError::TopicNotStored`] for [`Topic::Agents`], and
     /// [`StoreError::NotImplemented`] until the queries are written.
-    pub fn deltas(
-        &self,
-        topic: &Topic,
-        _changes: &[Change],
-    ) -> Result<Vec<TopicDelta>, StoreError> {
+    pub fn deltas(&self, topic: &Topic, _changes: &[Change]) -> Result<Deltas, StoreError> {
         match topic {
             Topic::Agents => Err(StoreError::TopicNotStored(topic.clone())),
             Topic::Sidebar | Topic::Chat(_) | Topic::Transcript { .. } => {
@@ -349,6 +405,42 @@ impl Reader {
     }
 }
 
+/// Records an applied command in the commit's transaction.
+fn record_applied(conn: &Connection, applied: &AppliedCommand) -> Result<(), StoreError> {
+    let kind = match &applied.reply {
+        Reply::Accepted { .. } | Reply::Created { .. } => None,
+        Reply::Transcript(_) => Some("Transcript"),
+        Reply::Blob(_) => Some("Blob"),
+        Reply::Done => Some("Done"),
+    };
+    if let Some(kind) = kind {
+        return Err(StoreError::UnrecordableReply(kind));
+    }
+    let reply = rmp_serde::to_vec_named(&applied.reply).map_err(|source| StoreError::Encode {
+        what: "applied command reply",
+        source,
+    })?;
+    let id = applied.command.as_uuid().into_bytes();
+    let existing: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT reply FROM applied_commands WHERE command_id = ?1",
+            [id.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(stored) if stored == reply => Ok(()),
+        Some(_) => Err(StoreError::CommandReused(applied.command)),
+        None => {
+            conn.execute(
+                "INSERT INTO applied_commands (command_id, at_ms, reply) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id.as_slice(), applied.at.get(), reply],
+            )?;
+            Ok(())
+        }
+    }
+}
+
 fn read_write_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
@@ -367,9 +459,7 @@ pub(crate) fn configure(conn: &Connection, file: bool) -> Result<(), StoreError>
         let mode: String =
             conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
-            return Err(StoreError::Corrupt(format!(
-                "journal_mode is {mode}, not wal"
-            )));
+            return Err(StoreError::NotWal(mode));
         }
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -380,6 +470,10 @@ pub(crate) fn configure(conn: &Connection, file: bool) -> Result<(), StoreError>
 
 /// Opens a database file, configures it and migrates it, backing an existing schema up
 /// next to it as `<file>.v<version>.bak` first.
+///
+/// Backups are kept: each migrated version leaves one file, so they add up over upgrades.
+/// They are small next to the journal and only appear when a release migrates; removing
+/// old ones is left to the user.
 pub(crate) fn open_file(path: &Path, migrations: &[Migration]) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     configure(&conn, true)?;
@@ -419,14 +513,21 @@ pub(crate) fn schema_text(conn: &Connection) -> Result<String, StoreError> {
     })?;
     for row in rows {
         let (kind, name, sql) = row?;
-        text.push_str(&format!("\n-- {kind} {name}\n{sql};\n"));
+        // Writing to a String cannot fail.
+        let _ = write!(text, "\n-- {kind} {name}\n{sql};\n");
     }
     Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
+    use simmr_proto::{Delivery, EventId, SessionId};
+
     use super::*;
+    use crate::actor::Actor;
+    use crate::aggregate::{AggSeq, Aggregate};
+    use crate::envelope::NewEvent;
+    use crate::payload::{LimitsObserved, LimitsReading};
     use crate::sample;
 
     #[test]
@@ -485,11 +586,11 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let reader = store.reader().unwrap();
         assert!(matches!(
-            reader.snapshot(&Topic::Agents),
+            reader.snapshot(&Topic::Agents, None),
             Err(StoreError::TopicNotStored(Topic::Agents))
         ));
         assert!(matches!(
-            reader.snapshot(&Topic::Sidebar),
+            reader.snapshot(&Topic::Sidebar, None),
             Err(StoreError::NotImplemented(_))
         ));
         assert!(matches!(
@@ -498,15 +599,164 @@ mod tests {
         ));
     }
 
+    /// A `session.limits_observed` event, which no projection reads, so it goes through the
+    /// whole append path before the projectors exist.
+    fn limits(session: SessionId, seq: u32) -> NewEvent {
+        NewEvent {
+            event_id: EventId::generate(),
+            at: Timestamp::new(1_000 + i64::from(seq)),
+            aggregate: Aggregate::Session(session),
+            agg_seq: AggSeq::new(seq),
+            actor: Actor::Engine,
+            cause: None,
+            event: LimitsObserved {
+                reading: LimitsReading::Unknown,
+            }
+            .into(),
+        }
+    }
+
+    fn commit(events: Vec<NewEvent>) -> Commit {
+        Commit {
+            events,
+            applied: None,
+        }
+    }
+
+    fn accepted(pos: i64) -> Reply {
+        Reply::Accepted {
+            pos: JournalPos::new(pos),
+            delivery: Delivery::Applied,
+        }
+    }
+
     #[test]
-    fn a_failed_batch_leaves_nothing_behind() {
+    fn a_failed_commit_leaves_nothing_behind() {
         let mut store = Store::open_in_memory().unwrap();
-        let batch = sample::chat_sequence();
+        let events = sample::chat_sequence();
         assert!(matches!(
-            store.append(&batch),
+            store.append(&commit(events)),
             Err(StoreError::NotImplemented(_))
         ));
         let reader = store.reader().unwrap();
         assert_eq!(reader.last_pos().unwrap(), JournalPos::new(0));
+    }
+
+    #[test]
+    fn a_conflict_in_the_second_event_rolls_back_the_whole_commit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session = SessionId::generate();
+        let command = CommandId::generate();
+        let result = store.append(&Commit {
+            events: vec![limits(session, 1), limits(session, 3)],
+            applied: Some(AppliedCommand {
+                command,
+                at: Timestamp::new(1),
+                reply: accepted(1),
+            }),
+        });
+        assert!(matches!(result, Err(StoreError::SeqConflict { .. })));
+        assert_eq!(
+            store.reader().unwrap().last_pos().unwrap(),
+            JournalPos::new(0)
+        );
+        assert_eq!(store.applied_reply(command).unwrap(), None);
+
+        let ok = store
+            .append(&commit(vec![limits(session, 1), limits(session, 2)]))
+            .unwrap();
+        assert_eq!(ok.positions, [JournalPos::new(1), JournalPos::new(2)]);
+        assert!(ok.changes.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_commit_appends_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session = SessionId::generate();
+        let first = Commit {
+            events: vec![limits(session, 1), limits(session, 2)],
+            applied: Some(AppliedCommand {
+                command: CommandId::generate(),
+                at: Timestamp::new(1),
+                reply: accepted(1),
+            }),
+        };
+        let once = store.append(&first).unwrap();
+        let twice = store.append(&first).unwrap();
+        assert_eq!(once.positions, twice.positions);
+        assert_eq!(
+            store.reader().unwrap().last_pos().unwrap(),
+            JournalPos::new(2)
+        );
+    }
+
+    #[test]
+    fn applied_commands_are_recorded_with_their_events_and_pruned() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session = SessionId::generate();
+        let command = CommandId::generate();
+        let applied = AppliedCommand {
+            command,
+            at: Timestamp::new(5_000),
+            reply: accepted(1),
+        };
+        store
+            .append(&Commit {
+                events: vec![limits(session, 1)],
+                applied: Some(applied.clone()),
+            })
+            .unwrap();
+        assert_eq!(store.applied_reply(command).unwrap(), Some(accepted(1)));
+
+        let changed = AppliedCommand {
+            reply: accepted(2),
+            ..applied.clone()
+        };
+        assert!(matches!(
+            store.append(&Commit {
+                events: vec![],
+                applied: Some(changed),
+            }),
+            Err(StoreError::CommandReused(id)) if id == command
+        ));
+        let done = AppliedCommand {
+            command: CommandId::generate(),
+            reply: Reply::Done,
+            ..applied
+        };
+        assert!(matches!(
+            store.append(&Commit {
+                events: vec![],
+                applied: Some(done),
+            }),
+            Err(StoreError::UnrecordableReply("Done"))
+        ));
+
+        assert_eq!(store.prune_applied(Timestamp::new(5_000)).unwrap(), 0);
+        assert_eq!(store.prune_applied(Timestamp::new(5_001)).unwrap(), 1);
+        assert_eq!(store.applied_reply(command).unwrap(), None);
+    }
+
+    #[test]
+    fn a_rebuild_replays_across_batch_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("simmr.db")).unwrap();
+        let session = SessionId::generate();
+        let mut seq = 0;
+        // 6 events is two full batches of 3; 7 leaves a partial third.
+        for total in [6, 7] {
+            while seq < total {
+                seq += 1;
+                store.append(&commit(vec![limits(session, seq)])).unwrap();
+            }
+            store.rebuild_in_batches(3).unwrap();
+            assert!(!projection::needs_rebuild(&store.conn).unwrap());
+        }
+        let reader = store.reader().unwrap();
+        assert_eq!(reader.last_pos().unwrap(), JournalPos::new(7));
+        assert_eq!(
+            reader.events_after(JournalPos::new(0), 100).unwrap().len(),
+            7
+        );
     }
 }

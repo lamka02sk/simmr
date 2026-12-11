@@ -53,11 +53,20 @@ pub struct Migrated {
 /// migrating a database that already has a schema, the runner copies it to `backup` with
 /// `VACUUM INTO`; a new, empty database needs no backup.
 ///
+/// Foreign keys are switched off while migrations run, so a migration that rebuilds a
+/// table (create a new one, copy, drop the old, rename) does not cascade deletes into the
+/// tables that refer to it. Before each commit `PRAGMA foreign_key_check` must report
+/// nothing, or the migration is rolled back. The setting the connection had is restored
+/// afterwards, whatever the outcome.
+///
 /// # Errors
 ///
 /// - [`StoreError::MigrationOrder`] if `migrations` is not numbered `1, 2, 3, …`.
 /// - [`StoreError::NewerDatabase`] if the database is newer than every migration.
 /// - [`StoreError::BackupRequired`] if a backup is needed and `backup` is `None`.
+/// - [`StoreError::BackupPathNotUtf8`] if SQLite cannot be given the backup path.
+/// - [`StoreError::ForeignKeyViolation`] if a migration leaves dangling references; that
+///   migration is rolled back.
 /// - [`StoreError::Sqlite`] if a statement fails; that migration is rolled back.
 pub fn migrate(
     conn: &mut Connection,
@@ -77,16 +86,40 @@ pub fn migrate(
         let backup = backup.ok_or(StoreError::BackupRequired { from })?;
         let target = backup
             .to_str()
-            .ok_or_else(|| StoreError::Corrupt(format!("backup path {backup:?} is not UTF-8")))?;
+            .ok_or_else(|| StoreError::BackupPathNotUtf8(backup.to_owned()))?;
         conn.execute("VACUUM INTO ?1", [target])?;
     }
+    // `foreign_keys` cannot change inside a transaction, so it is set around them.
+    let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = run_pending(conn, migrations, from);
+    conn.pragma_update(None, "foreign_keys", foreign_keys)?;
+    result?;
+    Ok(Migrated { from, to: known })
+}
+
+fn run_pending(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    from: u32,
+) -> Result<(), StoreError> {
     for migration in migrations.iter().filter(|m| m.version > from) {
         let tx = conn.transaction()?;
         tx.execute_batch(migration.sql)?;
+        let violations = tx
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |_| Ok(()))?
+            .count();
+        if violations > 0 {
+            return Err(StoreError::ForeignKeyViolation {
+                migration: migration.name,
+                violations,
+            });
+        }
         tx.pragma_update(None, "user_version", migration.version)?;
         tx.commit()?;
     }
-    Ok(Migrated { from, to: known })
+    Ok(())
 }
 
 fn check_order(migrations: &[Migration]) -> Result<(), StoreError> {
@@ -181,6 +214,81 @@ mod tests {
 
         let saved = Connection::open(&backup).unwrap();
         assert_eq!(user_version(&saved), 1);
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn rebuilding_a_referenced_table_keeps_the_rows_that_refer_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let steps = [
+            Migration {
+                version: 1,
+                name: "parent and child",
+                sql: "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
+                      CREATE TABLE child (
+                        parent INTEGER NOT NULL REFERENCES parent (id) ON DELETE CASCADE
+                      ) STRICT;
+                      INSERT INTO parent VALUES (1);
+                      INSERT INTO child VALUES (1);",
+            },
+            Migration {
+                version: 2,
+                name: "rebuild parent",
+                sql: "CREATE TABLE parent_new (id INTEGER PRIMARY KEY, note TEXT) STRICT;
+                      INSERT INTO parent_new (id) SELECT id FROM parent;
+                      DROP TABLE parent;
+                      ALTER TABLE parent_new RENAME TO parent;",
+            },
+        ];
+        migrate(&mut conn, &steps[..1], None).unwrap();
+        let backup = dir.path().join("rebuild.bak");
+        migrate(&mut conn, &steps, Some(&backup)).unwrap();
+
+        assert_eq!(count(&conn, "child"), 1, "no cascade from the rebuild");
+        let on: bool = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(on, "foreign keys are on again");
+    }
+
+    #[test]
+    fn a_migration_that_leaves_dangling_references_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let steps = [
+            Migration {
+                version: 1,
+                name: "parent and child",
+                sql: "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
+                      CREATE TABLE child (parent INTEGER NOT NULL REFERENCES parent (id)) STRICT;
+                      INSERT INTO parent VALUES (1);
+                      INSERT INTO child VALUES (1);",
+            },
+            Migration {
+                version: 2,
+                name: "orphan the child",
+                sql: "DELETE FROM parent;",
+            },
+        ];
+        migrate(&mut conn, &steps[..1], None).unwrap();
+        let backup = dir.path().join("orphan.bak");
+        assert!(matches!(
+            migrate(&mut conn, &steps, Some(&backup)),
+            Err(StoreError::ForeignKeyViolation { violations: 1, .. })
+        ));
+        assert_eq!(user_version(&conn), 1);
+        assert_eq!(count(&conn, "parent"), 1);
+        let on: bool = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert!(on, "foreign keys are on again after a failure");
     }
 
     #[test]

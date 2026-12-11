@@ -3,7 +3,7 @@
 -- index from needs_you.raised and is read through `needs_you` for its current state.
 CREATE TABLE transcript_items (
   host       INTEGER NOT NULL,
-  session    BLOB    NOT NULL,
+  session    BLOB    NOT NULL CHECK (length(session) = 16),
   idx        INTEGER NOT NULL CHECK (idx >= 0),
   turn       INTEGER NOT NULL CHECK (turn >= 0),
   at_ms      INTEGER NOT NULL,   -- when the item started

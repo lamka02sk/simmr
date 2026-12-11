@@ -4,12 +4,12 @@
 
 -- The append-only event log. One row per event, in append order.
 CREATE TABLE journal (
-  pos         INTEGER PRIMARY KEY,                        -- local append order, from 1
+  pos         INTEGER PRIMARY KEY AUTOINCREMENT,          -- local append order; never reused
   host        INTEGER NOT NULL CHECK (host >= 0),         -- origin host; 0 = this daemon
   origin_pos  INTEGER NOT NULL CHECK (origin_pos >= 1),   -- pos in the origin's journal
   event_id    BLOB    NOT NULL UNIQUE CHECK (length(event_id) = 16),  -- UUID v7
   at_ms       INTEGER NOT NULL,                           -- origin wall clock, display only
-  agg_kind    INTEGER NOT NULL CHECK (agg_kind BETWEEN 1 AND 10),
+  agg_kind    INTEGER NOT NULL CHECK (agg_kind >= 1),         -- AggKind code
   agg_id      BLOB    NOT NULL CHECK (length(agg_id) = 16),
   agg_seq     INTEGER NOT NULL CHECK (agg_seq >= 1),      -- version of that aggregate
   kind        TEXT    NOT NULL,                           -- 'session.item_completed'
@@ -45,6 +45,8 @@ CREATE TABLE applied_commands (
   at_ms       INTEGER NOT NULL,
   reply       BLOB    NOT NULL    -- MessagePack reply sent the first time
 ) STRICT;
+
+CREATE INDEX applied_commands_at ON applied_commands (at_ms);
 
 -- Which journal events refer to which blob, for blob garbage collection.
 CREATE TABLE blob_refs (

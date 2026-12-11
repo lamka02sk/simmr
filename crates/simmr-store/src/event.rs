@@ -28,6 +28,7 @@ use simmr_proto::BlobRef;
 
 use crate::aggregate::AggKind;
 use crate::error::StoreError;
+use crate::no_secret::NoSecret;
 use crate::payload::{
     ChatArchived, ChatConfigSet, ChatCreated, ChatRenamed, ItemCompleted, ItemUpdated,
     LimitsObserved, MessageSent, NeedsYouAnswered, NeedsYouRaised, NeedsYouVoided, SessionAttached,
@@ -38,10 +39,14 @@ use crate::payload::{
 
 /// A payload type of one event kind.
 ///
-/// Every payload serializes with serde, which is what the journal uses. A type holding the
-/// wire [`Answer`](simmr_proto::Answer) or a [`SecretString`](simmr_proto::SecretString)
-/// does not implement `Serialize`, so it cannot be a payload.
-pub trait EventPayload: Serialize + DeserializeOwned + Into<Event> {
+/// Payloads serialize with serde, which is what the journal uses, and implement
+/// [`NoSecret`]: every field of every payload is checked, at compile time, to be of a type
+/// that cannot hold a secret. A payload embedding a wire type that carries one
+/// ([`AnswerItem`](simmr_proto::AnswerItem), [`Request`](simmr_proto::Request),
+/// [`ClientMsg`](simmr_proto::ClientMsg), [`ClientAuth`](simmr_proto::ClientAuth)), the wire
+/// [`Answer`](simmr_proto::Answer) or a [`SecretString`](simmr_proto::SecretString) does not
+/// compile.
+pub trait EventPayload: Serialize + DeserializeOwned + NoSecret + Into<Event> {
     /// The kind whose payload this is.
     const KIND: EventKind;
 }
@@ -182,12 +187,12 @@ events! {
     /// The session is over for good.
     SessionEnded(SessionEnded) = "session.ended", schema 1, Session;
 
-    /// The agent waits on the user.
-    NeedsYouRaised(NeedsYouRaised) = "needs_you.raised", schema 1, Session;
+    /// Something waits on the user.
+    NeedsYouRaised(NeedsYouRaised) = "needs_you.raised", schema 1, NeedsYou;
     /// A needs-you item was answered.
-    NeedsYouAnswered(NeedsYouAnswered) = "needs_you.answered", schema 1, Session;
+    NeedsYouAnswered(NeedsYouAnswered) = "needs_you.answered", schema 1, NeedsYou;
     /// A needs-you item no longer needs an answer.
-    NeedsYouVoided(NeedsYouVoided) = "needs_you.voided", schema 1, Session;
+    NeedsYouVoided(NeedsYouVoided) = "needs_you.voided", schema 1, NeedsYou;
 
     /// A setting got a new value.
     SettingsChanged(SettingsChanged) = "settings.changed", schema 1, Settings;
@@ -234,7 +239,10 @@ mod tests {
     use std::collections::HashSet;
     use std::marker::PhantomData;
 
-    use simmr_proto::{Answer, NeedsYouOwner, RecordedAnswer, SecretScope, SecretString};
+    use simmr_proto::{
+        Answer, AnswerItem, ClientAuth, ClientMsg, NeedsYouOwner, RecordedAnswer, Request,
+        SecretScope, SecretString,
+    };
 
     use super::*;
     use crate::actor::Actor;
@@ -271,9 +279,9 @@ mod tests {
                 ("session.suspended", 1, AggKind::Session),
                 ("session.lost", 1, AggKind::Session),
                 ("session.ended", 1, AggKind::Session),
-                ("needs_you.raised", 1, AggKind::Session),
-                ("needs_you.answered", 1, AggKind::Session),
-                ("needs_you.voided", 1, AggKind::Session),
+                ("needs_you.raised", 1, AggKind::NeedsYou),
+                ("needs_you.answered", 1, AggKind::NeedsYou),
+                ("needs_you.voided", 1, AggKind::NeedsYou),
                 ("settings.changed", 1, AggKind::Settings),
             ]
         );
@@ -369,7 +377,6 @@ mod tests {
         assert!(secret.is_some());
 
         let event = Event::from(NeedsYouAnswered {
-            id: simmr_proto::NeedsYouId::generate(),
             by: simmr_proto::Answerer::Desktop,
             answer: recorded,
         });
@@ -402,7 +409,8 @@ mod tests {
         }
     }
 
-    /// Answers at compile time whether a type implements the serialization the journal uses.
+    /// Answers at compile time whether a type may be journaled: it serializes with serde and
+    /// is checked to hold no secret.
     struct Probe<T>(PhantomData<T>);
 
     trait NotJournalable {
@@ -411,8 +419,8 @@ mod tests {
 
     impl<T> NotJournalable for Probe<T> {}
 
-    /// Shadows the trait's constant, but only for types the journal can write and read.
-    impl<T: Serialize + DeserializeOwned> Probe<T> {
+    /// Shadows the trait's constant, but only for types the journal may write and read.
+    impl<T: Serialize + DeserializeOwned + NoSecret> Probe<T> {
         const JOURNALABLE: bool = true;
     }
 
@@ -422,8 +430,14 @@ mod tests {
         };
     }
 
+    macro_rules! assert_not_journalable {
+        ($($ty:ty),+ $(,)?) => {
+            $( const { assert!(!Probe::<$ty>::JOURNALABLE, stringify!($ty)) }; )+
+        };
+    }
+
     #[test]
-    fn payloads_serialize_and_the_wire_answer_does_not() {
+    fn payloads_may_be_journaled_and_wire_types_with_secrets_may_not() {
         assert_journalable!(
             ChatCreated,
             ChatRenamed,
@@ -456,7 +470,15 @@ mod tests {
             NeedsYouOwner,
             RecordedAnswer,
         );
-        const { assert!(!Probe::<Answer>::JOURNALABLE) };
-        const { assert!(!Probe::<SecretString>::JOURNALABLE) };
+        // Types that carry a password or a token. Some of them serialize for the wire, which
+        // is why serde alone is not the check.
+        assert_not_journalable!(
+            Answer,
+            SecretString,
+            AnswerItem,
+            Request,
+            ClientMsg,
+            ClientAuth
+        );
     }
 }

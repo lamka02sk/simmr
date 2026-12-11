@@ -2,7 +2,7 @@
 -- Written by session.turn_started, session.usage_recorded and session.turn_ended.
 CREATE TABLE turns (
   host                INTEGER NOT NULL,
-  session             BLOB    NOT NULL,
+  session             BLOB    NOT NULL CHECK (length(session) = 16),
   idx                 INTEGER NOT NULL CHECK (idx >= 0),
   started_ms          INTEGER NOT NULL,
   ended_ms            INTEGER,

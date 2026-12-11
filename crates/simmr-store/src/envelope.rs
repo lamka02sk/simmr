@@ -1,7 +1,8 @@
 //! The envelope every journal event is stored in, and what an append reports.
 
 use simmr_proto::{
-    ChatId, CommandId, EventId, HostId, ItemIdx, JournalPos, NeedsYouRef, SessionRef, Timestamp,
+    ChatId, CommandId, EventId, HostId, ItemIdx, JournalPos, NeedsYouRef, Reply, SessionRef,
+    Timestamp,
 };
 
 use crate::actor::Actor;
@@ -32,6 +33,29 @@ pub struct NewEvent {
     pub cause: Option<CommandId>,
     /// The event.
     pub event: Event,
+}
+
+/// Everything one decision of the engine writes, committed in one transaction by
+/// [`Store::append`](crate::Store::append).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Commit {
+    /// The events, in order.
+    pub events: Vec<NewEvent>,
+    /// The client command the events answer, recorded so a retry of the same command gets
+    /// the same reply without being applied twice.
+    pub applied: Option<AppliedCommand>,
+}
+
+/// A client command that was applied, and the reply it got.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppliedCommand {
+    /// The command's idempotency key.
+    pub command: CommandId,
+    /// When it was applied; records older than a day are pruned.
+    pub at: Timestamp,
+    /// The reply sent. Only [`Reply::Accepted`] and [`Reply::Created`] are recorded; they
+    /// hold positions and ids, never a secret.
+    pub reply: Reply,
 }
 
 /// Everything the journal stores about an event apart from its payload.
@@ -102,10 +126,21 @@ pub enum Change {
     Setting(SettingKey),
 }
 
+/// Deltas of one topic and the journal position the rows in them reflect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deltas {
+    /// The journal position the deltas' rows were read at; the subscription's new `as_of`.
+    /// It can be later than the commit that produced the changes, when another commit
+    /// landed in between: the rows are then that later state, and `as_of` says so.
+    pub as_of: JournalPos,
+    /// The deltas, in the order of the changes.
+    pub deltas: Vec<simmr_proto::TopicDelta>,
+}
+
 /// The result of an append.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Appended {
-    /// The position of each event of the batch, in order. A repeated event reports the
+    /// The position of each event of the commit, in order. A repeated event reports the
     /// position it was first appended at.
     pub positions: Vec<JournalPos>,
     /// What changed in the projections, in the order it changed. Empty when every event

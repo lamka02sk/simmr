@@ -26,8 +26,8 @@ pub(crate) enum Outcome {
 ///
 /// Checks, in order: the event belongs to its aggregate's kind; an event with the same id
 /// is either identical (a repeat, returned as such) or refused; the aggregate is at the
-/// version before `new.agg_seq`. Then assigns the next position and records the blobs the
-/// event refers to.
+/// version before `new.agg_seq`. Then assigns the next position, which is never one used
+/// before even if rows were deleted, and records the blobs the event refers to.
 pub(crate) fn append_local(conn: &Connection, new: &NewEvent) -> Result<Outcome, StoreError> {
     let kind = new.event.kind();
     if kind.aggregate() != new.aggregate.kind() {
@@ -58,9 +58,14 @@ pub(crate) fn append_local(conn: &Connection, new: &NewEvent) -> Result<Outcome,
         });
     }
 
-    let pos: i64 = conn.query_row("SELECT coalesce(max(pos), 0) + 1 FROM journal", [], |r| {
-        r.get(0)
-    })?;
+    // The next position comes from SQLite's AUTOINCREMENT high-water mark, not from
+    // `max(pos)`: compaction may delete the newest rows, and a reused position would make a
+    // mirror drop the new event as already seen.
+    let pos: i64 = conn.query_row(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'journal'), 0) + 1",
+        [],
+        |r| r.get(0),
+    )?;
     conn.execute(
         "INSERT INTO journal (pos, host, origin_pos, event_id, at_ms, agg_kind, agg_id, agg_seq,
                               kind, schema, actor, cause, payload)
@@ -336,6 +341,21 @@ mod tests {
         let tail = read_after(&conn, JournalPos::new(3), 2).unwrap();
         let positions: Vec<_> = tail.iter().map(|e| e.envelope.pos.get()).collect();
         assert_eq!(positions, [4, 5]);
+    }
+
+    #[test]
+    fn positions_are_never_reused_after_the_newest_rows_are_deleted() {
+        let conn = journal();
+        let chat = ChatId::generate();
+        for seq in 1..=3 {
+            append_local(&conn, &renamed(chat, seq, "a")).unwrap();
+        }
+        conn.execute("DELETE FROM journal WHERE pos = 3", [])
+            .unwrap();
+        let other = ChatId::generate();
+        let next = appended(append_local(&conn, &renamed(other, 1, "b")).unwrap());
+        assert_eq!(next.envelope.pos, JournalPos::new(4));
+        assert_eq!(next.envelope.origin_pos, JournalPos::new(4));
     }
 
     #[test]

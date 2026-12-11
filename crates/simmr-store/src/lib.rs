@@ -19,24 +19,37 @@
 //!
 //! Every journal row carries the host it comes from. A daemon's own events are host `0`;
 //! when home mirrors a remote host's journal it stamps that host's id into the envelope and
-//! keeps the host's own position in `origin_pos`. Payloads of host-owned events never name
-//! a host. Projection rows of host-owned entities are keyed by `(host, id)`.
+//! keeps the host's own position in `origin_pos`. A host id inside a payload is relative to
+//! the daemon that wrote it, so `0` there means the envelope's host. Projection rows of
+//! host-owned entities are keyed by `(host, id)`.
+//!
+//! Positions come from SQLite's `AUTOINCREMENT` high-water mark, so a position is never
+//! used twice even after compaction deletes the newest rows.
 //!
 //! # Write path and transactions
 //!
-//! One thread owns the [`Store`] and is the only writer. [`Store::append`] takes the batch
-//! of events the engine decided for one input and, in one immediate transaction, appends
-//! each to the journal (checking the aggregate version and skipping repeats) and applies
-//! every projector to it. The commit makes events and projections visible together. Reads
+//! One thread owns the [`Store`] and is the only writer. [`Store::append`] takes a
+//! [`Commit`]: the events the engine decided for one input and the command they answer.
+//! In one immediate transaction it appends each event to the journal (checking the
+//! aggregate version and skipping repeats), applies every projector to it, and records the
+//! command. The commit makes events, projections and the command record visible together. Reads
 //! use [`Reader`]s on other threads; WAL lets them read while the writer commits.
 //!
 //! # Secrets
 //!
-//! No event can carry a secret. Answers are journaled as [`simmr_proto::RecordedAnswer`],
-//! which has no field for one; a password answer records only its scope. Payload types
-//! implement [`EventPayload`], which requires serde; the wire
-//! [`Answer`](simmr_proto::Answer) and [`SecretString`](simmr_proto::SecretString) do not
-//! implement `Serialize`, so no payload can contain them.
+//! No event can carry a secret, and the compiler checks it. Every payload implements
+//! [`EventPayload`], which requires [`NoSecret`]: a sealed marker this crate implements
+//! only for types whose every field, in every variant, is itself `NoSecret`, checked by a
+//! destructuring function the compiler must accept. `simmr-proto`'s wire types serialize
+//! secrets on purpose ([`AnswerItem`](simmr_proto::AnswerItem),
+//! [`Request`](simmr_proto::Request), [`ClientMsg`](simmr_proto::ClientMsg),
+//! [`ClientAuth`](simmr_proto::ClientAuth)); they, the wire
+//! [`Answer`](simmr_proto::Answer) and [`SecretString`](simmr_proto::SecretString) are not
+//! `NoSecret`, so a payload holding one does not compile. Answers are journaled as
+//! [`simmr_proto::RecordedAnswer`]; a password answer records only its scope.
+//!
+//! Applied-command records hold only `Accepted` and `Created` replies, which carry
+//! positions and ids.
 //!
 //! # SQLite binding
 //!
@@ -72,6 +85,7 @@ mod error;
 pub mod event;
 mod journal;
 pub mod migrate;
+mod no_secret;
 pub mod payload;
 pub mod projection;
 mod store;
@@ -85,10 +99,13 @@ mod sample;
 pub use actor::{Actor, DeviceRef};
 pub use aggregate::{AggKind, AggSeq, Aggregate};
 pub use blobs::{BlobStore, INLINE_LIMIT};
-pub use envelope::{Appended, Change, Envelope, NewEvent, StoredEvent};
+pub use envelope::{
+    Appended, AppliedCommand, Change, Commit, Deltas, Envelope, NewEvent, StoredEvent,
+};
 pub use error::StoreError;
 pub use event::{Event, EventKind, EventPayload};
 pub use migrate::{Migrated, Migration, migrate};
+pub use no_secret::NoSecret;
 pub use projection::{PROJECTIONS, Projection, ProjectionDump};
 pub use store::{REBUILD_BATCH, Reader, Snapshot, Store};
 

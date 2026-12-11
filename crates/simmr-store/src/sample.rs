@@ -18,8 +18,8 @@ use crate::envelope::NewEvent;
 use crate::event::Event;
 use crate::payload::{
     ChatArchived, ChatConfigSet, ChatCreated, ChatRenamed, CostBasis, ItemCompleted, ItemContent,
-    ItemUpdated, LimitStatus, LimitWindow, LimitWindowKind, LimitsObserved, LimitsReading,
-    MessageSent, NeedsYouAnswered, NeedsYouRaised, NeedsYouVoided, SessionAttached,
+    ItemPlace, ItemUpdated, LimitStatus, LimitWindow, LimitWindowKind, LimitsObserved,
+    LimitsReading, MessageSent, NeedsYouAnswered, NeedsYouRaised, NeedsYouVoided, SessionAttached,
     SessionCompacted, SessionConfigChanged, SessionEnded, SessionLost, SessionOwner,
     SessionResumed, SessionStarted, SessionSuspended, Setting, SettingsChanged, TurnCost,
     TurnEndReason, TurnEnded, TurnStarted, UsageRecorded,
@@ -213,12 +213,14 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
         },
     );
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_cargo),
         agent,
         NeedsYouRaised {
-            id: ask_cargo,
-            item: ItemIdx::new(3),
-            turn: turn0,
+            place: Some(ItemPlace {
+                session: SessionRef::new(HostId::LOCAL, SESSION),
+                turn: turn0,
+                item: ItemIdx::new(3),
+            }),
             owner,
             asker: "Tofu".to_owned(),
             kind: NeedsYouKind::Permission {
@@ -230,10 +232,9 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
         },
     );
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_cargo),
         desktop,
         NeedsYouAnswered {
-            id: ask_cargo,
             by: Answerer::Desktop,
             answer: RecordedAnswer::Permission(PermissionDecision::AllowAlways {
                 matcher: RuleMatcher::ExactCommand("cargo test".to_owned()),
@@ -261,12 +262,14 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
         },
     );
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_rounding),
         agent,
         NeedsYouRaised {
-            id: ask_rounding,
-            item: ItemIdx::new(5),
-            turn: turn0,
+            place: Some(ItemPlace {
+                session: SessionRef::new(HostId::LOCAL, SESSION),
+                turn: turn0,
+                item: ItemIdx::new(5),
+            }),
             owner,
             asker: "Tofu".to_owned(),
             kind: NeedsYouKind::Question {
@@ -289,10 +292,9 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
         },
     );
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_rounding),
         agent,
         NeedsYouVoided {
-            id: ask_rounding,
             reason: VoidReason::Withdrawn,
         },
     );
@@ -380,12 +382,14 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
     j.push(session, Actor::Engine, SessionResumed { native_id: None });
     j.push(session, Actor::Engine, TurnStarted { turn: turn1 });
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_plan),
         agent,
         NeedsYouRaised {
-            id: ask_plan,
-            item: ItemIdx::new(6),
-            turn: turn1,
+            place: Some(ItemPlace {
+                session: SessionRef::new(HostId::LOCAL, SESSION),
+                turn: turn1,
+                item: ItemIdx::new(6),
+            }),
             owner,
             asker: "Tofu".to_owned(),
             kind: NeedsYouKind::Plan {
@@ -394,10 +398,9 @@ pub(crate) fn chat_sequence() -> Vec<NewEvent> {
         },
     );
     j.push(
-        session,
+        Aggregate::NeedsYou(ask_plan),
         desktop,
         NeedsYouAnswered {
-            id: ask_plan,
             by: Answerer::Desktop,
             answer: RecordedAnswer::Plan(PlanDecision {
                 approve: true,
