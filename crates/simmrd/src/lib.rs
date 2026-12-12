@@ -45,6 +45,7 @@
 pub mod cli;
 pub mod client;
 pub mod daemon;
+pub mod engine;
 pub mod error;
 pub mod hub;
 pub mod identity;
@@ -60,7 +61,7 @@ pub mod shutdown;
 pub mod source;
 
 pub use error::{CtlError, DaemonError, RunError};
-pub use server::{HeadlessRouter, Identity, Limits, RequestRouter, Server};
+pub use server::{Caller, HeadlessRouter, Identity, Limits, RequestRouter, RouteFuture, Server};
 
 use cli::{Cli, Command};
 

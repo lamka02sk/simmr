@@ -106,9 +106,9 @@ pub use needs_you::{
     ToolKind, VoidReason,
 };
 pub use request::{
-    Access, AnyId, BlobChunk, BlobRead, ClientPresence, Compact, ConfigureSession, Delivery,
-    Interrupt, Reply, Request, SendMessage, Shutdown, StartChat, Target, TranscriptPage,
-    TranscriptWindow, View,
+    Access, AnyId, ArchiveChat, BlobChunk, BlobRead, ClientPresence, Compact, ConfigureSession,
+    Delivery, Interrupt, RenameChat, Reply, Request, SendMessage, Shutdown, StartChat, Target,
+    TranscriptPage, TranscriptWindow, View,
 };
 pub use secret::SecretString;
 pub use session::{

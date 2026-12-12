@@ -2,13 +2,24 @@
 //!
 //! The hub only needs three things from a source: the whole view at a position, the deltas a
 //! change produces for one topic, and a stream of changes. [`StoreSource`] reads the database
-//! through [`simmr_store::Reader`]; [`MemorySource`] is the in-memory implementation the
-//! tests use, and the shape the daemon's live buffer will take.
+//! through [`simmr_store::Reader`], and with [`StoreSource::with_live`] merges the engine's
+//! live state into its snapshots; [`MemorySource`] is the in-memory implementation the tests
+//! use.
+//!
+//! # Two counters
+//!
+//! A snapshot reflects a journal position (`as_of`) and a live number (`live_seq`). Committed
+//! changes carry the position of their commit, live deltas their live number; both only rise,
+//! in the order the broadcast delivers them, because one task (the engine) publishes both.
+//! The hub skips a committed change at or below the snapshot's `as_of`, and a live delta at
+//! or below its `live_seq`: those are already in the snapshot.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use simmr_engine::LiveView;
+use simmr_engine::live::merge_transcript;
 use simmr_proto::{JournalPos, Resume, Topic, TopicDelta, TopicSnapshot};
 use simmr_store::{Change, Reader};
 use tokio::sync::broadcast;
@@ -21,8 +32,30 @@ pub const CHANGE_BUFFER: usize = 1024;
 pub struct Snapshot {
     /// The last position the view includes.
     pub as_of: JournalPos,
+    /// The number of the last live delta the view includes; 0 for a topic with no live part.
+    pub live_seq: u64,
     /// The view.
     pub body: TopicSnapshot,
+}
+
+impl Snapshot {
+    /// The counters the snapshot reflects, for skipping the changes it already holds.
+    #[must_use]
+    pub const fn mark(&self) -> SnapshotMark {
+        SnapshotMark {
+            as_of: self.as_of,
+            live_seq: self.live_seq,
+        }
+    }
+}
+
+/// The journal position and live number a snapshot reflects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotMark {
+    /// The last journal position the snapshot includes.
+    pub as_of: JournalPos,
+    /// The last live number the snapshot includes.
+    pub live_seq: u64,
 }
 
 /// One delta and the position it reflects.
@@ -52,17 +85,28 @@ pub enum SourceEvent {
         delta: Box<TopicDelta>,
         /// The position it reflects.
         as_of: JournalPos,
+        /// Its live number: rises by one with every live change.
+        live_seq: u64,
     },
 }
 
 impl SourceEvent {
-    /// The position the event reflects. Everything at or below a snapshot's position is
-    /// already in that snapshot.
+    /// The position the event reflects.
     #[must_use]
     pub fn as_of(&self) -> JournalPos {
         match self {
             Self::Committed { pos, .. } => *pos,
             Self::Live { as_of, .. } => *as_of,
+        }
+    }
+
+    /// Whether a snapshot with this mark already holds the event: a committed change at or
+    /// below its position, or a live change at or below its live number.
+    #[must_use]
+    pub fn is_in(&self, mark: SnapshotMark) -> bool {
+        match self {
+            Self::Committed { pos, .. } => *pos <= mark.as_of,
+            Self::Live { live_seq, .. } => *live_seq <= mark.live_seq,
         }
     }
 }
@@ -108,6 +152,8 @@ pub trait TopicSource: Send + Sync {
 #[derive(Debug)]
 pub struct StoreSource {
     reader: Mutex<Reader>,
+    /// The engine's live state, merged into transcript snapshots and serving the Agents topic.
+    live: Option<LiveView>,
     events: broadcast::Sender<SourceEvent>,
     /// Deltas already computed, so every subscription on a topic shares one read.
     deltas: Mutex<DeltaCache>,
@@ -201,9 +247,21 @@ impl StoreSource {
     /// Wraps a read connection.
     #[must_use]
     pub fn new(reader: Reader) -> Self {
+        Self::build(reader, None)
+    }
+
+    /// Wraps a read connection and the engine's live state: transcript snapshots then hold
+    /// the items still streaming, and the Agents topic is served.
+    #[must_use]
+    pub fn with_live(reader: Reader, live: LiveView) -> Self {
+        Self::build(reader, Some(live))
+    }
+
+    fn build(reader: Reader, live: Option<LiveView>) -> Self {
         let (events, _) = broadcast::channel(CHANGE_BUFFER);
         Self {
             reader: Mutex::new(reader),
+            live,
             events,
             deltas: Mutex::new(DeltaCache::default()),
             delta_ready: Condvar::new(),
@@ -222,21 +280,84 @@ impl StoreSource {
             changes: changes.into_boxed_slice(),
         });
     }
+
+    /// Announces a change the daemon made in memory, such as streaming text, to every
+    /// subscriber of `topic`. `live_seq` must rise by one with every call, and the live
+    /// state a snapshot reads must already hold the change.
+    pub fn publish_live(&self, topic: Topic, delta: TopicDelta, as_of: JournalPos, live_seq: u64) {
+        let _ = self.events.send(SourceEvent::Live {
+            topic,
+            delta: Box::new(delta),
+            as_of,
+            live_seq,
+        });
+    }
 }
 
 impl TopicSource for StoreSource {
     fn snapshot(&self, topic: &Topic, resume: Option<Resume>) -> Result<Snapshot, SourceError> {
         let reader = self.reader.lock().map_err(|_| SourceError::Poisoned)?;
-        let snapshot = reader.snapshot(topic, resume)?;
-        Ok(Snapshot {
-            as_of: snapshot.as_of,
-            body: snapshot.body,
-        })
+        match (topic, &self.live) {
+            (Topic::Agents, Some(live)) => {
+                let as_of = reader.last_pos()?;
+                let agents = live.agents();
+                Ok(Snapshot {
+                    as_of,
+                    live_seq: agents.live_seq,
+                    body: TopicSnapshot::Agents(agents.view),
+                })
+            }
+            (Topic::Transcript { session, .. }, Some(live)) => {
+                // The store first, then the live state: an item leaves the live state only
+                // after the commit holding it, so it is in one or both, and the store's copy
+                // wins. Reading the live state first could add a delta published between
+                // the two reads to an item the store already holds complete.
+                let stored = reader.snapshot(topic, resume)?;
+                let overlay = live.transcript(*session);
+                let body = match stored.body {
+                    TopicSnapshot::Transcript(mut view) => {
+                        view.items = merge_transcript(view.items, &overlay);
+                        TopicSnapshot::Transcript(view)
+                    }
+                    other => other,
+                };
+                Ok(Snapshot {
+                    as_of: stored.as_of,
+                    live_seq: overlay.live_seq,
+                    body,
+                })
+            }
+            _ => {
+                let snapshot = reader.snapshot(topic, resume)?;
+                Ok(Snapshot {
+                    as_of: snapshot.as_of,
+                    live_seq: 0,
+                    body: snapshot.body,
+                })
+            }
+        }
     }
 
     fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Arc<[Delta]>, SourceError> {
-        let SourceEvent::Committed { pos, changes } = event else {
-            return Ok(Arc::from([]));
+        let (pos, changes) = match event {
+            SourceEvent::Committed { pos, changes } => (pos, changes),
+            SourceEvent::Live {
+                topic: changed,
+                delta,
+                as_of,
+                ..
+            } => {
+                // Live deltas carry their body; there is nothing to read back. A transcript
+                // delta reaches every subscription on its session, whatever its tail.
+                return Ok(if simmr_engine::live::same_topic(changed, topic) {
+                    Arc::from([Delta {
+                        as_of: *as_of,
+                        body: delta.as_ref().clone(),
+                    }])
+                } else {
+                    Arc::from([])
+                });
+            }
         };
         // One read per change and topic, however many subscriptions ask for it: the first
         // computes, the others wait and take its result.
@@ -341,11 +462,13 @@ impl MemorySource {
     ///
     /// [`SourceError::Poisoned`] when another thread panicked while holding the state.
     pub fn publish(&self, topic: Topic, delta: TopicDelta) -> Result<JournalPos, SourceError> {
-        let as_of = JournalPos::new(self.position.fetch_add(1, Ordering::SeqCst) + 1);
+        let next = self.position.fetch_add(1, Ordering::SeqCst) + 1;
+        let as_of = JournalPos::new(next);
         let _ = self.events.send(SourceEvent::Live {
             topic,
             delta: Box::new(delta),
             as_of,
+            live_seq: u64::try_from(next).unwrap_or(0),
         });
         Ok(as_of)
     }
@@ -364,9 +487,13 @@ impl TopicSource for MemorySource {
             .views
             .get(topic)
             .cloned()
-            .map(|body| Snapshot {
-                as_of: JournalPos::new(self.position.load(Ordering::SeqCst)),
-                body,
+            .map(|body| {
+                let position = self.position.load(Ordering::SeqCst);
+                Snapshot {
+                    as_of: JournalPos::new(position),
+                    live_seq: u64::try_from(position).unwrap_or(0),
+                    body,
+                }
             })
             .ok_or_else(|| {
                 SourceError::Store(simmr_store::StoreError::TopicNotStored(topic.clone()))
@@ -379,6 +506,7 @@ impl TopicSource for MemorySource {
                 topic: changed,
                 delta,
                 as_of,
+                ..
             } if changed == topic => Ok(Arc::from([Delta {
                 as_of: *as_of,
                 body: delta.as_ref().clone(),
@@ -405,6 +533,40 @@ mod tests {
             activity: simmr_proto::ChatActivity::Idle,
             open_needs_you: 0,
         }
+    }
+
+    #[test]
+    fn a_snapshot_holds_events_up_to_its_counters_and_no_further() {
+        let mark = SnapshotMark {
+            as_of: JournalPos::new(7),
+            live_seq: 4,
+        };
+        let committed = |pos| SourceEvent::Committed {
+            pos: JournalPos::new(pos),
+            changes: Vec::new().into_boxed_slice(),
+        };
+        let live = |live_seq, as_of| SourceEvent::Live {
+            topic: Topic::Sidebar,
+            delta: Box::new(TopicDelta::Sidebar(SidebarDelta::ChatUpserted(row("x")))),
+            as_of: JournalPos::new(as_of),
+            live_seq,
+        };
+        assert!(committed(6).is_in(mark), "below the position");
+        assert!(committed(7).is_in(mark), "at the position");
+        assert!(!committed(8).is_in(mark), "one above the position");
+
+        assert!(live(3, 7).is_in(mark), "below the live number");
+        assert!(live(4, 7).is_in(mark), "at the live number");
+        assert!(!live(5, 7).is_in(mark), "one above the live number");
+        // A live change is judged by its live number only, never by its position.
+        assert!(
+            !live(5, 2).is_in(mark),
+            "an old position does not hide a new live change"
+        );
+        assert!(
+            live(4, 99).is_in(mark),
+            "a new position does not unhide an old one"
+        );
     }
 
     #[test]
@@ -436,6 +598,24 @@ mod tests {
             source.deltas(&Topic::Agents, &event).unwrap().is_empty(),
             "other topics see nothing"
         );
+    }
+
+    #[test]
+    fn the_store_source_passes_live_deltas_to_their_topic_only() {
+        let store = simmr_store::Store::open_in_memory().unwrap();
+        let source = StoreSource::new(store.reader().unwrap());
+        let mut events = source.subscribe();
+        source.publish_live(
+            Topic::Sidebar,
+            TopicDelta::Sidebar(SidebarDelta::ChatUpserted(row("live"))),
+            JournalPos::new(3),
+            1,
+        );
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.as_of(), JournalPos::new(3));
+        let deltas = source.deltas(&Topic::Sidebar, &event).unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert!(source.deltas(&Topic::Agents, &event).unwrap().is_empty());
     }
 
     #[test]

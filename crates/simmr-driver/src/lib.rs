@@ -51,6 +51,7 @@ mod event;
 pub mod fake;
 mod ids;
 mod probe;
+mod spawn;
 mod spec;
 
 pub use caps::{BusyInput, Capabilities, ConfigWhen, CostBasis, CostKind, LimitsKind};
@@ -58,7 +59,7 @@ pub use control::{
     AgentReply, BoxFuture, DEFAULT_DENY_MESSAGE, Driver, EffectiveSettings, ExitInfo, QueryReply,
     Session, SessionChange, SessionControl, SessionQuery, Shutdown,
 };
-pub use error::{DriverError, DriverResult, Unavailable};
+pub use error::{AgentOutput, DriverError, DriverResult, Unavailable};
 pub use event::{
     AgentError, BlockBody, CompactTrigger, DriverEvent, InterruptCause, ItemKey, LimitStatus,
     LimitWindow, LimitsReading, NoticeKind, ToolResult, TurnCost, TurnEnd, WindowKind,
@@ -68,6 +69,7 @@ pub use ids::{AgentRequestId, InputId, NativeSessionId};
 pub use probe::{
     AccountKind, AgentProbe, AgentVersion, SessionInfo, VersionError, VersionPolicy, VersionSupport,
 };
+pub use spawn::{ChildRegistration, DirectSpawner, ProcessSpawner, SpawnedChild};
 pub use spec::{
     EnvVars, HostEnv, McpServerSpec, NativeStart, SessionLabels, SessionSpec, ThinkingDisplay,
     TurnInput,

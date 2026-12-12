@@ -7,6 +7,24 @@
 //! The engine spawns its children through [`ChildReaper::spawn_tracked`]. The reaper leaves
 //! tracked pids to tokio and reaps only the orphans, so the two never race for the same exit
 //! status.
+//!
+//! # What the reaper must become for the drivers
+//!
+//! Drivers spawn agents through `simmr_driver::ProcessSpawner`, and keep the child in a
+//! long-lived task, which cannot hold a [`TrackedChild`] that borrows the reaper. Before the
+//! engine runs real agents:
+//!
+//! - `TrackedChild` owns an `Arc<ChildReaper>` instead of borrowing it;
+//! - `impl ProcessSpawner for Arc<ChildReaper>` spawns through `spawn_tracked` and returns a
+//!   `SpawnedChild` whose `ChildRegistration` removes the pid from the tracked set when
+//!   `unregister` is called (never on drop), and records and forgets the process in the
+//!   store's `processes` table for orphan reaping after a crash;
+//! - the daemon builds each driver with that spawner (`ClaudeDriver::with_spawner`).
+//!
+//! ```ignore
+//! let spawner: Arc<dyn ProcessSpawner> = Arc::new(Arc::clone(&reaper));
+//! let claude = ClaudeDriver::new().with_spawner(spawner);
+//! ```
 
 use std::collections::HashSet;
 use std::io;

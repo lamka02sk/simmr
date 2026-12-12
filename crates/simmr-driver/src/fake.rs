@@ -30,7 +30,9 @@
 //!   not open fails with [`DriverError::UnknownRequest`]. A `respond` expectation matches
 //!   wherever it is in the rest of the script, so answers may come in any order; `reply`
 //!   checks the kind of answer, and `branches` continue the script by the answer given.
-//! - **Interrupts** are honoured at any time while a turn runs. If the script expects one
+//! - **Interrupts** are honoured at any time while a turn runs. Between turns an interrupt
+//!   does nothing, except that it meets an `interrupt` the script expects next, as when an
+//!   agent is stopped right after an input and before its turn started. If the script expects one
 //!   later in the turn, the fake skips to it. Otherwise it drops the rest of the turn,
 //!   including a turn end that waits in a branch of an answer not given yet, withdraws open
 //!   requests and ends the turn as [`TurnEnd::Interrupted`]`(`[`InterruptCause::User`]`)`.
@@ -946,6 +948,17 @@ impl Runner {
             return Err(DriverError::Unsupported("interrupt"));
         }
         if self.turn.is_none() {
+            // Between turns an interrupt does nothing, unless the script expects one next:
+            // an agent told to stop right after an input, before its turn started.
+            if matches!(
+                self.queue.front(),
+                Some(Line {
+                    step: ScriptStep::Expect(Expect::Interrupt),
+                    ..
+                })
+            ) {
+                self.queue.pop_front();
+            }
             return Ok(Answer::Done);
         }
         // Where the running turn ends: its `TurnEnded`, or an answer whose branches hold it.

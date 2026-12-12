@@ -285,6 +285,15 @@ fn client_samples() -> Vec<ClientMsg> {
                 scope: SecretScope::RestOfChatOrTask,
             },
         }),
+        Request::RenameChat(RenameChat {
+            command: command(10),
+            chat: chat(),
+            title: "VAT rounding".to_owned(),
+        }),
+        Request::ArchiveChat(ArchiveChat {
+            command: command(11),
+            chat: chat(),
+        }),
         Request::ReadTranscript(TranscriptWindow {
             session: session(),
             before: Some(ItemIdx::new(40)),
