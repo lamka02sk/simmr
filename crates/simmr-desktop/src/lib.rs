@@ -10,7 +10,8 @@
 //!   the connection banner and the route between [`AppRoute::NewChat`] and
 //!   [`AppRoute::Chat`].
 //! - [`MainSurface`] is the slot the main area draws through. [`Placeholder`]
-//!   fills it until the chat view and chat box arrive.
+//!   fills it until the chat view arrives: [`NewChatScreen`] for a new chat,
+//!   the transcript with the [`ChatBox`] under it for an open one.
 //! - The client runs on a tokio runtime the app builds in `main` and hands in,
 //!   so GPUI code never awaits socket I/O.
 
@@ -28,17 +29,23 @@ use simmr_ui::Appearance;
 
 pub mod args;
 pub mod bridge;
+pub mod chat_box;
 pub mod models;
+pub mod new_chat;
 pub mod shell;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod view;
 
 pub use args::{Args, ArgsError, Invocation, USAGE, default_socket};
 pub use bridge::{CommandOutcome, ConnectionState, DaemonHandle, DaemonModel, UI_EVENTS};
+pub use chat_box::{ChatBox, ChatBoxComposer};
 pub use models::{
     ChatModel, SidebarModel, TRANSCRIPT_TAIL, TopicModel, TranscriptModel, TranscriptRow,
 };
+pub use new_chat::NewChatScreen;
 pub use shell::{AppRoute, MainContext, MainSurface, Placeholder, Shell};
+pub use view::{ChatStatus, ChatSurface, ChatViewState, ComposerSlot, LinkOpener};
 
 /// The window's title.
 pub const WINDOW_TITLE: &str = "Simmr";
@@ -109,6 +116,7 @@ pub fn run(
                 return;
             }
             Shell::bind_keys(cx);
+            view::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
             let opening = gpui_kit::open_window(
                 WindowOptions {
@@ -123,7 +131,14 @@ pub fn run(
                 cx,
                 move |window, cx| {
                     let daemon = cx.new(|cx| DaemonModel::new(runtime, client, socket, cx));
-                    cx.new(|cx| Shell::new(window, daemon, appearance, cx))
+                    // One chat box fills the chat route's composer slot; the
+                    // New chat route builds its own screen from the same model.
+                    let chat_box = ChatBox::new(daemon.clone(), window, cx);
+                    let main = Box::new(
+                        ChatSurface::new(daemon.clone(), cx)
+                            .with_composer(Box::new(ChatBoxComposer::new(chat_box))),
+                    );
+                    cx.new(|cx| Shell::new(window, daemon, appearance, cx).with_main(main))
                 },
             );
             opening.detach_and_log_err(cx);

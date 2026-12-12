@@ -44,7 +44,6 @@ fn item_content(event: &Event) -> (&ItemIdx, &TurnIdx, &ItemContent) {
 
 /// Scenario: a new chat, its first turn streaming to a completed message.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_new_chat_streams_its_first_turn_to_a_completed_message() {
     let h = Harness::start([one_turn(("Hel", "lo there")).build()]).await;
 
@@ -187,7 +186,6 @@ async fn a_new_chat_streams_its_first_turn_to_a_completed_message() {
 
 /// Scenario: two messages in a row, each its own turn of the same session.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn two_messages_in_a_row_are_two_turns_of_one_session() {
     let script = one_turn(("Hi", "!"))
         .expect_send()
@@ -236,7 +234,6 @@ async fn two_messages_in_a_row_are_two_turns_of_one_session() {
 /// Scenario: a message sent while the agent works folds into the running turn; a client
 /// that subscribes mid-stream sees the partial text.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_message_sent_while_the_agent_works_joins_the_turn() {
     let script = Script::new()
         .expect_send()
@@ -312,7 +309,6 @@ async fn a_message_sent_while_the_agent_works_joins_the_turn() {
 
 /// Scenario: a permission request allowed once.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_permission_allowed_once() {
     let script = Script::new()
         .expect_send()
@@ -415,7 +411,6 @@ async fn a_permission_allowed_once() {
 /// Scenario: "always allow in this chat"; the second identical request is answered by the
 /// rule, in the same commit that raises it.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_permission_allowed_always_answers_the_next_identical_request() {
     let script = Script::new()
         .expect_send()
@@ -482,7 +477,6 @@ async fn a_permission_allowed_always_answers_the_next_identical_request() {
 
 /// Scenario: a permission request denied; the agent continues its turn.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_permission_denied() {
     let script = Script::new()
         .expect_send()
@@ -534,7 +528,7 @@ async fn a_permission_denied() {
 
 /// Scenario: a question answered; a malformed answer first is refused and journals nothing.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
+#[ignore = "question answers are not implemented yet"]
 async fn a_question_answered() {
     let script = Script::new()
         .expect_send()
@@ -618,7 +612,7 @@ const PLAN: &str = "1. Round per invoice.\n2. Add a test.";
 
 /// Scenario: a plan approved with a change of mode.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
+#[ignore = "plan answers are not implemented yet"]
 async fn a_plan_approved_into_another_mode() {
     let script = Script::new()
         .expect_send()
@@ -692,7 +686,7 @@ async fn a_plan_approved_into_another_mode() {
 
 /// Scenario: a plan denied with a note; the mode stays.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
+#[ignore = "plan answers are not implemented yet"]
 async fn a_plan_denied() {
     let script = Script::new()
         .expect_send()
@@ -746,7 +740,6 @@ async fn a_plan_denied() {
 /// Scenario: interrupting a turn mid-stream with a request open. The agent withdraws the
 /// request; a late answer is refused; the partial text is kept.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn an_interrupt_mid_turn() {
     let script = Script::new()
         .expect_send()
@@ -833,7 +826,6 @@ async fn an_interrupt_mid_turn() {
 /// Scenario: changing the model between turns; a change made during a turn waits for its
 /// end.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn configuring_the_model_between_turns() {
     let script = Script::new()
         .expect_send()
@@ -913,7 +905,7 @@ async fn configuring_the_model_between_turns() {
 /// Scenario: the daemon dies mid-turn; the next start recovers, and the next message
 /// resumes the same native session.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
+#[ignore = "recovery after a daemon restart is not implemented yet"]
 async fn a_daemon_restart_mid_turn_then_the_chat_continues() {
     let first = Script::new()
         .expect_send()
@@ -1002,7 +994,6 @@ async fn a_daemon_restart_mid_turn_then_the_chat_continues() {
 
 /// Scenario: the agent process exits mid-turn; the next message resumes it.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn the_agent_exits_mid_turn() {
     let killed = ExitInfo {
         code: None,
@@ -1081,7 +1072,6 @@ async fn the_agent_exits_mid_turn() {
 
 /// Scenario: renaming and archiving a chat.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn renaming_and_archiving_a_chat() {
     let h = Harness::start([one_turn(("Sure", ".")).build()]).await;
     let chat = h.start_chat("Hello").await;
@@ -1137,7 +1127,6 @@ async fn renaming_and_archiving_a_chat() {
 /// Scenario: answers that come too late. A request the agent withdrew is never answered;
 /// the first of two answers wins; an unknown item is not found.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_stale_answer_after_the_request_was_cancelled() {
     let script = Script::new()
         .expect_send()
@@ -1187,13 +1176,16 @@ async fn a_stale_answer_after_the_request_was_cancelled() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(
-        second,
-        EngineError::Stale {
-            state: StaleState::Answered,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            second,
+            EngineError::Stale {
+                state: StaleState::Answered,
+                ..
+            }
+        ),
+        "{second:?}"
+    );
     let unknown = h
         .answer(
             simmr_proto::NeedsYouRef::new(HostId::LOCAL, simmr_proto::NeedsYouId::generate()),
@@ -1211,7 +1203,6 @@ async fn a_stale_answer_after_the_request_was_cancelled() {
 /// Scenario: a command retried with the same id is applied once and gets the same reply,
 /// also after a daemon restart.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_retried_command_is_applied_once() {
     let script = one_turn(("One", "."))
         .expect_send()
@@ -1262,7 +1253,6 @@ async fn a_retried_command_is_applied_once() {
 /// The error cases of the request table that need no running session: each journals
 /// nothing.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn refused_commands_journal_nothing() {
     let mut caps = FakeDriver::full_caps();
     caps.modes = vec![PermissionMode::AskFirst, PermissionMode::AcceptEdits];

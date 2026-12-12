@@ -126,13 +126,20 @@ impl SpawnedChild {
 
     /// Waits for the child to exit, then unregisters it.
     ///
+    /// The registration is released after a successful wait, and also when the wait
+    /// reports that no child is left (`ECHILD`, because another waiter already collected
+    /// it): the pid is provably gone then and must not stay tracked. Any other error keeps
+    /// it registered.
+    ///
     /// # Errors
     ///
-    /// The wait's error; the child then stays registered.
+    /// The wait's error.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait().await?;
-        self.unregister();
-        Ok(status)
+        let result = self.child.wait().await;
+        if result.is_ok() || no_child_left(&result) {
+            self.unregister();
+        }
+        result
     }
 
     /// Whether the child has exited, without waiting; unregisters it when it has.
@@ -153,6 +160,15 @@ impl SpawnedChild {
             registration.unregister();
         }
     }
+}
+
+/// `ECHILD`, the error of waiting when no child is left: another waiter already collected
+/// it. POSIX leaves the number to each system, and every Unix this runs on uses 10.
+const ECHILD: i32 = 10;
+
+/// Whether a wait failed because there was no child left to wait for.
+fn no_child_left(result: &io::Result<ExitStatus>) -> bool {
+    matches!(result, Err(err) if err.raw_os_error() == Some(ECHILD))
 }
 
 /// A spawner that registers nothing: for tests, and for tools that run outside the daemon.
@@ -202,6 +218,13 @@ mod tests {
     fn spawners_are_shareable_trait_objects() {
         fn shared(_: &Arc<dyn ProcessSpawner>) {}
         shared(&(Arc::new(DirectSpawner) as Arc<dyn ProcessSpawner>));
+    }
+
+    #[test]
+    fn only_the_no_child_left_error_counts_as_gone() {
+        assert!(no_child_left(&Err(io::Error::from_raw_os_error(ECHILD))));
+        assert!(!no_child_left(&Err(io::Error::other("still here"))));
+        assert!(!no_child_left(&Err(io::Error::from_raw_os_error(1))));
     }
 
     #[tokio::test]

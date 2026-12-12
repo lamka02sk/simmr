@@ -25,7 +25,10 @@
 //!    [`FakeDriver`](simmr_driver::FakeDriver) when `SIMMR_FAKE_AGENTS` is set.
 //! 5. **Build the source and the sink**: the `StoreSource` as today, wrapped so snapshots
 //!    merge the [`LiveView`](crate::LiveView) (below), and a [`ChangeSink`](crate::ChangeSink)
-//!    that forwards to it.
+//!    that forwards to it. The sink and the source need each other's product - the source
+//!    takes the engine's live view, the engine takes the sink - so `simmrd` builds the sink
+//!    first, the engine with it, then the source with the engine's live view, and connects
+//!    the sink to the source.
 //! 6. **Build and spawn the engine**: [`Engine::new`](crate::Engine::new) with the store,
 //!    the agents, the sink, an [`EngineConfig`](crate::EngineConfig) whose `chats_root` is
 //!    `<data dir>/chats` (created `0700`), [`NoHooks`](crate::NoHooks) and the
@@ -35,8 +38,12 @@
 //!    daemon logs it, shuts the server down and exits with an error, so systemd restarts
 //!    it and recovery runs.
 //! 7. **Wait for [`EngineHandle::ready`](crate::EngineHandle::ready)**: recovery is done.
-//! 8. **Build the server** with the wrapped source and an `EngineRouter` holding the
-//!    handle, then `notify::ready()` and run it.
+//! 8. **Build the server** with the source and an `EngineRouter` holding the handle, then
+//!    `notify::ready()` and run it.
+//!
+//! The agents come from an `AgentFactory`, which is given the daemon's child reaper:
+//! `serve` builds the real Claude Code driver with `ClaudeDriver::with_spawner` and a
+//! `ReaperSpawner` over that reaper, and `serve_with` lets a test inject a fake one.
 //!
 //! The socket may already accept during 1–7 under socket activation; clients then wait for
 //! their `Welcome`, as for a projection rebuild.
@@ -90,12 +97,12 @@
 //! spawns every process through it, its version probe included. The spawner returns a
 //! [`SpawnedChild`](simmr_driver::SpawnedChild) that stays registered with the daemon's
 //! child reaper until it has been waited on, so the reaper never takes its exit status.
-//! What is left to build: `impl ProcessSpawner for Arc<ChildReaper>` with an owning
-//! registration (described on `simmrd`'s reaper), and
-//! `ClaudeDriver::with_spawner` (described on that driver). The spawner is also where the
-//! daemon will record the process in the `processes` table (pid, start time, process
-//! group, session label) for orphan reaping after a crash, and forget it when the child
-//! is waited on.
+//! In `simmrd` that spawner is `ReaperSpawner`: it registers the pid with the reaper
+//! before the reaper can see the child exit, and its registration releases the pid once
+//! the child was waited on. The spawner is also where the daemon will record the process
+//! in the `processes` table (pid, start time, process group, session label) for orphan
+//! reaping after a crash, and forget it when the child is waited on; that table is not
+//! built yet.
 //!
 //! # Stop
 //!

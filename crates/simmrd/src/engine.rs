@@ -1,10 +1,9 @@
 //! The seam between the server and [`simmr_engine`]: a router that hands chat requests to
 //! the engine, and a change sink that feeds the engine's changes to the topic source.
 //!
-//! [`simmr_engine::wiring`] gives the order the daemon builds and stops them in. Until the
-//! engine's loop is filled in, `serve` keeps the [`HeadlessRouter`](crate::HeadlessRouter).
+//! [`simmr_engine::wiring`] gives the order the daemon builds and stops them in.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use simmr_engine::wiring::origin_for;
 use simmr_engine::{ChangeSink, ChatCommand, EngineHandle, LiveDelta};
@@ -65,27 +64,47 @@ impl RequestRouter for EngineRouter {
 }
 
 /// Feeds the engine's changes to the daemon's topic source.
-#[derive(Debug)]
+///
+/// The source is connected after the engine is built, because it needs the engine's
+/// [`LiveView`](simmr_engine::LiveView) and the engine needs the sink: build the sink,
+/// build the engine with it, then [`SourceSink::connect`] the source.
+#[derive(Debug, Default)]
 pub struct SourceSink {
-    source: Arc<StoreSource>,
+    source: OnceLock<Arc<StoreSource>>,
 }
 
 impl SourceSink {
+    /// A sink with no source yet; [`SourceSink::connect`] sets it.
+    #[must_use]
+    pub fn pending() -> Self {
+        Self::default()
+    }
+
     /// A sink that publishes on `source`.
     #[must_use]
-    pub const fn new(source: Arc<StoreSource>) -> Self {
-        Self { source }
+    pub fn new(source: Arc<StoreSource>) -> Self {
+        let sink = Self::pending();
+        sink.connect(source);
+        sink
+    }
+
+    /// Points the sink at the daemon's topic source. Only the first call counts.
+    pub fn connect(&self, source: Arc<StoreSource>) {
+        let _ = self.source.set(source);
     }
 }
 
 impl ChangeSink for SourceSink {
     fn committed(&self, pos: JournalPos, changes: &[Change]) {
-        self.source.publish(pos, changes.to_vec());
+        if let Some(source) = self.source.get() {
+            source.publish(pos, changes.to_vec());
+        }
     }
 
     fn live(&self, delta: LiveDelta) {
-        self.source
-            .publish_live(delta.topic, delta.delta, delta.as_of, delta.live_seq);
+        if let Some(source) = self.source.get() {
+            source.publish_live(delta.topic, delta.delta, delta.as_of, delta.live_seq);
+        }
     }
 }
 

@@ -1,9 +1,8 @@
 //! The window's shell: the sidebar frame, the main header and the route.
 //!
-//! The main area is drawn through [`MainSurface`]. [`Placeholder`] is what it
-//! shows now: the greeting for a new chat and the raw transcript rows for a
-//! chat. The chat view, the chat box and Tofu replace it without touching the
-//! shell or the bridge.
+//! The main area is drawn through [`MainSurface`]. [`Placeholder`] is the New
+//! chat screen, and the raw transcript rows a chat falls back to; the chat
+//! view replaces the chat half without touching the shell or the bridge.
 
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -18,7 +17,9 @@ use simmr_ui::{Appearance, FONT_BODY, FONT_DISPLAY, FONT_MONO, palette, set_appe
 
 use crate::args::serve_command;
 use crate::bridge::{ConnectionState, DaemonModel};
+use crate::chat_box::ChatBox;
 use crate::models::{ChatModel, TranscriptModel, TranscriptRow};
+use crate::new_chat::NewChatScreen;
 
 /// Opens the new-chat surface; bound to Ctrl N.
 #[derive(Clone, Copy, Debug, Default, PartialEq, gpui_kit::Action)]
@@ -67,62 +68,44 @@ pub trait MainSurface: 'static {
     fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement;
 }
 
-/// The main area before the chat view and chat box arrive.
+/// The New chat screen, and the plain transcript a chat falls back to.
 ///
-/// A new chat shows the greeting text from the boards, without Tofu's drawing,
-/// and a slot where the chat box goes. A chat shows its transcript as plain
-/// rows of kind and text, so the data path is visible end to end.
-#[derive(Default)]
-pub struct Placeholder;
+/// The chat box is a GPUI entity and so needs a window, which the placeholder's
+/// constructor does not have (the chat view makes its default one): the screen
+/// is built on the first render, and kept after that.
+pub struct Placeholder {
+    daemon: Entity<DaemonModel>,
+    new_chat: std::cell::RefCell<Option<NewChatScreen>>,
+}
 
-impl MainSurface for Placeholder {
-    fn render(&self, context: &MainContext, _window: &mut Window, cx: &mut App) -> AnyElement {
-        match context.route {
-            AppRoute::NewChat => new_chat(cx),
-            AppRoute::Chat(_) => transcript(context, cx),
+impl Placeholder {
+    /// A surface for `daemon`.
+    pub fn new(daemon: Entity<DaemonModel>) -> Self {
+        Self {
+            daemon,
+            new_chat: std::cell::RefCell::new(None),
         }
     }
 }
 
-/// The greeting of an empty chat, and the chat box slot.
-fn new_chat(cx: &mut App) -> AnyElement {
-    let palette = palette(cx);
-    v_flex()
-        .id("new-chat")
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_5()
-        .px_6()
-        .pb(px(96.))
-        .child(
-            div()
-                .id("new-chat-greeting")
-                .role(Role::Heading)
-                .test_support()
-                .aria_label("what do you need.")
-                .font_family(FONT_DISPLAY)
-                .font_weight(FontWeight::BOLD)
-                .text_size(tokens::TOFU_LINE.size)
-                .line_height(tokens::TOFU_LINE.line_height)
-                .text_center()
-                .child("what do you need."),
-        )
-        .child(
-            div()
-                .id("chat-box-slot")
-                .w_full()
-                .max_w(px(680.))
-                .h(px(120.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(tokens::RADIUS.chat)
-                .text_size(tokens::INTERFACE_TEXT.size)
-                .text_color(palette.muted)
-                .child("the chat box goes here"),
-        )
-        .into_any_element()
+impl MainSurface for Placeholder {
+    fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement {
+        match context.route {
+            AppRoute::NewChat => {
+                let daemon = self.daemon.clone();
+                let mut slot = self.new_chat.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(NewChatScreen::new(ChatBox::new(daemon, window, cx)));
+                }
+                match slot.as_ref() {
+                    Some(screen) => screen.render(context, window, cx),
+                    // Just filled above; the match keeps the borrow short.
+                    None => gpui_kit::div().into_any_element(),
+                }
+            }
+            AppRoute::Chat(_) => transcript(context, cx),
+        }
+    }
 }
 
 /// What a topic that ended says in the placeholder.
@@ -137,31 +120,37 @@ fn ended_line(reason: EndReason) -> &'static str {
 
 /// The selected session's items as plain text rows.
 fn transcript(context: &MainContext, cx: &mut App) -> AnyElement {
-    let Some(transcript) = &context.transcript else {
-        if let Some(reason) = context.chat.as_ref().and_then(|chat| chat.read(cx).ended()) {
-            return empty_line(ended_line(reason), cx);
+    let body = match &context.transcript {
+        Some(transcript) => {
+            let transcript = transcript.read(cx);
+            let mut rows = v_flex().max_w(px(680.)).mx_auto().py_3().px_6().gap_1();
+            if transcript.has_more_before() {
+                rows = rows.child(quiet_line("older items exist", cx));
+            }
+            if transcript.rows().is_empty() {
+                rows = rows.child(quiet_line("no items yet", cx));
+            }
+            if let Some(reason) = transcript.ended() {
+                rows = rows.child(quiet_line(ended_line(reason), cx));
+            }
+            rows.children(transcript.rows().iter().map(|row| item_row(row, cx)))
+                .into_any_element()
         }
-        return empty_line("waiting for the session…", cx);
+        None => {
+            let line = match context.chat.as_ref().and_then(|chat| chat.read(cx).ended()) {
+                Some(reason) => ended_line(reason),
+                None => "waiting for the session…",
+            };
+            empty_line(line, cx)
+        }
     };
-    let transcript = transcript.read(cx);
-    let mut rows = v_flex().max_w(px(680.)).mx_auto().py_3().px_6().gap_1();
-    if transcript.has_more_before() {
-        rows = rows.child(quiet_line("older items exist", cx));
-    }
-    if transcript.rows().is_empty() {
-        rows = rows.child(quiet_line("no items yet", cx));
-    }
-    if let Some(reason) = transcript.ended() {
-        rows = rows.child(quiet_line(ended_line(reason), cx));
-    }
-    rows = rows.children(transcript.rows().iter().map(|row| item_row(row, cx)));
     div()
         .id("transcript")
         .flex_1()
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .child(rows)
+        .child(body)
         .into_any_element()
 }
 
@@ -220,6 +209,22 @@ fn quiet_line(text: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a failed command says it could not do, from its request kind.
+fn failure_lead(kind: &str) -> &'static str {
+    match kind {
+        "StartChat" => "could not start the chat",
+        "Interrupt" => "could not stop the turn",
+        "Answer" => "could not send the answer",
+        "RenameChat" => "could not rename the chat",
+        "ArchiveChat" => "could not archive the chat",
+        "SendMessage" => "could not send the message",
+        "ConfigureSession" => "could not change the session",
+        "Compact" => "could not compact the conversation",
+        "Shutdown" => "could not stop the daemon",
+        _ => "the command failed",
+    }
+}
+
 /// The window's root view.
 pub struct Shell {
     daemon: Entity<DaemonModel>,
@@ -268,10 +273,11 @@ impl Shell {
         // The shortcuts are global to the shell, so it must hold focus from
         // the first frame, before any click.
         window.focus(&focus_handle, cx);
+        let main = Box::new(Placeholder::new(daemon.clone()));
         Self {
             daemon,
             appearance,
-            main: Box::new(Placeholder),
+            main,
             focus_handle,
             _subscriptions: subscriptions,
         }
@@ -534,11 +540,12 @@ impl Shell {
     /// The failed command's line, until another command replaces it.
     fn render_command_status(&self, cx: &App) -> Option<AnyElement> {
         let daemon = self.daemon.read(cx);
-        let crate::bridge::CommandOutcome::Failed { error, .. } = daemon.last_command()? else {
+        let crate::bridge::CommandOutcome::Failed { kind, error, .. } = daemon.last_command()?
+        else {
             return None;
         };
         let palette = palette(cx);
-        let message = format!("could not start the chat: {error}");
+        let message = format!("{}: {error}", failure_lead(kind));
         Some(
             h_flex()
                 .id("command-status")
@@ -659,8 +666,9 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, TestAppContext};
     use simmr_client::SubscriptionEvent;
     use simmr_proto::{
-        CommandId, ItemBody, ItemIdx, ItemState, JournalPos, Message, SidebarView, Timestamp,
-        Topic, TopicSnapshot, TranscriptItem, TranscriptView, TurnIdx,
+        Answer, CommandId, HostId, ItemBody, ItemIdx, ItemState, JournalPos, Message, NeedsYouId,
+        NeedsYouRef, PermissionDecision, SidebarView, Timestamp, Topic, TopicSnapshot,
+        TranscriptItem, TranscriptView, TurnIdx,
     };
 
     use super::*;
@@ -937,6 +945,62 @@ mod tests {
             );
         })
         .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_answer_names_what_failed(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        router.refuse_answer(true);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon = TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router);
+        let client = daemon.connect(&runtime);
+        let daemon_model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+        let (window, _shell) = open(cx, Appearance::Light, daemon_model.clone());
+
+        daemon_model.update(cx, |daemon, cx| {
+            daemon.answer(
+                CommandId::generate(),
+                NeedsYouRef::new(HostId::LOCAL, NeedsYouId::generate()),
+                Answer::Permission(PermissionDecision::AllowOnce),
+                cx,
+            );
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    daemon_model.read(cx).last_command(),
+                    Some(CommandOutcome::Failed { .. })
+                )
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let status = window.find("command-status");
+            let label = status.label();
+            assert!(
+                label.is_some_and(|label| label.contains("could not send the answer")),
+                "{label:?}"
+            );
+        })
+        .expect("the window renders");
+    }
+
+    #[test]
+    fn a_failure_says_which_command_it_was() {
+        assert_eq!(failure_lead("StartChat"), "could not start the chat");
+        assert_eq!(failure_lead("Interrupt"), "could not stop the turn");
+        assert_eq!(failure_lead("Answer"), "could not send the answer");
+        assert_eq!(failure_lead("SomethingNew"), "the command failed");
     }
 
     #[gpui_kit::test]
