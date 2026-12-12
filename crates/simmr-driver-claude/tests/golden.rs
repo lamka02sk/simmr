@@ -2,8 +2,7 @@
 //!
 //! Each file in `tests/golden/` holds, one JSON object per line, the [`DriverEvent`]s the
 //! parser must emit for the recorded session of the same name in `tests/fixtures/`, fed
-//! as `common::replay` describes. The per-session tests are ignored until the parser is
-//! written; the tests that check the files themselves always run.
+//! as `common::replay` describes.
 //!
 //! A recorded session without a golden file is listed, with the reason, in
 //! `tests/golden/no_golden.json`.
@@ -43,7 +42,6 @@ macro_rules! golden {
     ($($test:ident => $file:literal,)*) => {
         $(
             #[test]
-            #[ignore = "the Claude Code stream parser is not written yet"]
             fn $test() {
                 check($file);
             }

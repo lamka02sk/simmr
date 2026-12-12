@@ -134,7 +134,7 @@ pub fn replay(entries: &[Value]) -> DriverResult<Vec<DriverEvent>> {
                     synthetic += 1;
                     line["uuid"] = Value::String(Uuid::from_u128(synthetic).to_string());
                 }
-                parser.sent(&line)?;
+                parser.sent(&line);
             }
             Some("recv") => {
                 let text = serde_json::to_string(&entry["line"]).unwrap();
@@ -146,11 +146,11 @@ pub fn replay(entries: &[Value]) -> DriverResult<Vec<DriverEvent>> {
             }
             Some("meta") if entry["event"] == "signal" => {
                 let signal = entry["signal"].as_i64().and_then(|s| i32::try_from(s).ok());
-                parser.signalled(signal.unwrap_or_default())?;
+                parser.signalled(signal.unwrap_or_default());
             }
             Some("meta") if entry["event"] == "exit" => {
                 let exit = exit_info(entry["code"].as_i64());
-                events.extend(parser.exited(exit, &stderr)?);
+                events.extend(parser.exited(exit, &stderr));
             }
             _ => {}
         }

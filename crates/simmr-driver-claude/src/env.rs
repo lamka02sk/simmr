@@ -11,6 +11,12 @@
 //! `CLAUDE_EFFORT` and the user's other `CLAUDE_CODE_*` settings: removing those would
 //! break API-key, Bedrock, Vertex, proxy and custom-configuration users. Simmr never sets
 //! or reads a credential variable.
+//!
+//! This list is fixed. The daemon's own environment can also hold service-manager
+//! variables such as `NOTIFY_SOCKET`, `LISTEN_FDS`, `LISTEN_PID` or `WATCHDOG_USEC`, which
+//! describe `simmrd` and not the user's shell; they are left alone here because the
+//! daemon must scrub them where it captures the login environment, before it ever builds
+//! a child environment.
 
 use std::ffi::OsStr;
 
@@ -188,5 +194,21 @@ mod tests {
         assert!(is_nesting_var(OsStr::new("CLAUDECODE")));
         assert!(!is_nesting_var(OsStr::new("claudecode")));
         assert!(!is_nesting_var(OsStr::new("CLAUDECODE_X")));
+    }
+
+    #[test]
+    fn service_manager_variables_pass_through_for_the_daemon_to_scrub() {
+        let parent: EnvVars = [
+            ("NOTIFY_SOCKET", "/run/systemd/notify"),
+            ("LISTEN_FDS", "2"),
+            ("LISTEN_PID", "123"),
+            ("WATCHDOG_USEC", "30000000"),
+        ]
+        .into_iter()
+        .collect();
+        let child = child_env(&parent, &EnvVars::new());
+        for name in ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "WATCHDOG_USEC"] {
+            assert_eq!(child.get(name), parent.get(name), "{name}");
+        }
     }
 }
