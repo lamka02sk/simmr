@@ -15,11 +15,11 @@ use simmr_driver::{
 };
 use simmr_engine::{ArchiveChat, ChatCommand, EngineError, RenameChat, StaleState};
 use simmr_proto::{
-    AgentKind, Answer, Answerer, ChatActivity, CommandId, ContextUse, Effort, HostId, ItemBody,
-    ItemIdx, ItemState, Marker, Message, ModelId, NeedsYouKind, NeedsYouState, PermissionDecision,
-    PermissionMode, PlanDecision, QuestionAnswer, RecordedAnswer, Reply, RuleMatcher,
-    SessionConfig, SessionState, StartChat, ToolKind, ToolOutcome, TopicDelta, TranscriptDelta,
-    TurnIdx, UsdMicros, VoidReason,
+    AgentKind, Answer, Answerer, ChatActivity, ChatId, CommandId, ContextUse, Effort, HostId,
+    ItemBody, ItemIdx, ItemState, Marker, Message, ModelId, NeedsYouKind, NeedsYouState,
+    PermissionDecision, PermissionMode, PlanDecision, QuestionAnswer, RecordedAnswer, Reply,
+    RuleMatcher, SessionConfig, SessionState, StartChat, ToolKind, ToolOutcome, TopicDelta,
+    TranscriptDelta, TurnIdx, UsdMicros, VoidReason,
 };
 use simmr_store::event::Event;
 use simmr_store::payload::{
@@ -940,6 +940,14 @@ async fn a_daemon_restart_mid_turn_then_the_chat_continues() {
         unreachable!()
     };
     assert_eq!(usage.cost, JournalCost::Lost);
+    let Event::TurnEnded(ended) = &nth(&journal, EventKind::TurnEnded, 0).event else {
+        unreachable!()
+    };
+    assert_eq!(
+        ended.reason,
+        TurnEndReason::Interrupted,
+        "the recovered turn is ended interrupted"
+    );
     let (idx, turn, content) = item_content(&nth(&journal, EventKind::ItemCompleted, 1).event);
     assert_eq!(
         (idx.get(), turn.get()),
@@ -1529,4 +1537,449 @@ async fn a_compaction_resumes_a_lost_session() {
     };
     assert_eq!(specs[1].native, NativeStart::Resume { id: id.clone() });
     h.driver.assert_finished();
+}
+
+/// Starts a chat in plan mode.
+async fn start_plan_chat(h: &Harness) -> ChatId {
+    let reply = h.run(plan_chat(CommandId::generate())).await;
+    let Ok(Reply::Created {
+        id: simmr_proto::AnyId::Chat(chat),
+        ..
+    }) = reply
+    else {
+        panic!("the chat starts: {reply:?}");
+    };
+    chat
+}
+
+/// Approving a plan in the default way: continue in the mode it names.
+fn approve() -> Answer {
+    Answer::Plan(PlanDecision {
+        approve: true,
+        then_mode: PermissionMode::AcceptEdits,
+        note: None,
+    })
+}
+
+/// Waits until the fake has no script step or failure left to report, then checks it.
+async fn finished(h: &Harness) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !h.driver.problems().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            h.driver.problems()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    h.driver.assert_finished();
+}
+
+/// Scenario: a plan cannot be approved into full access, which needs a restart; nothing is
+/// journaled.
+#[tokio::test]
+async fn a_plan_cannot_approve_full_access() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .plan("r1", "t1", PLAN);
+    let h = Harness::start([script.build()]).await;
+    let chat = start_plan_chat(&h).await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+
+    let before = h.last_pos();
+    let refused = h
+        .answer(
+            item,
+            Answer::Plan(PlanDecision {
+                approve: true,
+                then_mode: PermissionMode::FullAccess,
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, EngineError::Unsupported(_)),
+        "{refused:?}"
+    );
+    assert_eq!(h.last_pos(), before, "nothing is journaled");
+    assert_eq!(h.chat(chat).config.mode, PermissionMode::PlanOnly);
+    h.archive(chat).await.unwrap();
+    h.driver.assert_finished();
+}
+
+/// Scenario: the agent refuses an answer it was sent. The answer is already journaled, so
+/// the failure is journaled as an error item, and a mode the answer set is taken back.
+#[tokio::test]
+async fn an_answer_the_agent_does_not_take_is_journaled_as_an_error() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .plan("r1", "t1", PLAN)
+        // The fake expects a denial and refuses the engine's approval.
+        .expect_respond("r1", ReplyKind::Deny)
+        .text("m1", &["Done."])
+        .turn_ended(&[1], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = start_plan_chat(&h).await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+
+    h.answer(item, approve()).await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    let journal = h.journal();
+    let errors: Vec<String> = events_of(&journal, EventKind::ItemCompleted)
+        .into_iter()
+        .filter_map(|stored| match &stored.event {
+            Event::ItemCompleted(item) => match &item.content {
+                ItemContent::Error { message } => Some(message.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [simmr_engine::ANSWER_FAILED.to_owned()]);
+    assert_eq!(
+        h.chat(chat).config.mode,
+        PermissionMode::PlanOnly,
+        "the mode the agent never entered is taken back"
+    );
+    assert_eq!(h.count(EventKind::NeedsYouAnswered), 1);
+}
+
+/// Scenario: a second compaction is refused until the first one's turn has started.
+#[tokio::test]
+async fn a_second_compaction_waits_for_the_first() {
+    let script = one_turn(("Hi", "!"))
+        .expect_compact()
+        // No turn starts until the message below arrives.
+        .expect_send()
+        .emit(DriverEvent::TurnStarted {
+            inputs: vec![input(2)],
+        })
+        .emit(DriverEvent::Compacted {
+            trigger: simmr_driver::CompactTrigger::Manual,
+            before: 5,
+            after: 1,
+        })
+        .turn_ended(&[2], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    h.run(compact(chat)).await.unwrap();
+    let again = h.run(compact(chat)).await.unwrap_err();
+    assert!(
+        matches!(again, EngineError::NotIdle(c) if c == chat),
+        "no second compaction before the first turn starts: {again:?}"
+    );
+    h.send(chat, "Keep this").await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+    h.driver.assert_finished();
+}
+
+/// Scenario: a compaction the agent cannot run is journaled as an error, and the chat is
+/// free again afterwards.
+#[tokio::test]
+async fn a_compaction_the_agent_refuses_is_journaled_as_an_error() {
+    // The script has no compact step, so the fake refuses the call.
+    let h = Harness::start([one_turn(("Hi", "!")).build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    h.run(compact(chat)).await.unwrap();
+    h.wait_for_count(EventKind::ItemCompleted, 3).await;
+    let journal = h.journal();
+    let Event::ItemCompleted(error) = &nth(&journal, EventKind::ItemCompleted, 2).event else {
+        unreachable!()
+    };
+    assert_eq!(
+        error.content,
+        ItemContent::Error {
+            message: simmr_engine::COMPACT_FAILED.to_owned()
+        }
+    );
+}
+
+/// Scenario: a model change made during the turn waits for its end, and the mode a plan
+/// approval chose is not put back to the old one afterwards.
+#[tokio::test]
+async fn a_plan_approval_keeps_its_mode_when_a_model_change_waits() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .plan("r1", "t1", PLAN)
+        .expect_respond("r1", ReplyKind::Approve)
+        .config_changed(None, None, Some(PermissionMode::AcceptEdits))
+        .text("m1", &["Done."])
+        .turn_ended(&[1], TurnEnd::Completed)
+        // Only the model is configured after the turn; the mode is already in effect.
+        .expect_configure(SessionChange::Model(ModelId("claude-other".to_owned())));
+    let h = Harness::start([script.build()]).await;
+    let chat = start_plan_chat(&h).await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    h.configure(chat, Some("claude-other"), None, None)
+        .await
+        .unwrap();
+    let item = h.only_open_item(chat);
+    h.answer(item, approve()).await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    assert_eq!(h.chat(chat).config.mode, PermissionMode::AcceptEdits);
+    finished(&h).await;
+}
+
+/// Scenario: a model change made after a plan approval keeps the approved mode.
+#[tokio::test]
+async fn a_later_model_change_keeps_the_approved_mode() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .plan("r1", "t1", PLAN)
+        .expect_respond("r1", ReplyKind::Approve)
+        .config_changed(None, None, Some(PermissionMode::AcceptEdits))
+        .text("m1", &["Done."])
+        .turn_ended(&[1], TurnEnd::Completed)
+        .expect_configure(SessionChange::Model(ModelId("claude-other".to_owned())));
+    let h = Harness::start([script.build()]).await;
+    let chat = start_plan_chat(&h).await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+    h.answer(item, approve()).await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    h.configure(chat, Some("claude-other"), None, None)
+        .await
+        .unwrap();
+
+    let journal = h.journal();
+    let Event::ChatConfigSet(set) = &nth(&journal, EventKind::ChatConfigSet, 1).event else {
+        unreachable!()
+    };
+    assert_eq!(
+        set.config.mode,
+        PermissionMode::AcceptEdits,
+        "the approved mode is kept"
+    );
+    finished(&h).await;
+}
+
+/// Scenario: an answer whose commit fails changes nothing and sends nothing; the item is
+/// still open in memory, so a retry reaches the store again.
+#[tokio::test]
+async fn an_answer_that_cannot_be_journaled_is_not_sent() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .question("r1", "t1")
+        .expect_respond("r1", ReplyKind::Answers)
+        .text("m1", &["Thanks."])
+        .turn_ended(&[1], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Ask me").await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+    plant_event(
+        h.dir.path(),
+        simmr_store::Aggregate::NeedsYou(item.id),
+        Event::NeedsYouVoided(simmr_store::payload::NeedsYouVoided {
+            reason: simmr_proto::VoidReason::Withdrawn,
+        }),
+    );
+    let answer = Answer::Question(vec![QuestionAnswer::Choices(vec![1])]);
+    let failed = h.answer(item, answer.clone()).await.unwrap_err();
+    assert!(matches!(failed, EngineError::Store(_)), "{failed:?}");
+    assert_eq!(
+        h.count(EventKind::TurnEnded),
+        0,
+        "nothing reached the agent"
+    );
+
+    let retry = h.answer(item, answer).await.unwrap_err();
+    assert!(
+        matches!(retry, EngineError::Store(_)),
+        "memory changed only after a successful commit: {retry:?}"
+    );
+}
+
+/// Scenario: a plan answer whose commit fails leaves the mode alone and sends nothing; the
+/// retry is accepted and reaches the agent once.
+#[tokio::test]
+async fn a_plan_answer_that_cannot_be_journaled() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .plan("r1", "t1", PLAN)
+        .expect_respond("r1", ReplyKind::Approve)
+        .config_changed(None, None, Some(PermissionMode::AcceptEdits))
+        .text("m1", &["Done."])
+        .turn_ended(&[1], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = start_plan_chat(&h).await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+    plant_event(
+        h.dir.path(),
+        simmr_store::Aggregate::Chat(chat),
+        Event::ChatRenamed(simmr_store::payload::ChatRenamed {
+            title: "planted".to_owned(),
+        }),
+    );
+    let failed = h.answer(item, approve()).await.unwrap_err();
+    assert!(matches!(failed, EngineError::Store(_)), "{failed:?}");
+    assert_eq!(h.count(EventKind::NeedsYouAnswered), 0);
+    assert_eq!(h.chat(chat).config.mode, PermissionMode::PlanOnly);
+
+    h.answer(item, approve()).await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    h.driver.assert_finished();
+}
+
+/// Scenario: a compaction waiting for a slow resume is answered (refused) when a message
+/// takes the resume first.
+#[tokio::test]
+async fn a_compaction_overtaken_by_a_message_is_answered() {
+    let killed = ExitInfo {
+        code: None,
+        signal: Some(9),
+    };
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .error(AgentError::ProcessExited {
+            exit: killed,
+            stderr_tail: String::new(),
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: vec![input(1)],
+            reason: TurnEnd::Failed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::Lost,
+            duration_ms: 1,
+        })
+        .session_ended(killed);
+    let second = one_turn(("Ok", "."));
+    let h = Harness::on(
+        tempfile::tempdir().unwrap(),
+        SessionsDriver::planned([
+            Plan::Run(first.build()),
+            Plan::Slow(second.build(), std::time::Duration::from_millis(300)),
+        ]),
+    )
+    .await;
+    let chat = h.start_chat("Crash").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    let compact = h.submit(compact(chat));
+    let send = h.submit(ChatCommand::Send(simmr_proto::SendMessage {
+        command: CommandId::generate(),
+        chat,
+        message: Message::text("Go on"),
+    }));
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), compact)
+        .await
+        .expect("the compaction is answered");
+    assert!(matches!(reply, Err(EngineError::NotIdle(_))), "{reply:?}");
+    send.await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+}
+
+/// Scenario: the resume for a compaction cannot be journaled; the resumed agent is stopped
+/// rather than left running beside the next one.
+#[tokio::test]
+async fn a_compaction_resume_that_cannot_be_journaled_stops_its_agent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let killed = ExitInfo {
+        code: None,
+        signal: Some(9),
+    };
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .error(AgentError::ProcessExited {
+            exit: killed,
+            stderr_tail: String::new(),
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: vec![input(1)],
+            reason: TurnEnd::Failed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::Lost,
+            duration_ms: 1,
+        })
+        .session_ended(killed);
+    let stopped = std::sync::Arc::new(AtomicBool::new(false));
+    let h = Harness::on(
+        tempfile::tempdir().unwrap(),
+        SessionsDriver::planned([
+            Plan::Run(first.build()),
+            Plan::RecordsShutdown(Script::new().build(), std::sync::Arc::clone(&stopped)),
+        ]),
+    )
+    .await;
+    let chat = h.start_chat("Crash").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+    let session = h.session(chat);
+    plant_event(
+        h.dir.path(),
+        simmr_store::Aggregate::Session(session.id),
+        Event::LimitsObserved(simmr_store::payload::LimitsObserved {
+            reading: simmr_store::payload::LimitsReading::Unknown,
+        }),
+    );
+
+    let failed = h.run(compact(chat)).await.unwrap_err();
+    assert!(matches!(failed, EngineError::Store(_)), "{failed:?}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the resumed agent is stopped"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Scenario: the resume a compaction waits for fails to start; the command gets the
+/// driver's error, and no fresh session is started for it.
+#[tokio::test]
+async fn a_compaction_whose_resume_fails_answers_with_the_driver_error() {
+    let killed = ExitInfo {
+        code: None,
+        signal: Some(9),
+    };
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .error(AgentError::ProcessExited {
+            exit: killed,
+            stderr_tail: String::new(),
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: vec![input(1)],
+            reason: TurnEnd::Failed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::Lost,
+            duration_ms: 1,
+        })
+        .session_ended(killed);
+    let h = Harness::on(
+        tempfile::tempdir().unwrap(),
+        SessionsDriver::planned([
+            Plan::Run(first.build()),
+            Plan::Fails(simmr_driver::DriverError::Refused("nope".to_owned())),
+        ]),
+    )
+    .await;
+    let chat = h.start_chat("Crash").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    let failed = h.run(compact(chat)).await.unwrap_err();
+    assert!(
+        matches!(failed, EngineError::Driver { .. }),
+        "the driver's error reaches the command: {failed:?}"
+    );
+    assert_eq!(h.driver.specs().len(), 2, "no fresh session was started");
 }

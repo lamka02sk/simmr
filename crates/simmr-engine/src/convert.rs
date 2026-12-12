@@ -142,6 +142,15 @@ pub const START_FAILED: &str = "The agent could not be started.";
 pub const RESUME_FAILED: &str =
     "The earlier conversation could not be continued, so a new one was started.";
 
+/// The error item an answer the agent did not take leaves: the answer is journaled, but
+/// the agent never acted on it. Fixed text: the driver's error is logged by its variant
+/// name only.
+pub const ANSWER_FAILED: &str = "The agent did not take the answer.";
+
+/// The error item a compaction the agent could not run leaves. Fixed text, as
+/// [`ANSWER_FAILED`].
+pub const COMPACT_FAILED: &str = "The agent could not compact the conversation.";
+
 /// The longest prefix of `text` that fits in `max` bytes and ends on a char boundary.
 fn cut(text: &str, max: usize) -> &str {
     if text.len() <= max {

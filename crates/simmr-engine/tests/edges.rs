@@ -1607,6 +1607,7 @@ async fn a_daemon_restart_voids_an_open_permission() {
     assert_kinds(
         &h.kinds_after(before),
         &[
+            "session.item_updated",
             "needs_you.voided",
             "session.usage_recorded",
             "session.turn_ended",
@@ -1615,6 +1616,13 @@ async fn a_daemon_restart_voids_an_open_permission() {
         ],
     );
     let journal = h.journal();
+    let Event::ItemUpdated(updated) = &nth(&journal, EventKind::ItemUpdated, 0).event else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&updated.content, ItemContent::ToolCall(call) if call.outcome == Some(ToolOutcome::StoppedDuringRun)),
+        "a tool call the journal left running is closed by recovery"
+    );
     let Event::NeedsYouVoided(voided) = &nth(&journal, EventKind::NeedsYouVoided, 0).event else {
         unreachable!()
     };

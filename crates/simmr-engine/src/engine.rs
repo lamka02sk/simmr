@@ -248,7 +248,10 @@ pub(crate) enum Input {
 /// What a driver call returned, for the loop to journal.
 pub(crate) enum CallDone {
     Send(Result<(), DriverError>),
-    Respond(Result<(), DriverError>),
+    Respond {
+        reply: AgentReply,
+        result: Result<(), DriverError>,
+    },
     Interrupt(Result<(), DriverError>),
     Configure {
         change: SessionChange,
@@ -720,6 +723,8 @@ struct SessionRun {
     live: BTreeMap<ItemKey, LiveItem>,
     /// Tool calls, by key, with what the journal knows of them.
     tools: HashMap<ItemKey, ToolState>,
+    /// Tool calls the journal holds without an outcome, by index: what recovery closes.
+    open_tools: BTreeMap<ItemIdx, ToolCall>,
     /// Inputs sent and not fully handled, by id.
     inputs: HashMap<InputId, SentInput>,
     /// Inputs sent to the driver that no turn has named yet, in order.
@@ -732,6 +737,8 @@ struct SessionRun {
     pending_config: Option<SessionConfig>,
     /// A `Compact` command waiting for the session's resume to finish.
     compact: Option<CommandId>,
+    /// A compaction the agent took but whose turn has not started yet.
+    compacting: bool,
     /// Configure calls in flight, with the settings they will reach.
     config_calls: VecDeque<SessionChange>,
     /// The configuration the in-flight calls reach.
@@ -762,12 +769,14 @@ impl SessionRun {
             keys: HashMap::new(),
             live: BTreeMap::new(),
             tools: HashMap::new(),
+            open_tools: BTreeMap::new(),
             inputs: HashMap::new(),
             sent: VecDeque::new(),
             held: VecDeque::new(),
             waiting: VecDeque::new(),
             pending_config: None,
             compact: None,
+            compacting: false,
             config_calls: VecDeque::new(),
             config_target: None,
             context: None,
@@ -1424,7 +1433,8 @@ async fn session_actor(
                 let done = match call {
                     ActorCall::Send(input) => CallDone::Send(control.send(input).await),
                     ActorCall::Respond { req, reply } => {
-                        CallDone::Respond(control.respond(req, reply).await)
+                        let result = control.respond(req, reply.clone()).await;
+                        CallDone::Respond { reply, result }
                     }
                     ActorCall::Interrupt => CallDone::Interrupt(control.interrupt().await),
                     ActorCall::Configure(change) => {
@@ -1575,6 +1585,25 @@ impl Running {
                 let Some(run) = self.sessions.get(&session_id) else {
                     continue;
                 };
+                // A tool call the journal left running is closed as stopped, so no item
+                // stays "running" forever.
+                let open_tools: Vec<(ItemIdx, ToolCall)> = run
+                    .open_tools
+                    .iter()
+                    .map(|(idx, call)| (*idx, call.clone()))
+                    .collect();
+                for (idx, mut call) in open_tools {
+                    call.outcome = Some(simmr_proto::ToolOutcome::StoppedDuringRun);
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        Actor::Engine,
+                        p::ItemUpdated {
+                            idx,
+                            content: ItemContent::ToolCall(call),
+                        },
+                    );
+                }
                 let end = TurnClose {
                     turn: run.turn.as_ref().map(|turn| turn.idx),
                     reason: p::TurnEndReason::Interrupted,
@@ -1613,6 +1642,7 @@ impl Running {
                 run.turn = None;
                 run.liveness = Liveness::Lost;
                 run.ended = true;
+                run.open_tools.clear();
                 run.next_item = marker.get() + 1;
             }
             self.apply_closed(session_id, closed);
@@ -1711,6 +1741,19 @@ impl Running {
                     && let Some(run) = self.sessions.get_mut(&session)
                 {
                     run.next_item = run.next_item.max(item.idx.get() + 1);
+                    if let ItemContent::ToolCall(call) = &item.content
+                        && call.outcome.is_none()
+                    {
+                        run.open_tools.insert(item.idx, call.clone());
+                    }
+                }
+            }
+            Event::ItemUpdated(updated) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                    && matches!(&updated.content, ItemContent::ToolCall(call) if call.outcome.is_some())
+                {
+                    run.open_tools.remove(&updated.idx);
                 }
             }
             Event::TurnEnded(ended) => {
@@ -1783,7 +1826,6 @@ impl Running {
             | Event::UsageRecorded(_)
             | Event::LimitsObserved(_)
             | Event::SessionCompacted(_)
-            | Event::ItemUpdated(_)
             | Event::SettingsChanged(_) => {}
         }
     }
@@ -2651,6 +2693,7 @@ impl Running {
         if starting
             || liveness == Liveness::Starting
             || run.turn.is_some()
+            || run.compacting
             || !run.sent.is_empty()
             || !run.waiting.is_empty()
             || !run.held.is_empty()
@@ -2676,6 +2719,9 @@ impl Running {
                         delivery: simmr_proto::Delivery::Applied,
                     }),
                 );
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.compacting = true;
+                }
                 self.send_call(session_id, ActorCall::Compact);
             }
             Liveness::Suspended | Liveness::Lost => {
@@ -2836,10 +2882,17 @@ impl Running {
                 self.items.remove(&item_ref.id);
                 self.closed
                     .remember(chat, item_ref.id, StaleState::Answered);
-                if let Some(config) = approved
-                    && let Some(chat_row) = self.chats.get_mut(&chat)
-                {
-                    chat_row.config = config;
+                if let Some(config) = approved {
+                    if let Some(chat_row) = self.chats.get_mut(&chat) {
+                        chat_row.config = config.clone();
+                    }
+                    // A change waiting for the turn's end must not put the old mode back
+                    // after the answer chose a new one.
+                    if let Some(run) = session_id.and_then(|id| self.sessions.get_mut(&id))
+                        && let Some(pending) = run.pending_config.as_mut()
+                    {
+                        pending.mode = config.mode;
+                    }
                 }
                 if let (
                     Some(created_by),
@@ -3007,6 +3060,9 @@ impl Running {
         inputs: Vec<InputId>,
         at: Timestamp,
     ) {
+        if let Some(run) = self.sessions.get_mut(&session_id) {
+            run.compacting = false;
+        }
         self.flush_session(session_id);
         let mut pending = Pending::new(at, None);
         let mut taken = Vec::new();
@@ -3888,6 +3944,7 @@ impl Running {
             let Some(run) = self.sessions.get_mut(&session_id) else {
                 return;
             };
+            run.compacting = false;
             let idx = reserve(run);
             let turn = run.current_turn();
             pending.push(
@@ -3965,6 +4022,9 @@ impl Running {
         duration_ms: u64,
         at: Timestamp,
     ) {
+        if let Some(run) = self.sessions.get_mut(&session_id) {
+            run.compacting = false;
+        }
         self.flush_session(session_id);
         let turn = self
             .sessions
@@ -4162,12 +4222,9 @@ impl Running {
                     );
                 }
             }
-            CallDone::Respond(result) => {
+            CallDone::Respond { reply, result } => {
                 if let Err(err) = result {
-                    tracing::debug!(
-                        driver_error = crate::driver_error_kind(&err),
-                        "a respond failed"
-                    );
+                    self.answer_failed(session_id, reply, err).await;
                 }
             }
             CallDone::Interrupt(result) => {
@@ -4183,10 +4240,11 @@ impl Running {
             }
             CallDone::Compact(result) => {
                 if let Err(err) = result {
-                    tracing::debug!(
+                    tracing::warn!(
                         driver_error = crate::driver_error_kind(&err),
                         "a compaction failed"
                     );
+                    self.compaction_failed(session_id).await;
                 }
             }
             CallDone::Shutdown(result) => {
@@ -4313,6 +4371,110 @@ impl Running {
             chat
         };
         let _ = chat;
+        self.commit_event(session_id, pending).await;
+    }
+
+    /// A response to the agent failed after its answer was journaled. The item is closed
+    /// and stays closed (the store refuses a second close), so the failure is journaled as
+    /// an error item, and a mode the answer set for the chat is taken back to the session's.
+    /// A request the agent no longer knows is not a failure: it withdrew it, and the answer
+    /// stands ([`requests`](crate::requests)).
+    async fn answer_failed(&mut self, session_id: SessionId, reply: AgentReply, err: DriverError) {
+        if matches!(err, DriverError::UnknownRequest(_)) {
+            tracing::debug!(
+                driver_error = crate::driver_error_kind(&err),
+                "the agent no longer knows an answered request"
+            );
+            return;
+        }
+        tracing::warn!(
+            driver_error = crate::driver_error_kind(&err),
+            "the agent did not take an answer"
+        );
+        let at = self.now();
+        let mut pending = Pending::new(at, None);
+        let restore = {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let chat_id = run.chat;
+            let session_mode = run.config.mode;
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Error {
+                        message: crate::convert::ANSWER_FAILED.to_owned(),
+                    },
+                },
+            );
+            match reply {
+                AgentReply::Plan {
+                    approve: true,
+                    then_mode: Some(mode),
+                    ..
+                } => self.chats.get(&chat_id).and_then(|chat| {
+                    (chat.config.mode == mode).then(|| {
+                        let config = SessionConfig {
+                            mode: session_mode,
+                            ..chat.config.clone()
+                        };
+                        (chat_id, config)
+                    })
+                }),
+                _ => None,
+            }
+        };
+        if let Some((chat_id, config)) = &restore {
+            pending.push(
+                &self.seqs,
+                Aggregate::Chat(*chat_id),
+                Actor::Engine,
+                p::ChatConfigSet {
+                    config: config.clone(),
+                },
+            );
+        }
+        if self.commit_event(session_id, pending).await
+            && let Some((chat_id, config)) = restore
+            && let Some(chat) = self.chats.get_mut(&chat_id)
+        {
+            chat.config = config;
+        }
+    }
+
+    /// A compaction call failed: the chat is free again and the failure is journaled as an
+    /// error item, because the command's reply has already been sent.
+    async fn compaction_failed(&mut self, session_id: SessionId) {
+        let at = self.now();
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            run.compacting = false;
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Error {
+                        message: crate::convert::COMPACT_FAILED.to_owned(),
+                    },
+                },
+            );
+        }
         self.commit_event(session_id, pending).await;
     }
 
@@ -4665,7 +4827,11 @@ impl Running {
             Err(err) => {
                 if let Some(run) = self.sessions.get_mut(&session_id) {
                     run.liveness = Liveness::Lost;
+                    run.ended_by_engine = true;
                 }
+                // The agent was started for a resume the journal could not record: it
+                // must not keep running beside the next one.
+                self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
                 self.finish(command, Err(err));
             }
         }
@@ -4874,6 +5040,25 @@ impl Running {
                 let Some(run) = self.sessions.get(&session_id) else {
                     continue;
                 };
+                // A tool call the journal left running is closed as stopped, so no item
+                // stays "running" forever.
+                let open_tools: Vec<(ItemIdx, ToolCall)> = run
+                    .open_tools
+                    .iter()
+                    .map(|(idx, call)| (*idx, call.clone()))
+                    .collect();
+                for (idx, mut call) in open_tools {
+                    call.outcome = Some(simmr_proto::ToolOutcome::StoppedDuringRun);
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        Actor::Engine,
+                        p::ItemUpdated {
+                            idx,
+                            content: ItemContent::ToolCall(call),
+                        },
+                    );
+                }
                 let end = TurnClose {
                     turn: run.turn.as_ref().map(|turn| turn.idx),
                     reason: p::TurnEndReason::Interrupted,

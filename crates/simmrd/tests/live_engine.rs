@@ -1,5 +1,5 @@
-//! A live check of the engine against the real `claude` binary: one turn that runs a
-//! read-only shell command, with a permission prompt the test answers.
+//! A live check of the engine against the real `claude` binary: one turn that uses a
+//! read-only tool (a web fetch), with a permission prompt the test answers.
 //!
 //! Ignored by default, and skipped unless `SIMMR_LIVE_CLAUDE` is set, because it needs
 //! Claude Code installed and signed in and spends that account. It reads no credentials:

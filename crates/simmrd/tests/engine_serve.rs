@@ -252,7 +252,7 @@ fn full_script() -> FakeScript {
 
 fn agents_with(script: FakeScript) -> AgentFactory {
     let fake = FakeDriver::new(script);
-    Arc::new(move |_reaper| {
+    Arc::new(move |_reaper, _environment| {
         vec![AgentSetup {
             driver: Arc::new(fake.clone()),
             env: HostEnv {
@@ -428,6 +428,7 @@ async fn a_client_creates_a_chat_sends_a_message_and_watches_it_stream() {
         Activation::default(),
         agents_with(script()),
         Some(dir.path().join("logs")),
+        Some(EnvVars::new()),
     ));
     let client = connect(&socket).await;
     let chat = start_chat(&client).await;
@@ -521,6 +522,7 @@ async fn a_client_answers_a_permission_a_question_and_a_plan_then_compacts_and_a
         Activation::default(),
         agents_with(full_script()),
         Some(dir.path().join("logs")),
+        Some(EnvVars::new()),
     ));
     let client = connect(&socket).await;
     let chat = start_chat(&client).await;
@@ -685,6 +687,7 @@ async fn a_daemon_restart_mid_turn_then_the_next_message_continues_the_chat() {
         Activation::default(),
         agents_with(first),
         Some(logs.clone()),
+        Some(EnvVars::new()),
     ));
     let client = connect(&socket).await;
     let chat = start_chat(&client).await;
@@ -693,7 +696,9 @@ async fn a_daemon_restart_mid_turn_then_the_next_message_continues_the_chat() {
     let mut transcript = client.subscribe(Topic::Transcript { session, tail: 10 });
     wait_streaming(&mut transcript, "Half").await;
 
-    // A crash: the daemon's task is dropped mid turn, with no shutdown.
+    // A crash: the daemon's task is dropped mid turn, with no shutdown. Dropping it
+    // drops the engine handle it held, so the engine task ends by itself once its input
+    // channel closes - no shutdown, no session suspend, as after a real crash.
     daemon.abort();
     let _ = daemon.await;
 
@@ -706,6 +711,7 @@ async fn a_daemon_restart_mid_turn_then_the_next_message_continues_the_chat() {
         Activation::default(),
         agents_with(second),
         Some(logs),
+        Some(EnvVars::new()),
     ));
     let client = connect(&socket).await;
     // Recovery journals the loss before the daemon is ready; the chat shows it.

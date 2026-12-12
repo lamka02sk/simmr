@@ -141,8 +141,8 @@ pub mod wiring;
 
 pub use command::{ChatCommand, Origin};
 pub use convert::{
-    AGENT_TEXT_MAX, RESUME_FAILED, START_FAILED, TOOL_OUTPUT_INLINE, block_content, cost_of,
-    limits_of, safe_error_message, tool_output, turn_end_reason,
+    AGENT_TEXT_MAX, ANSWER_FAILED, COMPACT_FAILED, RESUME_FAILED, START_FAILED, TOOL_OUTPUT_INLINE,
+    block_content, cost_of, limits_of, safe_error_message, tool_output, turn_end_reason,
 };
 pub use engine::{
     AgentSetup, Clock, Engine, EngineConfig, EngineHandle, EngineParts, INPUT_CAPACITY, NoHooks,

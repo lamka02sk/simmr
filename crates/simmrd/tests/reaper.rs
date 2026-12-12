@@ -279,7 +279,7 @@ async fn a_reap_after_the_agent_exited_leaves_its_status_to_the_driver() {
 async fn the_daemon_s_agents_spawn_through_its_reaper() {
     let _only = only_one_reaper_test().await;
     let reaper = Arc::new(ChildReaper::new());
-    let agents = simmrd::daemon::default_agents(Arc::clone(&reaper));
+    let agents = simmrd::daemon::default_agents(Arc::clone(&reaper), EnvVars::new());
     let [agent] = agents.as_slice() else {
         panic!("one agent: {agents:?}");
     };

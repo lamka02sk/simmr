@@ -6,13 +6,13 @@
 //! | Field of [`AgentEntry`] | Source |
 //! | --- | --- |
 //! | `status` | [`Driver::probe`](simmr_driver::Driver::probe): `installed`, `support` against the driver's [`VersionPolicy`], and `account` (`NotSignedIn` → [`AgentStatus::SignedOut`]). A probe that fails is [`AgentStatus::NotInstalled`], logged with its error. |
-//! | `models` | the probe's models, replaced by a started session's [`SessionInfo::models`] when that list is not empty (Claude Code lists models only in its handshake) |
+//! | `models` | the probe's models (a driver whose CLI lists models only in a session answers with its documented static list), replaced by a started session's [`SessionInfo::models`] when that list is not empty (Claude Code lists the real models in its handshake) |
 //! | `modes` | [`Capabilities::modes`] of the probe, then of the latest session |
 //!
 //! `models` is the chat box's model menu, with each model's effort levels; its first entry
-//! is the default. The engine adds no list of its own: a driver whose CLI lists nothing
-//! returns its documented static list from the probe, so the engine never offers a model
-//! the agent does not have.
+//! is the default. The engine adds no list of its own: what a CLI offers is the driver's
+//! knowledge, from the probe or from a session, so the engine never offers a model the
+//! agent does not have.
 //!
 //! # Caching and refresh
 //!
