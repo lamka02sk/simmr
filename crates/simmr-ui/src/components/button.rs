@@ -31,6 +31,7 @@ pub struct Button {
     accessibility_label: Option<SharedString>,
     icon: Option<IconName>,
     small: bool,
+    height: Option<gpui_kit::Pixels>,
     on_tint: bool,
     disabled: bool,
     on_click: Option<ClickHandler>,
@@ -46,6 +47,7 @@ impl Button {
             accessibility_label: None,
             icon: None,
             small: false,
+            height: None,
             on_tint: false,
             disabled: false,
             on_click: None,
@@ -86,6 +88,13 @@ impl Button {
         self
     }
 
+    /// Overrides the height, for a control that follows a screen-specific
+    /// token instead of the kind's default.
+    pub fn height(mut self, height: gpui_kit::Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
     /// A secondary button.
     pub fn secondary(mut self) -> Self {
         self.kind = ButtonKind::Secondary;
@@ -118,13 +127,16 @@ impl Button {
 
     /// The height and side padding this button renders with.
     pub fn metrics(&self) -> ButtonMetrics {
-        let (height, padding) = match (self.kind, self.small) {
+        let (default_height, padding) = match (self.kind, self.small) {
             (ButtonKind::Send, _) => (tokens::CONTROL.send, px(12.)),
             (ButtonKind::Secondary, _) | (_, true) => (tokens::CONTROL.small_button, px(9.)),
             (ButtonKind::Primary, _) => (tokens::CONTROL.control, px(12.)),
             (ButtonKind::Ghost, _) => (tokens::CONTROL.control, px(8.)),
         };
-        ButtonMetrics { height, padding }
+        ButtonMetrics {
+            height: self.height.unwrap_or(default_height),
+            padding,
+        }
     }
 
     /// Runs on a press.
@@ -168,10 +180,12 @@ impl RenderOnce for Button {
                 _ => RADIUS.control,
             })
             .font_weight(gpui_kit::FontWeight::MEDIUM);
+        // A bordered kind needs a width, not only a colour: without it the
+        // border is set but never drawn.
         if self.on_tint {
-            button = button.border_color(palette.tint_border);
+            button = button.border_1().border_color(palette.tint_border);
         } else if self.kind == ButtonKind::Secondary {
-            button = button.border_color(palette.border);
+            button = button.border_1().border_color(palette.border);
         }
         if self.disabled {
             button = button.disabled(true);

@@ -7099,6 +7099,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "simmr-desktop"
+version = "0.0.0"
+dependencies = [
+ "gpui-kit",
+ "simmr-client",
+ "simmr-proto",
+ "simmr-store",
+ "simmr-ui",
+ "simmrd",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "simmr-driver"
 version = "0.0.0"
 dependencies = [
