@@ -1,7 +1,8 @@
-//! The child reaper's signal loop against a real orphaned grandchild.
+//! The child reaper against real processes: the signal loop and an agent started through
+//! the reaper's process spawner.
 //!
-//! This file holds one test on purpose: becoming a subreaper is a process-wide setting, and
-//! a test binary is its own process.
+//! Reaping is process-wide and becoming a subreaper is a process-wide setting, so the tests
+//! in this file take turns on one lock.
 
 #![allow(
     clippy::unwrap_used,
@@ -9,10 +10,136 @@
     reason = "tests panic on failure by design"
 )]
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use simmrd::reaper::ChildReaper;
+use simmr_driver::{
+    DirectSpawner, Driver, DriverEvent, EnvVars, HostEnv, InputId, NativeSessionId, NativeStart,
+    ProcessSpawner, SessionLabels, SessionSpec, ThinkingDisplay, TurnInput,
+};
+use simmr_driver_claude::ClaudeDriver;
+use simmr_proto::{MessagePart, PermissionMode};
+use simmrd::reaper::{ChildReaper, ReaperSpawner};
+
+/// The fake agent's native session id.
+const SESSION: &str = "11111111-1111-4111-8111-111111111111";
+
+/// Reaping is process-wide, so the tests that call it take turns.
+static REAP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn only_one_reaper_test() -> tokio::sync::MutexGuard<'static, ()> {
+    REAP.lock().await
+}
+
+/// Writes a fake `claude` that answers the handshake, ends one turn and exits with code 7.
+fn fake_agent(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/bin/sh
+read -r first
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"simmr-1","response":{{"claude_code_version":"2.1.345","models":[],"account":null}}}}}}'
+read -r second
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{SESSION}","model":"claude-haiku-5-5","permissionMode":"default"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{{}},"model_usage_since_last_result":{{}},"duration_ms":5}}'
+exit 7
+"#
+        ),
+    )
+    .expect("the fake agent is written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("the fake agent is executable");
+    path
+}
+
+/// A session spec for the fake agent in `dir`.
+fn spec(binary: &Path, dir: &Path) -> SessionSpec {
+    let env: EnvVars = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", dir.to_string_lossy().as_ref()),
+    ]
+    .into_iter()
+    .collect();
+    SessionSpec {
+        env: HostEnv {
+            binary: binary.to_path_buf(),
+            vars: env,
+        },
+        cwd: dir.to_path_buf(),
+        extra_dirs: Vec::new(),
+        native: NativeStart::New {
+            id: NativeSessionId::new(SESSION),
+        },
+        model: None,
+        effort: None,
+        mode: PermissionMode::AskFirst,
+        thinking: ThinkingDisplay::Hidden,
+        system_append: String::new(),
+        mcp: Vec::new(),
+        extra_env: EnvVars::new(),
+        labels: SessionLabels::default(),
+    }
+}
+
+/// One input for the fake agent.
+fn input() -> TurnInput {
+    TurnInput {
+        id: InputId::from_uuid(uuid::Uuid::from_u128(5)),
+        parts: vec![MessagePart::Text {
+            text: "go".to_owned(),
+        }],
+    }
+}
+
+/// Collects events up to and including the session's end.
+async fn until_session_end(
+    events: &mut tokio::sync::mpsc::Receiver<DriverEvent>,
+) -> Vec<DriverEvent> {
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .expect("the session still sends events");
+        let ended = matches!(event, DriverEvent::SessionEnded { .. });
+        seen.push(event);
+        if ended {
+            return seen;
+        }
+    }
+}
+
+/// The exit the session's end reported.
+fn session_exit(events: &[DriverEvent]) -> simmr_driver::ExitInfo {
+    events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::SessionEnded { exit } => Some(*exit),
+            _ => None,
+        })
+        .expect("a SessionEnded event")
+}
+
+/// Runs the fake agent through `spawner` and returns the exit it reported.
+async fn run_fake(spawner: Arc<dyn ProcessSpawner>, dir: &Path) -> simmr_driver::ExitInfo {
+    let driver = ClaudeDriver::new().with_spawner(spawner);
+    let mut session = driver
+        .start(spec(&fake_agent(dir), dir))
+        .await
+        .expect("the agent starts");
+    session
+        .control
+        .send(input())
+        .await
+        .expect("the agent takes input");
+    let events = until_session_end(&mut session.events).await;
+    session_exit(&events)
+}
 
 /// This process's live children whose command line starts with `prefix`.
 fn children_matching(prefix: &str) -> Vec<u32> {
@@ -56,6 +183,7 @@ fn children_matching(prefix: &str) -> Vec<u32> {
 
 #[tokio::test]
 async fn the_signal_loop_reaps_an_orphaned_grandchild() {
+    let _only = only_one_reaper_test().await;
     // Only zero/nonzero matters to the kernel; rustix takes the argument as a pid.
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
         .expect("the test process becomes a subreaper");
@@ -97,4 +225,37 @@ async fn the_signal_loop_reaps_an_orphaned_grandchild() {
 
     let _ = stop_tx.send(true);
     watcher.await.expect("the signal loop ends");
+}
+
+#[tokio::test]
+async fn the_fake_agent_runs_with_the_direct_spawner() {
+    let _only = only_one_reaper_test().await;
+    let dir = tempfile::tempdir().unwrap();
+    let spawner: Arc<dyn ProcessSpawner> = Arc::new(DirectSpawner);
+    let exit = run_fake(spawner, dir.path()).await;
+    assert_eq!(exit.code, Some(7), "{exit:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_spawned_through_the_reaper_keeps_its_exit_status() {
+    let _only = only_one_reaper_test().await;
+    let dir = tempfile::tempdir().unwrap();
+    let reaper = Arc::new(ChildReaper::new());
+    let spawner: Arc<dyn ProcessSpawner> = Arc::new(ReaperSpawner::new(Arc::clone(&reaper)));
+    // A reap storm for as long as the agent runs: every untracked zombie is collected, and
+    // the agent's own exit status must still be there when its driver waits for it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let storm = {
+        let reaper = Arc::clone(&reaper);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                reaper.reap();
+            }
+        })
+    };
+    let exit = run_fake(spawner, dir.path()).await;
+    stop.store(true, Ordering::SeqCst);
+    storm.join().expect("the storm thread ends");
+    assert_eq!(exit.code, Some(7), "the agent's own exit status: {exit:?}");
 }
