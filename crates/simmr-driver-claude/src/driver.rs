@@ -12,6 +12,19 @@
 //! call, during text streaming and with a permission request open all end with the
 //! agent's own `result`, so the turn always ends with [`DriverEvent::TurnEnded`].
 //!
+//! Interrupts: whether a turn runs is read from the parser, which knows of an input as
+//! soon as it is written, so an interrupt right after [`SessionControl::send`] reaches the
+//! agent. The watchdog that stops a turn not ended 10 s after its interrupt waits for the
+//! parser's count of ended turns to pass the count at the interrupt, so a turn that starts
+//! afterwards, such as one for an input queued meanwhile, is never stopped by it.
+//!
+//! Stopping: `SIGTERM` to the process group, then `SIGKILL` to it 5 s later if the agent
+//! has not exited, whether the session is shut down, dropped or its interrupt watchdog
+//! fires. No signal is sent once the agent was reaped, because its group id can then
+//! belong to another process. A tool process that left the group, or a grandchild still
+//! running when the agent itself exited cleanly, is therefore not signalled by the
+//! driver: the daemon reaps and ends such orphans as the subreaper of its agents.
+//!
 //! Dropping a session without shutting it down closes the agent's stdin and signals its
 //! process group, so the agent does not outlive its owner. Open: the child is not tied to
 //! the daemon's lifetime with `PR_SET_PDEATHSIG`, which needs `unsafe` `pre_exec`; if the
@@ -71,8 +84,29 @@ impl Driver for ClaudeDriver {
     }
 
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, DriverResult<Session>> {
-        Box::pin(async move { start(spec).await })
+        Box::pin(async move { start(spec, Timings::STANDARD).await })
     }
+}
+
+/// How long the driver waits for the agent at each step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Timings {
+    /// How long an interrupted turn may take to end before the process is stopped.
+    interrupt_grace: Duration,
+    /// How long each step of stopping the process waits before the next, harsher one.
+    stop_step: Duration,
+    /// How long the handshake and each control request wait for the agent's answer.
+    answer: Duration,
+}
+
+impl Timings {
+    /// The waits of the architecture: 10 s for an interrupted turn, 5 s per stopping
+    /// step, 10 s for an answer.
+    const STANDARD: Self = Self {
+        interrupt_grace: Duration::from_secs(10),
+        stop_step: Duration::from_secs(5),
+        answer: Duration::from_secs(10),
+    };
 }
 
 /// What a session can do. Fixed for this agent.
@@ -103,10 +137,30 @@ fn capabilities() -> Capabilities {
 
 /// Finds the binary and its version.
 ///
+/// A missing binary is a successful probe with `installed: false`, no path and no
+/// version. Its `support` is [`VersionSupport::TooOld`], the one value that makes the
+/// agent unavailable, so a caller that reads only `support` cannot start a missing agent;
+/// `installed` tells the two cases apart. A binary below [`version::FLOOR`] is a successful
+/// probe with `support: TooOld` and `installed: true`.
+///
 /// The `--version` process is killed if it outlives [`VERSION_TIMEOUT`] or this future, and
-/// at most [`VERSION_OUTPUT_CAP`] bytes of its output are read.
+/// at most [`VERSION_OUTPUT_CAP`] bytes of each of its outputs are read.
 async fn probe(env: &HostEnv) -> DriverResult<AgentProbe> {
-    let version = version_of(env).await?;
+    let version = match version_of(env).await {
+        Ok(version) => version,
+        Err(DriverError::Unavailable(Unavailable::NotInstalled)) => {
+            return Ok(AgentProbe {
+                installed: false,
+                path: None,
+                version: None,
+                support: VersionSupport::TooOld,
+                account: AccountKind::Unknown,
+                models: Vec::new(),
+                caps: capabilities(),
+            });
+        }
+        Err(err) => return Err(err),
+    };
     Ok(AgentProbe {
         installed: true,
         path: Some(env.binary.clone()),
@@ -124,7 +178,14 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of `claude --version`'s output is read.
 const VERSION_OUTPUT_CAP: u64 = 4096;
 
-/// Runs `claude --version` and reads the version.
+/// Runs `claude --version` and reads the version. A version command that fails is an
+/// error even when it printed a version: a broken install can print one and still not run.
+///
+/// # Errors
+///
+/// [`Unavailable::NotInstalled`] when the binary does not exist, [`DriverError::Io`] when
+/// it cannot be run, and [`DriverError::Protocol`] when it fails, hangs or prints no
+/// version.
 async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
     let mut command = Command::new(&env.binary);
     command
@@ -148,28 +209,14 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
                 });
             }
         };
-        let mut stdout = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
-            pipe.take(VERSION_OUTPUT_CAP)
-                .read_to_end(&mut stdout)
-                .await
-                .map_err(|source| DriverError::Io {
-                    context: "reading the agent's --version output",
-                    source,
-                })?;
-        }
-        let mut stderr = String::new();
-        if let Some(pipe) = child.stderr.take() {
-            let mut bytes = Vec::new();
-            pipe.take(VERSION_OUTPUT_CAP)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|source| DriverError::Io {
-                    context: "reading the agent's --version output",
-                    source,
-                })?;
-            stderr = String::from_utf8_lossy(&bytes).trim().to_owned();
-        }
+        // Both pipes are read at once, so a child that fills one while the other is
+        // being read cannot stall the probe.
+        let (stdout, stderr) = tokio::join!(
+            read_capped(child.stdout.take()),
+            read_capped(child.stderr.take())
+        );
+        let stdout = stdout?;
+        let stderr = String::from_utf8_lossy(&stderr?).trim().to_owned();
         let status = child.wait().await.map_err(|source| DriverError::Io {
             context: "waiting for the agent's --version",
             source,
@@ -184,6 +231,11 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
             ));
         }
     };
+    if !status.success() {
+        return Err(DriverError::Protocol(format!(
+            "the agent's --version failed ({status}): {stderr}"
+        )));
+    }
     let text = String::from_utf8_lossy(&stdout);
     let version = version::parse_version_output(&text).map_err(|_| {
         let reported = text.trim();
@@ -199,6 +251,21 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
     Ok(version)
 }
 
+/// Reads at most [`VERSION_OUTPUT_CAP`] bytes of a pipe, if there is one.
+async fn read_capped(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> DriverResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.take(VERSION_OUTPUT_CAP)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|source| DriverError::Io {
+                context: "reading the agent's --version output",
+                source,
+            })?;
+    }
+    Ok(bytes)
+}
+
 /// The native id known before the process says one, if any.
 fn known_native(native: &NativeStart) -> Option<NativeSessionId> {
     match native {
@@ -211,7 +278,7 @@ fn known_native(native: &NativeStart) -> Option<NativeSessionId> {
 ///
 /// `reaped` is set as soon as the child was waited for, so no later signal can reach a
 /// process group id that the system may have given to another process.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ProcessState {
     /// The process group, which is the child's pid.
     group: Option<u32>,
@@ -219,20 +286,23 @@ struct ProcessState {
     reaped: AtomicBool,
     /// The session was dropped; late watchdogs must not signal.
     abandoned: AtomicBool,
+    /// How long to wait at each step.
+    timings: Timings,
 }
 
 impl ProcessState {
-    fn new(group: Option<u32>) -> Arc<Self> {
+    fn new(group: Option<u32>, timings: Timings) -> Arc<Self> {
         Arc::new(Self {
             group,
             reaped: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+            timings,
         })
     }
 }
 
 /// Starts one Claude Code process and completes its handshake.
-async fn start(spec: SessionSpec) -> DriverResult<Session> {
+async fn start(spec: SessionSpec, timings: Timings) -> DriverResult<Session> {
     let thinking_flag = if spec.thinking == simmr_driver::ThinkingDisplay::Summary {
         // The hidden flag is passed only to versions it was tested with.
         version_of(&spec.env)
@@ -263,12 +333,18 @@ async fn start(spec: SessionSpec) -> DriverResult<Session> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = command.spawn().map_err(|source| DriverError::Io {
-        context: "starting the agent",
-        source,
+    let mut child = command.spawn().map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            DriverError::Unavailable(Unavailable::NotInstalled)
+        } else {
+            DriverError::Io {
+                context: "starting the agent",
+                source,
+            }
+        }
     })?;
     tracing::debug!(pid = child.id(), "spawned the agent");
-    let process = ProcessState::new(child.id());
+    let process = ProcessState::new(child.id(), timings);
     // If this future is dropped before the session exists, the agent must not survive it.
     let mut guard = SpawnGuard {
         process: Arc::clone(&process),
@@ -288,7 +364,7 @@ async fn start(spec: SessionSpec) -> DriverResult<Session> {
     let (events_tx, events_rx) = mpsc::channel(Session::EVENT_CAPACITY);
     let (writer_tx, writer_rx) = mpsc::channel::<WriterMsg>(64);
     let (exit_tx, exit_rx) = watch::channel(None::<ExitInfo>);
-    let (busy_tx, busy_rx) = watch::channel(false);
+    let (turns_tx, turns_rx) = watch::channel(0_u64);
     let parser = Arc::new(Mutex::new(StreamParser::new(known_native(&spec.native))));
     let pending: Arc<Mutex<HashMap<String, oneshot::Sender<ControlReply>>>> = Arc::default();
     let stderr_ring = Arc::new(Mutex::new(RingBuffer::new(64 * 1024)));
@@ -303,7 +379,7 @@ async fn start(spec: SessionSpec) -> DriverResult<Session> {
         events_tx.clone(),
         Arc::clone(&pending),
         writer_weak,
-        busy_tx,
+        turns_tx,
     ));
     let notices = events_tx.clone();
     tokio::spawn(supervise(
@@ -339,7 +415,7 @@ async fn start(spec: SessionSpec) -> DriverResult<Session> {
     };
     lock(&parser).sent(&initialize);
     permit.send(WriterMsg::Line(initialize.to_string()));
-    let reply = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+    let reply = match tokio::time::timeout(timings.answer, rx).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) => {
             return Err(failure(
@@ -412,7 +488,7 @@ async fn start(spec: SessionSpec) -> DriverResult<Session> {
             parser,
             pending,
             exit: exit_rx,
-            busy: busy_rx,
+            turns: turns_rx,
             process,
             _mcp_dir: mcp_dir,
             next_request: 1,
@@ -439,10 +515,11 @@ async fn failure(
     ring: &Arc<Mutex<RingBuffer>>,
     reason: &str,
 ) -> DriverError {
+    let step = process.timings.stop_step;
     signal_group(process, Signal::SIGTERM);
-    if wait_for(exit, Duration::from_secs(5)).await.is_none() {
+    if wait_for(exit, step).await.is_none() {
         signal_group(process, Signal::SIGKILL);
-        let _ = wait_for(exit, Duration::from_secs(5)).await;
+        let _ = wait_for(exit, step).await;
     }
     let tail = lock(ring).tail();
     let tail = tail.trim();
@@ -466,6 +543,41 @@ async fn wait_for(
     *exit.borrow()
 }
 
+/// Waits until the parser has ended more than `seen` turns, or the process has exited, up
+/// to `timeout`. Returns whether either happened.
+///
+/// The count only grows, so a turn that ends and another that starts between two wakeups
+/// still count as the end the caller waits for.
+async fn wait_for_turn_end(
+    parser: &Mutex<StreamParser>,
+    turns: &mut watch::Receiver<u64>,
+    exit: &mut watch::Receiver<Option<ExitInfo>>,
+    seen: u64,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut reader_alive = true;
+    loop {
+        // Marked before reading the parser, so a change after the read wakes the wait.
+        turns.borrow_and_update();
+        if lock(parser).turns_ended() > seen || exit.borrow_and_update().is_some() {
+            return true;
+        }
+        tokio::select! {
+            changed = turns.changed(), if reader_alive => {
+                // The reader is gone: only the exit can still come.
+                reader_alive = changed.is_ok();
+            }
+            changed = exit.changed() => {
+                if changed.is_err() {
+                    return exit.borrow().is_some();
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => return false,
+        }
+    }
+}
+
 /// Kills the agent's process group if the session future never completes.
 struct SpawnGuard {
     process: Arc<ProcessState>,
@@ -486,7 +598,7 @@ fn terminate(process: &Arc<ProcessState>, parser: Option<&Mutex<StreamParser>>) 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let process = Arc::clone(process);
         handle.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(process.timings.stop_step).await;
             if !process.reaped.load(Ordering::SeqCst) {
                 signal_group(&process, Signal::SIGKILL);
             }
@@ -628,26 +740,25 @@ async fn read_stdout(
     events: mpsc::Sender<DriverEvent>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<ControlReply>>>>,
     writer: WeakSender<WriterMsg>,
-    busy: watch::Sender<bool>,
+    turns: watch::Sender<u64>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
-    let mut skipped = 0_u64;
     loop {
-        match read_capped_line(&mut reader, &mut line).await {
+        match read_capped_line(&mut reader, &mut line, LINE_CAP).await {
             Ok(Line::Read) => {}
             Ok(Line::Overlong) => {
-                skipped = skipped.saturating_add(1);
-                if skipped == 1 {
-                    let _ = events
-                        .send(DriverEvent::Notice {
-                            kind: simmr_driver::NoticeKind::Other,
-                            text: format!(
-                                "the agent sent a line longer than {LINE_CAP} bytes; it was skipped"
-                            ),
-                        })
-                        .await;
-                }
+                // `line` holds the start of the skipped line. A tool result lost this way
+                // leaves its call open; the turn's end closes it.
+                let kind = line_type(&line).unwrap_or("unknown");
+                let _ = events
+                    .send(DriverEvent::Notice {
+                        kind: simmr_driver::NoticeKind::Other,
+                        text: format!(
+                            "the agent sent a `{kind}` line longer than {LINE_CAP} bytes; it was skipped"
+                        ),
+                    })
+                    .await;
                 continue;
             }
             Ok(Line::Eof) | Err(_) => break,
@@ -688,8 +799,8 @@ async fn read_stdout(
             }
             None => Vec::new(),
         };
-        let running = lock(&parser).busy();
-        let _ = busy.send(running);
+        let ended = lock(&parser).turns_ended();
+        turns.send_if_modified(|seen| std::mem::replace(seen, ended) != ended);
         for event in produced {
             match &event {
                 DriverEvent::TurnStarted { inputs } => {
@@ -715,20 +826,34 @@ async fn read_stdout(
 /// The most bytes of one agent line the reader keeps.
 const LINE_CAP: usize = 16 * 1024 * 1024;
 
+/// How much of an overlong line is kept to name its type.
+const OVERLONG_PREFIX: usize = 256;
+
 /// What reading one line produced.
+#[derive(Debug, PartialEq, Eq)]
 enum Line {
     /// A line, in the buffer.
     Read,
-    /// A line longer than [`LINE_CAP`], dropped.
+    /// A line longer than the cap, dropped; the buffer holds its first
+    /// [`OVERLONG_PREFIX`] bytes.
     Overlong,
     /// The end of the stream.
     Eof,
 }
 
-/// Reads one `\n`-terminated line, keeping at most [`LINE_CAP`] bytes of it.
+/// The `type` of a line from its first bytes, when it is the first field, as Claude Code
+/// writes it.
+fn line_type(start: &[u8]) -> Option<&str> {
+    let rest = start.strip_prefix(br#"{"type":""#)?;
+    let end = rest.iter().position(|byte| *byte == b'"')?;
+    std::str::from_utf8(&rest[..end]).ok()
+}
+
+/// Reads one `\n`-terminated line, keeping at most `cap` bytes of it.
 async fn read_capped_line(
-    reader: &mut BufReader<ChildStdout>,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
+    cap: usize,
 ) -> std::io::Result<Line> {
     line.clear();
     let mut overlong = false;
@@ -743,10 +868,10 @@ async fn read_capped_line(
             } else if let Some(position) = available.iter().position(|byte| *byte == b'\n') {
                 consumed = position + 1;
                 found = true;
-                push_capped(line, &available[..position], &mut overlong);
+                push_capped(line, &available[..position], &mut overlong, cap);
             } else {
                 consumed = available.len();
-                push_capped(line, available, &mut overlong);
+                push_capped(line, available, &mut overlong, cap);
             }
         }
         if eof {
@@ -765,17 +890,17 @@ async fn read_capped_line(
     }
 }
 
-/// Appends to a line while it fits, remembering that it no longer does.
-fn push_capped(line: &mut Vec<u8>, chunk: &[u8], overlong: &mut bool) {
-    if *overlong {
+/// Appends to a line while it fits in `cap`, remembering that it no longer does. An
+/// overlong line keeps only its first [`OVERLONG_PREFIX`] bytes.
+fn push_capped(line: &mut Vec<u8>, chunk: &[u8], overlong: &mut bool, cap: usize) {
+    if !*overlong && line.len().saturating_add(chunk.len()) <= cap {
+        line.extend_from_slice(chunk);
         return;
     }
-    if line.len().saturating_add(chunk.len()) > LINE_CAP {
-        *overlong = true;
-        line.clear();
-        return;
-    }
-    line.extend_from_slice(chunk);
+    *overlong = true;
+    let keep = OVERLONG_PREFIX.saturating_sub(line.len()).min(chunk.len());
+    line.extend_from_slice(&chunk[..keep]);
+    line.truncate(OVERLONG_PREFIX);
 }
 
 /// What the supervisor shares with the rest of the session.
@@ -1110,7 +1235,9 @@ struct ClaudeSession {
     parser: Arc<Mutex<StreamParser>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<ControlReply>>>>,
     exit: watch::Receiver<Option<ExitInfo>>,
-    busy: watch::Receiver<bool>,
+    /// How many turns the parser has ended, published after each line the agent wrote.
+    /// Only wakes waiters: they read the count from the parser.
+    turns: watch::Receiver<u64>,
     process: Arc<ProcessState>,
     /// The MCP configuration's directory, kept for its `Drop` (it removes the file).
     _mcp_dir: Option<tempfile::TempDir>,
@@ -1147,19 +1274,26 @@ impl ClaudeSession {
             .reserve()
             .await
             .map_err(|_| DriverError::SessionEnded)?;
+        // From here to `permit.send` nothing awaits, so a dropped call either recorded
+        // and wrote the request, or neither.
         let (tx, rx) = oneshot::channel();
         lock(&self.parser).sent(&line);
-        lock(&self.pending).insert(id, tx);
+        lock(&self.pending).insert(id.clone(), tx);
         permit.send(WriterMsg::Line(line.to_string()));
         if !wait {
             return Ok(None);
         }
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        match tokio::time::timeout(self.process.timings.answer, rx).await {
             Ok(Ok(reply)) => Ok(Some(reply)),
             Ok(Err(_)) => Err(DriverError::SessionEnded),
-            Err(_) => Err(DriverError::Protocol(
-                "the agent did not answer a control request".to_owned(),
-            )),
+            Err(_) => {
+                // No answer is awaited any more: a late one changes nothing.
+                lock(&self.pending).remove(&id);
+                lock(&self.parser).forget_request(&id);
+                Err(DriverError::Protocol(
+                    "the agent did not answer a control request".to_owned(),
+                ))
+            }
         }
     }
 
@@ -1186,60 +1320,31 @@ impl ClaudeSession {
         wait_for(&mut self.exit, timeout).await
     }
 
-    /// Waits for the turn in progress to end, up to `timeout`.
-    async fn wait_for_idle(&mut self, timeout: Duration) {
-        if !*self.busy.borrow() {
-            return;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            if tokio::time::timeout(remaining, self.busy.changed())
-                .await
-                .is_err()
-            {
-                return;
-            }
-            if !*self.busy.borrow() {
-                return;
-            }
-        }
+    /// Whether a turn runs or inputs wait for one, and how many turns have ended, read
+    /// together.
+    fn busy_and_turns(&self) -> (bool, u64) {
+        let parser = lock(&self.parser);
+        (parser.busy(), parser.turns_ended())
     }
 
-    /// Watches a turn that was just interrupted: if it does not end within
-    /// [`INTERRUPT_GRACE`], the process is stopped so the engine can resume it.
-    fn watch_interrupt(&self) {
+    /// Watches a turn that was just interrupted, when `seen` turns had ended: if it does
+    /// not end within [`Timings::interrupt_grace`], the process is stopped so the engine
+    /// can resume it. A turn that starts after it is not watched.
+    fn watch_interrupt(&self, seen: u64) {
         let process = Arc::clone(&self.process);
         let parser = Arc::clone(&self.parser);
-        let mut busy = self.busy.clone();
+        let mut turns = self.turns.clone();
+        let mut exit = self.exit.clone();
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + INTERRUPT_GRACE;
-            loop {
-                if !*busy.borrow() {
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                if tokio::time::timeout(remaining, busy.changed())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            if !*busy.borrow()
+            let grace = process.timings.interrupt_grace;
+            if wait_for_turn_end(&parser, &mut turns, &mut exit, seen, grace).await
                 || process.reaped.load(Ordering::SeqCst)
                 || process.abandoned.load(Ordering::SeqCst)
             {
                 return;
             }
             send_signal(&process, Signal::SIGTERM, Some(&parser));
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(process.timings.stop_step).await;
             if !process.reaped.load(Ordering::SeqCst) {
                 send_signal(&process, Signal::SIGKILL, Some(&parser));
             }
@@ -1248,22 +1353,27 @@ impl ClaudeSession {
 
     /// Ends the session.
     async fn stop(mut self: Box<Self>, how: Shutdown) -> DriverResult<ExitInfo> {
+        let step = self.process.timings.stop_step;
         match how {
             Shutdown::Kill => {
                 send_signal(&self.process, Signal::SIGKILL, Some(&self.parser));
-                let _ = self.wait_for_exit(Duration::from_secs(5)).await;
+                let _ = self.wait_for_exit(step).await;
             }
             Shutdown::Graceful => {
-                if *self.busy.borrow() {
+                let (busy, seen) = self.busy_and_turns();
+                if busy {
                     let _ = self.request("interrupt", json!({}), false).await;
-                    self.wait_for_idle(Duration::from_secs(5)).await;
+                    let mut turns = self.turns.clone();
+                    let mut exit = self.exit.clone();
+                    let _ =
+                        wait_for_turn_end(&self.parser, &mut turns, &mut exit, seen, step).await;
                 }
                 let _ = self.writer.send(WriterMsg::Close).await;
-                if self.wait_for_exit(Duration::from_secs(5)).await.is_none() {
+                if self.wait_for_exit(step).await.is_none() {
                     send_signal(&self.process, Signal::SIGTERM, Some(&self.parser));
-                    if self.wait_for_exit(Duration::from_secs(5)).await.is_none() {
+                    if self.wait_for_exit(step).await.is_none() {
                         send_signal(&self.process, Signal::SIGKILL, Some(&self.parser));
-                        let _ = self.wait_for_exit(Duration::from_secs(5)).await;
+                        let _ = self.wait_for_exit(step).await;
                     }
                 }
             }
@@ -1272,9 +1382,6 @@ impl ClaudeSession {
         Ok(exit.unwrap_or_default())
     }
 }
-
-/// How long an interrupted turn may take to end before the process is stopped.
-const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
 impl SessionControl for ClaudeSession {
     fn send(&mut self, input: TurnInput) -> BoxFuture<'_, DriverResult<()>> {
@@ -1337,12 +1444,15 @@ impl SessionControl for ClaudeSession {
 
     fn interrupt(&mut self) -> BoxFuture<'_, DriverResult<()>> {
         Box::pin(async move {
-            if !*self.busy.borrow() {
+            // The parser knows of inputs sent before the agent printed anything about
+            // them, so an interrupt right after `send` is not lost.
+            let (busy, seen) = self.busy_and_turns();
+            if !busy {
                 // Nothing to stop between turns.
                 return Ok(());
             }
             self.request("interrupt", json!({}), false).await?;
-            self.watch_interrupt();
+            self.watch_interrupt(seen);
             Ok(())
         })
     }
@@ -2012,10 +2122,82 @@ while read -r line; do :; done
     }
 
     #[tokio::test]
-    async fn probe_reports_a_missing_binary() {
+    async fn probe_reports_a_missing_binary_as_a_successful_probe() {
         let dir = tempfile::tempdir().unwrap();
         let env = probe_env(&dir.path().join("missing"), dir.path(), None);
+        let probe = ClaudeDriver::new().probe(&env).await.unwrap();
+        assert!(!probe.installed);
+        assert_eq!(probe.path, None);
+        assert_eq!(probe.version, None);
+        assert_eq!(probe.support, VersionSupport::TooOld);
+        assert!(probe.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_reports_a_too_old_agent_as_a_successful_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(dir.path(), "echo '2.1.300 (Claude Code)'\n");
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        let probe = ClaudeDriver::new().probe(&env).await.unwrap();
+        assert!(probe.installed);
+        assert_eq!(probe.version, Some(AgentVersion::new(2, 1, 300)));
+        assert_eq!(probe.support, VersionSupport::TooOld);
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_a_version_command_that_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            "echo '2.1.345 (Claude Code)'\necho 'broken install' >&2\nexit 3\n",
+        );
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
         match ClaudeDriver::new().probe(&env).await {
+            Err(DriverError::Protocol(message)) => {
+                assert!(message.contains("broken install"), "{message}");
+            }
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_reads_at_most_4_kib_of_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // The version comes after 5000 spaces: past the cap, so it is never read.
+        let scenario = fake(
+            dir.path(),
+            "head -c 5000 /dev/zero | tr '\\0' ' '\necho '2.1.345 (Claude Code)'\n",
+        );
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        match ClaudeDriver::new().probe(&env).await {
+            Err(DriverError::Protocol(_)) => {}
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_at_most_4_kib_of_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            "head -c 10000 /dev/zero | tr '\\0' 'e' >&2\nexit 1\n",
+        );
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        match ClaudeDriver::new().probe(&env).await {
+            Err(DriverError::Protocol(message)) => {
+                let kept = message.matches("eeee").count() * 4;
+                assert!(kept > 4000 && kept <= 4096, "{kept} bytes of stderr kept");
+            }
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn start_reports_a_missing_binary_as_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut start = spec(&dir.path().join("unused"), dir.path());
+        start.env.binary = dir.path().join("missing");
+        match ClaudeDriver::new().start(start).await {
             Err(DriverError::Unavailable(Unavailable::NotInstalled)) => {}
             other => panic!("expected NotInstalled, got {other:?}"),
         }
@@ -2168,17 +2350,21 @@ while read -r line; do :; done
             &format!(
                 r#"printf '%s\n' "$@" > '{}'
 echo 'not json'
+echo 'the tail of stderr' >&2
 exit 1
 "#,
                 argv.display()
             ),
         );
-        assert!(
-            ClaudeDriver::new()
-                .start(with_mcp(spec(&scenario, dir.path())))
-                .await
-                .is_err()
-        );
+        match ClaudeDriver::new()
+            .start(with_mcp(spec(&scenario, dir.path())))
+            .await
+        {
+            Err(DriverError::Protocol(message)) => {
+                assert!(message.contains("the tail of stderr"), "{message}");
+            }
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
         assert!(!mcp_path(&argv).exists(), "the file is removed on error");
     }
 
@@ -2377,23 +2563,33 @@ while :; do sleep 1; done
         );
     }
 
+    /// A session with no process behind it, writing to `writer`.
+    fn test_session(
+        writer: mpsc::Sender<WriterMsg>,
+        parser: Arc<Mutex<StreamParser>>,
+    ) -> ClaudeSession {
+        let (exit_tx, exit) = watch::channel(None);
+        // A process that already ended: nothing is signalled when the session drops.
+        exit_tx.send_replace(Some(ExitInfo::default()));
+        let (_turns_tx, turns) = watch::channel(0);
+        ClaudeSession {
+            writer,
+            parser,
+            pending: Arc::default(),
+            exit,
+            turns,
+            process: ProcessState::new(None, FAST),
+            _mcp_dir: None,
+            next_request: 0,
+        }
+    }
+
     #[tokio::test]
     async fn a_dropped_write_records_nothing() {
         let (writer, mut lines) = mpsc::channel(1);
         writer.send(WriterMsg::Close).await.unwrap();
         let parser = Arc::new(Mutex::new(StreamParser::new(None)));
-        let (_exit_tx, exit) = watch::channel(None);
-        let (_busy_tx, busy) = watch::channel(false);
-        let session = ClaudeSession {
-            writer,
-            parser: Arc::clone(&parser),
-            pending: Arc::default(),
-            exit,
-            busy,
-            process: ProcessState::new(None),
-            _mcp_dir: None,
-            next_request: 0,
-        };
+        let session = test_session(writer, Arc::clone(&parser));
         let line = json!({"type": "user", "uuid": Uuid::from_u128(9).to_string()});
         let mut write = Box::pin(session.write_recorded(&line));
         assert!(
@@ -2413,6 +2609,536 @@ while :; do sleep 1; done
             "{events:?}"
         );
         drop(session);
+    }
+
+    /// Short waits, so the watchdog and the stopping steps can be tested quickly.
+    const FAST: Timings = Timings {
+        interrupt_grace: Duration::from_secs(1),
+        stop_step: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
+    };
+
+    #[test]
+    fn the_standard_waits_are_the_architectures() {
+        assert_eq!(Timings::STANDARD.interrupt_grace, Duration::from_secs(10));
+        assert_eq!(Timings::STANDARD.stop_step, Duration::from_secs(5));
+        assert_eq!(Timings::STANDARD.answer, Duration::from_secs(10));
+    }
+
+    fn input_n(n: u128, text: &str) -> TurnInput {
+        TurnInput {
+            id: InputId::from_uuid(Uuid::from_u128(n)),
+            parts: vec![MessagePart::Text {
+                text: text.to_owned(),
+            }],
+        }
+    }
+
+    /// Collects events up to and including `SessionEnded`.
+    async fn until_session_end(events: &mut mpsc::Receiver<DriverEvent>) -> Vec<DriverEvent> {
+        let mut seen = Vec::new();
+        loop {
+            let event = next_event(events).await;
+            let ended = matches!(event, DriverEvent::SessionEnded { .. });
+            seen.push(event);
+            if ended {
+                return seen;
+            }
+        }
+    }
+
+    /// The exit `SessionEnded` reported.
+    fn session_exit(events: &[DriverEvent]) -> ExitInfo {
+        events
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::SessionEnded { exit } => Some(*exit),
+                _ => None,
+            })
+            .expect("a SessionEnded event")
+    }
+
+    fn turn_ends(events: &[DriverEvent]) -> Vec<TurnEnd> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::TurnEnded { reason, .. } => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const INIT_LINE: &str = r#"{"type":"system","subtype":"init","session_id":"11111111-1111-4111-8111-111111111111","model":"claude-haiku-5-5","permissionMode":"default"}"#;
+    const TEXT_LINE: &str = r#"{"type":"stream_event","api_message_id":"msg_1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}}"#;
+    const ABORTED_LINE: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","num_turns":1,"usage":{},"model_usage_since_last_result":{},"duration_ms":5}"#;
+    const SUCCESS_LINE: &str = r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{},"model_usage_since_last_result":{},"duration_ms":5}"#;
+
+    #[tokio::test]
+    async fn interrupt_right_after_send_reaches_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+read -r second
+read -r third
+printf '%s\n' "$third" > '{}'
+case "$third" in *'"subtype":"interrupt"'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{ABORTED_LINE}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+                log.display()
+            ),
+        );
+        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        session.control.send(input("go")).await.unwrap();
+        session.control.interrupt().await.unwrap();
+        let written = read_when_written(&log).await;
+        assert!(written.contains(r#""subtype":"interrupt""#), "{written}");
+        let events = until_turn_end(&mut session).await;
+        assert_eq!(
+            turn_ends(&events),
+            vec![TurnEnd::Interrupted(InterruptCause::User)],
+            "{events:?}"
+        );
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_interrupt_watchdog_spares_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+read -r second
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{TEXT_LINE}'
+read -r third
+case "$third" in *'"type":"user"'*) ;; *) exit 4 ;; esac
+read -r fourth
+case "$fourth" in *'"subtype":"interrupt"'*) ;; *) exit 5 ;; esac
+printf '%s\n' '{ABORTED_LINE}'
+printf '%s\n' '{INIT_LINE}'
+sleep 2.5
+printf '%s\n' '{SUCCESS_LINE}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+            ),
+        );
+        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        session.control.send(input_n(1, "first")).await.unwrap();
+        loop {
+            if let DriverEvent::TextDelta { .. } = next(&mut session).await {
+                break;
+            }
+        }
+        session.control.send(input_n(2, "second")).await.unwrap();
+        session.control.interrupt().await.unwrap();
+        let mut events = until_turn_end(&mut session).await;
+        events.extend(until_turn_end(&mut session).await);
+        assert_eq!(
+            turn_ends(&events),
+            vec![
+                TurnEnd::Interrupted(InterruptCause::User),
+                TurnEnd::Completed
+            ],
+            "{events:?}"
+        );
+        let exit = session.control.shutdown(Shutdown::Graceful).await.unwrap();
+        assert_eq!(
+            exit,
+            ExitInfo {
+                code: Some(0),
+                signal: None
+            }
+        );
+    }
+
+    /// A scenario that streams a turn, takes the interrupt and then never ends the turn.
+    fn stuck_after_interrupt(dir: &Path, ignore_term: bool) -> PathBuf {
+        let trap = if ignore_term { "trap '' TERM\n" } else { "" };
+        fake(
+            dir,
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+read -r second
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{TEXT_LINE}'
+read -r third
+case "$third" in *'"subtype":"interrupt"'*) ;; *) exit 4 ;; esac
+{trap}while :; do sleep 1; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+            ),
+        )
+    }
+
+    /// Interrupts a turn of `scenario` and returns every event to the session's end.
+    async fn interrupt_and_collect(scenario: &Path, dir: &Path) -> Vec<DriverEvent> {
+        let session = start(spec(scenario, dir), FAST).await.unwrap();
+        let Session {
+            mut control,
+            mut events,
+            ..
+        } = session;
+        control.send(input("go")).await.unwrap();
+        loop {
+            if let DriverEvent::TextDelta { .. } = next_event(&mut events).await {
+                break;
+            }
+        }
+        control.interrupt().await.unwrap();
+        let seen = until_session_end(&mut events).await;
+        drop(control);
+        seen
+    }
+
+    #[tokio::test]
+    async fn the_interrupt_watchdog_stops_a_turn_that_does_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = stuck_after_interrupt(dir.path(), false);
+        let events = interrupt_and_collect(&scenario, dir.path()).await;
+        assert_eq!(turn_ends(&events), vec![TurnEnd::Failed], "{events:?}");
+        assert_eq!(session_exit(&events).signal, Some(15), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn the_interrupt_watchdog_kills_an_agent_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = stuck_after_interrupt(dir.path(), true);
+        let events = interrupt_and_collect(&scenario, dir.path()).await;
+        assert_eq!(turn_ends(&events), vec![TurnEnd::Failed], "{events:?}");
+        assert_eq!(session_exit(&events).signal, Some(9), "{events:?}");
+    }
+
+    /// An agent that answers the handshake, then ignores `SIGTERM` and its closed stdin.
+    fn deaf_agent(dir: &Path) -> PathBuf {
+        fake(
+            dir,
+            &format!(
+                r#"trap '' TERM
+read -r first
+printf '%s\n' '{}'
+while :; do sleep 1; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_kills_an_agent_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = deaf_agent(dir.path());
+        let Session {
+            control,
+            mut events,
+            ..
+        } = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        drop(control);
+        let seen = until_session_end(&mut events).await;
+        assert_eq!(session_exit(&seen).signal, Some(9), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_graceful_shutdown_kills_an_agent_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = deaf_agent(dir.path());
+        let session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let exit = session.control.shutdown(Shutdown::Graceful).await.unwrap();
+        assert_eq!(exit.signal, Some(9), "{exit:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_interrupt_records_nothing() {
+        let (writer, mut lines) = mpsc::channel(1);
+        // The channel is full, so the interrupt waits for room and can be dropped there.
+        writer.send(WriterMsg::Close).await.unwrap();
+        let parser = Arc::new(Mutex::new(StreamParser::new(None)));
+        lock(&parser).sent(&json!({
+            "type": "user",
+            "uuid": Uuid::from_u128(9).to_string(),
+            "message": {"role": "user", "content": "go"}
+        }));
+        let started = lock(&parser).received_value(&json!({
+            "type": "system", "subtype": "init", "session_id": "s"
+        }));
+        assert!(
+            started
+                .iter()
+                .any(|event| matches!(event, DriverEvent::TurnStarted { .. })),
+            "{started:?}"
+        );
+        let mut session = test_session(writer, Arc::clone(&parser));
+        {
+            let mut call = session.interrupt();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut call)
+                    .await
+                    .is_err(),
+                "the interrupt waits for room"
+            );
+        }
+        assert!(matches!(lines.recv().await, Some(WriterMsg::Close)));
+        assert!(lines.try_recv().is_err(), "nothing was written");
+        let ended = lock(&parser).received_value(&json!({
+            "type": "result", "subtype": "error_during_execution", "is_error": true,
+            "terminal_reason": "aborted_streaming"
+        }));
+        assert_eq!(
+            turn_ends(&ended),
+            vec![TurnEnd::Interrupted(InterruptCause::Agent)],
+            "{ended:?}"
+        );
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_gets_no_answer_is_forgotten() {
+        let (writer, mut lines) = mpsc::channel(4);
+        let parser = Arc::new(Mutex::new(StreamParser::new(None)));
+        let mut session = test_session(writer, Arc::clone(&parser));
+        let reply = session.query(SessionQuery::Settings).await;
+        assert!(matches!(reply, Err(DriverError::Protocol(_))), "{reply:?}");
+        assert!(matches!(lines.try_recv(), Ok(WriterMsg::Line(_))));
+        assert_eq!(lock(&parser).awaited_answers(), 0);
+        assert!(lock(&session.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_plan_mode_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r##"read -r first
+printf '%s\n' '{}'
+read -r second
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{{"type":"assistant","message":{{"id":"msg_1","model":"claude-haiku-5-5","content":[{{"type":"tool_use","id":"toolu_1","name":"ExitPlanMode","input":{{"plan":"# Plan"}}}}],"usage":{{"input_tokens":2}}}}}}'
+printf '%s\n' '{{"type":"control_request","request_id":"plan-1","request":{{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"toolu_1","input":{{"plan":"# Plan"}}}}}}'
+read -r answer
+read -r mode
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"error","request_id":"simmr-2","error":"mode not allowed here"}}}}'
+while read -r line; do :; done
+"##,
+                initialize_response(FIRST_REQUEST_ID),
+            ),
+        );
+        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        session.control.send(input("plan it")).await.unwrap();
+        let req = loop {
+            if let DriverEvent::PlanReady { req, .. } = next(&mut session).await {
+                break req;
+            }
+        };
+        let answer = session
+            .control
+            .respond(
+                req,
+                AgentReply::Plan {
+                    approve: true,
+                    then_mode: Some(PermissionMode::AcceptEdits),
+                    note: None,
+                },
+            )
+            .await;
+        match answer {
+            Err(DriverError::Refused(message)) => assert_eq!(message, "mode not allowed here"),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        session.control.shutdown(Shutdown::Kill).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_cli_requests_are_refused_on_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+printf '%s\n' '{{"type":"control_request","request_id":"cli-7","request":{{"subtype":"hook_callback","callback_id":"x"}}}}'
+read -r reply
+printf '%s\n' "$reply" > '{}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+                log.display()
+            ),
+        );
+        let session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let reply: Value = serde_json::from_str(read_when_written(&log).await.trim()).unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": "cli-7",
+                    "error": "Unsupported control request subtype: hook_callback"
+                }
+            })
+        );
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_signal_reaches_a_group_after_its_leader_was_reaped() {
+        use std::os::unix::process::CommandExt as _;
+        // A group the test owns stands in for one the system gave to another process.
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let process = ProcessState::new(Some(other.id()), FAST);
+        process.reaped.store(true, Ordering::SeqCst);
+        signal_group(&process, Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(alive, "the reaped group was signalled");
+    }
+
+    #[tokio::test]
+    async fn lines_are_capped_and_an_overlong_line_keeps_its_start() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"type\":\"ok\"}\n");
+        input.extend_from_slice(b"{\"type\":\"user\",\"pad\":\"");
+        input.extend(std::iter::repeat_n(b'a', 600));
+        input.extend_from_slice(b"\"}\nlast");
+        let mut reader = BufReader::with_capacity(16, input.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, 100).await.unwrap(),
+            Line::Read
+        );
+        assert_eq!(line, b"{\"type\":\"ok\"}");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, 100).await.unwrap(),
+            Line::Overlong
+        );
+        assert_eq!(line.len(), OVERLONG_PREFIX);
+        assert_eq!(line_type(&line), Some("user"));
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, 100).await.unwrap(),
+            Line::Read
+        );
+        assert_eq!(line, b"last");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, 100).await.unwrap(),
+            Line::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn the_line_cap_is_16_mib() {
+        let mut input = vec![b'a'; LINE_CAP];
+        input.push(b'\n');
+        input.extend(std::iter::repeat_n(b'b', LINE_CAP + 1));
+        input.push(b'\n');
+        let mut reader = BufReader::new(input.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, LINE_CAP)
+                .await
+                .unwrap(),
+            Line::Read
+        );
+        assert_eq!(line.len(), 16 * 1024 * 1024);
+        assert_eq!(
+            read_capped_line(&mut reader, &mut line, LINE_CAP)
+                .await
+                .unwrap(),
+            Line::Overlong
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overlong_tool_result_is_noticed_and_its_call_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+read -r second
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{{"type":"assistant","message":{{"id":"msg_1","model":"claude-haiku-5-5","content":[{{"type":"tool_use","id":"toolu_1","name":"Bash","input":{{"command":"cat big"}}}}]}}}}'
+printf '%s' '{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":"'
+head -c {} /dev/zero | tr '\\0' 'a'
+printf '%s\n' '"}}]}}}}'
+printf '%s\n' '{SUCCESS_LINE}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+                LINE_CAP
+            ),
+        );
+        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        session.control.send(input("go")).await.unwrap();
+        let events = until_turn_end(&mut session).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::Notice { text, .. } if text.contains("`user` line")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::ToolCallFinished {
+                    outcome: simmr_proto::ToolOutcome::Error,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert_eq!(turn_ends(&events), vec![TurnEnd::Completed]);
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_in_a_line_is_replaced_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"read -r first
+printf '%s\n' '{}'
+read -r second
+printf '%s\n' '{INIT_LINE}'
+printf '{{"type":"stream_event","api_message_id":"msg_1","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"a\377b"}}}}}}\n'
+printf '%s\n' '{SUCCESS_LINE}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID),
+            ),
+        );
+        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        session.control.send(input("go")).await.unwrap();
+        let events = until_turn_end(&mut session).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::TextDelta { text, .. } if text == "a\u{FFFD}b"
+            )),
+            "{events:?}"
+        );
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
     }
 
     #[test]

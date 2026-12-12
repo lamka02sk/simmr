@@ -15,7 +15,10 @@
 //! - A `user` line Simmr sends is an input; its `uuid` is the [`InputId`](simmr_driver::InputId).
 //! - A turn starts at the first `system/init`, or `system/status` with `status:
 //!   "compacting"`, after inputs were sent while no turn ran: `TurnStarted` lists those
-//!   inputs in send order.
+//!   inputs in send order. An interrupt Simmr sent after those inputs but before the turn
+//!   started counts as sent in that turn.
+//! - [`StreamParser::busy`] is true while a turn runs or inputs wait for one;
+//!   [`StreamParser::turns_ended`] counts the turns that have ended.
 //! - An input sent during a turn joins it when Claude Code confirms it: an `isReplay`
 //!   echo of its `uuid`, or its `uuid` in `system/status.user_message_uuids`. Then
 //!   `InputFolded`, and the input is listed in that turn's `TurnEnded`. An input never
@@ -83,7 +86,8 @@
 //!   `is_error` results `Denied` if `permission_decision.decision` is `reject` or Simmr
 //!   denied the request, `StoppedDuringRun` if Simmr had sent an interrupt or a signal in
 //!   this turn (a Bash call killed by `SIGTERM` reports `Exit code 137`), else `Error`;
-//!   else `Ok`.
+//!   else `Ok`. A result for a call that never started, or a second result for a call,
+//!   emits nothing.
 //! - `tool_progress` → `ToolCallProgress` for `parent_tool_use_id` (the line's own
 //!   `tool_use_id` is a heartbeat id), `elapsed_ms` from `elapsed_time_seconds`.
 //! - `system/permission_denied` → `PermissionAutoDenied` with `tool_name` and `message`.
@@ -97,6 +101,9 @@
 //! - Simmr's `control_response` closes the request. `control_cancel_request` for an open
 //!   request → `RequestCancelled`. Other requests from the CLI are answered by the driver
 //!   and emit nothing.
+//! - Of Simmr's own control requests, only `set_model`, `set_permission_mode` and
+//!   `get_settings` are remembered until their answer, which the driver forgets when it
+//!   stops waiting ([`StreamParser::forget_request`]) and the exit drops.
 //!
 //! # Numbers and turn end
 //!
@@ -106,15 +113,21 @@
 //! - `system/status` `compacting` → `Compacting`; `system/compact_boundary` → `Compacted`
 //!   from `compact_metadata`.
 //! - At `result`, in this order:
-//!   1. `ContextUpdated`, if the turn saw usage: input + cache read + cache creation of
+//!   1. What the turn left open: `RequestCancelled` for requests still open, then
+//!      `ToolCallFinished` with empty output for started calls without a result,
+//!      `StoppedBeforeRun` if their request was withdrawn, `StoppedDuringRun` if Simmr
+//!      interrupted or signalled the turn, else `Error` (their result was lost, for
+//!      example in a line too long to read).
+//!   2. `ContextUpdated`, if the turn saw usage: input + cache read + cache creation of
 //!      the turn's last `message_start` (or `assistant`) usage, with the window of that
 //!      message's model from `modelUsage[model].contextWindow`. Only when it differs
 //!      from the last one emitted.
-//!   2. `Error` `Other` with the result text, when the turn failed without an `Error`
+//!   3. `Error` `Other` with the result text, when the turn failed without an `Error`
 //!      already.
-//!   3. `TurnEnded`: usage from `usage` (reasoning 0: Claude Code counts it in output);
+//!   4. `TurnEnded`: usage from `usage` (reasoning 0: Claude Code counts it in output);
 //!      cost from `model_usage_since_last_result`, the sum of `costUSD` rounded to whole
-//!      micro-dollars, at `ListPrice` when every entry's `costBasis` is `list`;
+//!      micro-dollars, at `ListPrice` when every entry's `costBasis` is `list`, and
+//!      `TurnCost::None` when the field is missing;
 //!      `duration_ms`. Reason: `Completed` when `is_error` is false, `Compaction` if
 //!      also `num_turns` is 0 and the turn compacted; `Interrupted(User)` when
 //!      `terminal_reason` starts with `aborted_` and Simmr sent an interrupt in the turn,
@@ -185,6 +198,11 @@ pub struct StreamParser {
     last_context: Option<ContextUse>,
     /// Whether the process has ended.
     ended: bool,
+    /// How many turns have ended, so a waiter can tell one turn's end from the next.
+    turns_ended: u64,
+    /// Simmr sent an interrupt after inputs that no turn had started for yet: the turn
+    /// they start counts as interrupted by the user.
+    interrupt_queued: bool,
 }
 
 /// The state of one turn.
@@ -283,7 +301,23 @@ impl StreamParser {
             open_thinking: None,
             last_context: None,
             ended: false,
+            turns_ended: 0,
+            interrupt_queued: false,
         }
+    }
+
+    /// How many turns have ended so far. It only grows, so a waiter that read it when it
+    /// interrupted knows the turn ended once it is larger, even if another turn has
+    /// started since.
+    #[must_use]
+    pub const fn turns_ended(&self) -> u64 {
+        self.turns_ended
+    }
+
+    /// Forgets a control request Simmr sent that will get no answer any more, such as
+    /// one the driver stopped waiting for.
+    pub fn forget_request(&mut self, request_id: &str) {
+        self.our_requests.remove(request_id);
     }
 
     /// The session id the parser expects.
@@ -317,6 +351,12 @@ impl StreamParser {
         self.turn.is_some() || !self.pending.is_empty()
     }
 
+    /// How many of Simmr's control requests still wait for an answer the parser reads.
+    #[cfg(test)]
+    pub(crate) fn awaited_answers(&self) -> usize {
+        self.our_requests.len()
+    }
+
     /// Records a line Simmr wrote to the agent's stdin.
     pub fn sent(&mut self, line: &Value) {
         match line.get("type").and_then(Value::as_str) {
@@ -342,13 +382,19 @@ impl StreamParser {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                if subtype == "interrupt"
-                    && let Some(turn) = &mut self.turn
-                {
-                    turn.interrupt_sent = true;
+                if subtype == "interrupt" {
+                    if let Some(turn) = &mut self.turn {
+                        turn.interrupt_sent = true;
+                    } else if !self.pending.is_empty() {
+                        self.interrupt_queued = true;
+                    }
                 }
-                self.our_requests
-                    .insert(request_id.to_owned(), OurRequest { subtype });
+                // Only answers that change what the parser reports are kept for; any
+                // other answer is dropped when it arrives.
+                if ANSWERS_READ.contains(&subtype.as_str()) {
+                    self.our_requests
+                        .insert(request_id.to_owned(), OurRequest { subtype });
+                }
             }
             Some("control_response") => {
                 let Some(response) = line.get("response") else {
@@ -427,34 +473,7 @@ impl StreamParser {
     pub fn exited(&mut self, exit: ExitInfo, stderr_tail: &str) -> Vec<DriverEvent> {
         let mut out = Vec::new();
         if let Some(turn) = self.turn.take() {
-            for request in std::mem::take(&mut self.open_requests) {
-                if let Some(tool) = self.tools.get_mut(&request.tool_use_id) {
-                    tool.withdrawn = true;
-                }
-                out.push(DriverEvent::RequestCancelled { req: request.id });
-            }
-            for tool_id in &self.tool_order {
-                let Some(tool) = self.tools.get_mut(tool_id) else {
-                    continue;
-                };
-                if !tool.started || tool.finished {
-                    continue;
-                }
-                tool.finished = true;
-                let outcome = if tool.withdrawn {
-                    ToolOutcome::StoppedBeforeRun
-                } else {
-                    ToolOutcome::StoppedDuringRun
-                };
-                out.push(DriverEvent::ToolCallFinished {
-                    item: ItemKey::Tool(tool_id.clone()),
-                    outcome,
-                    output: ToolResult {
-                        text: String::new(),
-                        structured: None,
-                    },
-                });
-            }
+            self.close_open(true, &mut out);
             out.push(DriverEvent::Error(AgentError::ProcessExited {
                 exit,
                 stderr_tail: stderr_tail.to_owned(),
@@ -466,11 +485,52 @@ impl StreamParser {
                 cost: TurnCost::Lost,
                 duration_ms: 0,
             });
+            self.turns_ended = self.turns_ended.saturating_add(1);
             self.pending = std::mem::take(&mut self.unconfirmed);
         }
+        self.our_requests.clear();
         out.push(DriverEvent::SessionEnded { exit });
         self.ended = true;
         out
+    }
+
+    /// Closes what a turn that is ending left open: `RequestCancelled` for requests still
+    /// open, then `ToolCallFinished` with empty output for started calls whose result
+    /// never arrived. Such a call is `StoppedBeforeRun` if its request was withdrawn,
+    /// `StoppedDuringRun` if `stopped` (the process ended, or Simmr interrupted or
+    /// signalled it), else `Error`: its result was lost, for example in a line the driver
+    /// had to skip.
+    fn close_open(&mut self, stopped: bool, out: &mut Vec<DriverEvent>) {
+        for request in std::mem::take(&mut self.open_requests) {
+            if let Some(tool) = self.tools.get_mut(&request.tool_use_id) {
+                tool.withdrawn = true;
+            }
+            out.push(DriverEvent::RequestCancelled { req: request.id });
+        }
+        for tool_id in &self.tool_order {
+            let Some(tool) = self.tools.get_mut(tool_id) else {
+                continue;
+            };
+            if !tool.started || tool.finished {
+                continue;
+            }
+            tool.finished = true;
+            let outcome = if tool.withdrawn {
+                ToolOutcome::StoppedBeforeRun
+            } else if stopped {
+                ToolOutcome::StoppedDuringRun
+            } else {
+                ToolOutcome::Error
+            };
+            out.push(DriverEvent::ToolCallFinished {
+                item: ItemKey::Tool(tool_id.clone()),
+                outcome,
+                output: ToolResult {
+                    text: String::new(),
+                    structured: None,
+                },
+            });
+        }
     }
 
     /// Starts a turn from the inputs waiting for one, if any.
@@ -481,6 +541,7 @@ impl StreamParser {
         let inputs = std::mem::take(&mut self.pending);
         self.turn = Some(Turn {
             inputs: inputs.clone(),
+            interrupt_sent: std::mem::take(&mut self.interrupt_queued),
             ..Turn::default()
         });
         out.push(DriverEvent::TurnStarted { inputs });
@@ -883,7 +944,12 @@ impl StreamParser {
             }
         };
         {
-            let tool = self.tools.entry(tool_id.to_owned()).or_default();
+            // A result for a call that never started, or a second result for one, is
+            // not reported: the engine has no item for the first, and closed the second.
+            // Only a started call has an entry: `ensure_started` creates them.
+            let Some(tool) = self.tools.get_mut(tool_id) else {
+                return;
+            };
             if tool.finished {
                 return;
             }
@@ -993,6 +1059,7 @@ impl StreamParser {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        self.close_open(turn.interrupt_sent || turn.signal_sent, out);
         if let Some(last) = &turn.last_usage {
             let used = last
                 .input
@@ -1060,12 +1127,12 @@ impl StreamParser {
             cost: cost_of(line.get("model_usage_since_last_result")),
             duration_ms: line.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
         });
+        self.turns_ended = self.turns_ended.saturating_add(1);
         // Everything keyed by the turn is done now; keeping it would grow without limit
         // over a long session.
         self.tools.clear();
         self.tool_order.clear();
         self.blocks.clear();
-        self.open_requests.clear();
         self.open_thinking = None;
         self.pending = std::mem::take(&mut self.unconfirmed);
     }
@@ -1281,6 +1348,9 @@ impl StreamParser {
         }
     }
 }
+
+/// The control requests whose answers the parser reads: they report settings in effect.
+const ANSWERS_READ: &[&str] = &["set_model", "set_permission_mode", "get_settings"];
 
 /// Reads an input id from the text of a UUID.
 fn input_id(text: &str) -> Option<InputId> {
@@ -1629,38 +1699,361 @@ mod tests {
             .collect()
     }
 
-    /// The agent's lines of one recorded session, as text.
-    fn fixture_recv_lines(name: &str) -> Vec<String> {
-        read_fixture(name)
-            .into_iter()
-            .filter(|entry| entry["dir"] == "recv")
-            .filter_map(|entry| serde_json::to_string(&entry["line"]).ok())
+    fn init() -> Value {
+        serde_json::json!({"type": "system", "subtype": "init", "session_id": "s"})
+    }
+
+    fn user(n: u128) -> Value {
+        serde_json::json!({
+            "type": "user",
+            "uuid": uuid_text(n),
+            "message": {"role": "user", "content": "go"}
+        })
+    }
+
+    fn uuid_text(n: u128) -> String {
+        format!("00000000-0000-0000-0000-{n:012x}")
+    }
+
+    fn tool_use(id: &str) -> Value {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"id": "msg_1", "content": [
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "true"}}
+            ]}
+        })
+    }
+
+    fn tool_result(id: &str) -> Value {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}
+        })
+    }
+
+    fn ask(request_id: &str, tool_id: &str) -> Value {
+        serde_json::json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": tool_id,
+                "input": {"command": "true"}
+            }
+        })
+    }
+
+    fn result(is_error: bool, terminal: &str) -> Value {
+        serde_json::json!({
+            "type": "result",
+            "subtype": if is_error { "error_during_execution" } else { "success" },
+            "is_error": is_error,
+            "terminal_reason": terminal,
+            "usage": {},
+            "model_usage_since_last_result": {}
+        })
+    }
+
+    /// A parser with a turn running for input 1.
+    fn running() -> StreamParser {
+        let mut parser = StreamParser::new(None);
+        parser.sent(&user(1));
+        parser.received_value(&init());
+        assert!(parser.turn.is_some());
+        parser
+    }
+
+    fn finished(events: &[DriverEvent]) -> Vec<(ItemKey, ToolOutcome)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::ToolCallFinished { item, outcome, .. } => {
+                    Some((item.clone(), *outcome))
+                }
+                _ => None,
+            })
             .collect()
+    }
+
+    #[test]
+    fn a_result_for_a_call_that_never_started_is_not_reported() {
+        let mut parser = running();
+        let events = parser.received_value(&tool_result("toolu_unknown"));
+        assert!(finished(&events).is_empty(), "{events:?}");
+        assert!(parser.tools.is_empty(), "no state is created for it");
+    }
+
+    #[test]
+    fn a_second_result_for_a_call_is_not_reported() {
+        let mut parser = running();
+        parser.received_value(&tool_use("toolu_1"));
+        let first = parser.received_value(&tool_result("toolu_1"));
+        assert_eq!(
+            finished(&first),
+            vec![(ItemKey::Tool("toolu_1".to_owned()), ToolOutcome::Ok)]
+        );
+        let second = parser.received_value(&tool_result("toolu_1"));
+        assert!(finished(&second).is_empty(), "{second:?}");
+    }
+
+    #[test]
+    fn busy_counts_inputs_no_turn_has_started_for() {
+        let mut parser = StreamParser::new(None);
+        assert!(!parser.busy());
+        parser.sent(&user(1));
+        assert!(parser.busy(), "an input waits for its turn");
+        parser.received_value(&init());
+        assert!(parser.busy());
+        parser.received_value(&result(false, "completed"));
+        assert!(!parser.busy());
+    }
+
+    #[test]
+    fn an_interrupt_sent_before_the_turn_started_counts_for_it() {
+        let mut parser = StreamParser::new(None);
+        parser.sent(&user(1));
+        parser.sent(&serde_json::json!({
+            "type": "control_request", "request_id": "simmr-2",
+            "request": {"subtype": "interrupt"}
+        }));
+        parser.received_value(&init());
+        let events = parser.received_value(&result(true, "aborted_streaming"));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::TurnEnded {
+                    reason: TurnEnd::Interrupted(InterruptCause::User),
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn the_turn_count_grows_at_each_turn_end() {
+        let mut parser = running();
+        assert_eq!(parser.turns_ended(), 0);
+        // An input sent during the turn and never folded starts the next turn.
+        parser.sent(&user(2));
+        parser.received_value(&result(true, "aborted_streaming"));
+        assert_eq!(parser.turns_ended(), 1);
+        assert!(parser.busy(), "the queued input keeps the parser busy");
+        parser.received_value(&init());
+        assert_eq!(parser.turns_ended(), 1, "a new turn does not count");
+        parser.exited(ExitInfo::default(), "");
+        assert_eq!(parser.turns_ended(), 2, "a turn the exit ends counts");
+    }
+
+    #[test]
+    fn the_turns_state_is_dropped_at_its_end() {
+        let mut parser = running();
+        parser.received_value(&serde_json::json!({
+            "type": "stream_event", "api_message_id": "msg_1",
+            "event": {"type": "content_block_start", "index": 0,
+                      "content_block": {"type": "thinking", "thinking": ""}}
+        }));
+        parser.received_value(&tool_use("toolu_1"));
+        parser.received_value(&ask("ask-1", "toolu_1"));
+        assert!(!parser.tools.is_empty());
+        assert!(!parser.tool_order.is_empty());
+        assert!(!parser.blocks.is_empty());
+        assert!(!parser.open_requests.is_empty());
+        assert!(parser.open_thinking.is_some());
+        parser.received_value(&result(false, "completed"));
+        assert!(parser.tools.is_empty());
+        assert!(parser.tool_order.is_empty());
+        assert!(parser.blocks.is_empty());
+        assert!(parser.open_requests.is_empty());
+        assert!(parser.open_thinking.is_none());
+    }
+
+    #[test]
+    fn the_turns_end_withdraws_open_requests_and_closes_open_calls() {
+        let mut parser = running();
+        parser.received_value(&tool_use("toolu_1"));
+        parser.received_value(&ask("ask-1", "toolu_1"));
+        parser.received_value(&tool_use("toolu_2"));
+        let events = parser.received_value(&result(false, "completed"));
+        let cancelled: Vec<&AgentRequestId> = events
+            .iter()
+            .filter_map(|event| match event {
+                DriverEvent::RequestCancelled { req } => Some(req),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancelled, vec![&AgentRequestId::new("ask-1")], "{events:?}");
+        assert_eq!(
+            finished(&events),
+            vec![
+                (
+                    ItemKey::Tool("toolu_1".to_owned()),
+                    ToolOutcome::StoppedBeforeRun
+                ),
+                (ItemKey::Tool("toolu_2".to_owned()), ToolOutcome::Error),
+            ],
+            "a call whose result was lost is not left open"
+        );
+        assert!(
+            matches!(events.last(), Some(DriverEvent::TurnEnded { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_turns_open_calls_end_stopped() {
+        let mut parser = running();
+        parser.received_value(&tool_use("toolu_1"));
+        parser.sent(&serde_json::json!({
+            "type": "control_request", "request_id": "simmr-2",
+            "request": {"subtype": "interrupt"}
+        }));
+        let events = parser.received_value(&result(true, "aborted_tools"));
+        assert_eq!(
+            finished(&events),
+            vec![(
+                ItemKey::Tool("toolu_1".to_owned()),
+                ToolOutcome::StoppedDuringRun
+            )]
+        );
+    }
+
+    #[test]
+    fn only_answers_the_parser_reads_are_awaited() {
+        let mut parser = StreamParser::new(None);
+        for (id, subtype) in [
+            ("simmr-2", "interrupt"),
+            ("simmr-3", "get_context_usage"),
+            ("simmr-4", "set_model"),
+        ] {
+            parser.sent(&serde_json::json!({
+                "type": "control_request", "request_id": id,
+                "request": {"subtype": subtype}
+            }));
+        }
+        assert_eq!(parser.awaited_answers(), 1, "only set_model is awaited");
+        parser.forget_request("simmr-4");
+        assert_eq!(parser.awaited_answers(), 0);
+        parser.sent(&serde_json::json!({
+            "type": "control_request", "request_id": "simmr-5",
+            "request": {"subtype": "get_settings"}
+        }));
+        parser.exited(ExitInfo::default(), "");
+        assert_eq!(
+            parser.awaited_answers(),
+            0,
+            "the exit drops what is awaited"
+        );
+    }
+
+    #[test]
+    fn a_turn_without_reported_cost_has_no_cost() {
+        assert_eq!(cost_of(None), TurnCost::None);
+        assert_eq!(cost_of(Some(&Value::Null)), TurnCost::None);
+        let mut parser = running();
+        let events = parser.received_value(&serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false
+        }));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                DriverEvent::TurnEnded {
+                    cost: TurnCost::None,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
     }
 
     use proptest::prelude::*;
 
-    proptest! {
-        /// One parser sees shuffled, duplicated and truncated lines: it must never panic.
-        #[test]
-        fn shuffled_duplicated_and_truncated_lines_never_panic(
-            keys in proptest::collection::vec(any::<u64>(), 0..60),
-            cuts in proptest::collection::vec(0u8..3, 0..60),
-        ) {
-            let lines = fixture_recv_lines("ask_user_question.jsonl");
-            prop_assume!(!lines.is_empty());
-            let mut order: Vec<usize> = (0..keys.len().min(lines.len())).collect();
-            order.sort_by_key(|index| keys[*index]);
-            let mut parser = StreamParser::new(None);
-            for (n, index) in order.iter().enumerate() {
-                let line = &lines[*index % lines.len()];
-                let text = match cuts.get(n).copied().unwrap_or(0) {
-                    0 => line.clone(),
-                    1 => line.chars().take(line.chars().count() / 2).collect(),
-                    _ => format!("{line}{line}"),
-                };
-                let _ = parser.received(&text);
+    /// The recorded sessions the property test draws from.
+    const PROPERTY_FIXTURES: &[&str] = &[
+        "ask_user_question.jsonl",
+        "interrupt_tool.jsonl",
+        "multi_turn.jsonl",
+        "permission_cancelled_by_interrupt.jsonl",
+        "plain_turn.jsonl",
+    ];
+
+    /// One line of a recorded session for the property test: sent, received or the exit.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Sent(Value),
+        Received(String),
+        Exited,
+    }
+
+    fn steps(name: &str) -> Vec<Step> {
+        read_fixture(name)
+            .into_iter()
+            .filter_map(|entry| match entry["dir"].as_str() {
+                Some("send") => entry.get("line").cloned().map(Step::Sent),
+                Some("recv") => serde_json::to_string(&entry["line"])
+                    .ok()
+                    .map(Step::Received),
+                Some("meta") if entry["event"] == "exit" => Some(Step::Exited),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Feeds steps to one parser, then ends it; checks what must hold for any input.
+    fn feed(steps: &[Step]) -> Result<(), TestCaseError> {
+        let mut parser = StreamParser::new(None);
+        for step in steps {
+            match step {
+                Step::Sent(line) => parser.sent(line),
+                Step::Received(line) => {
+                    // Each step is one whole line: well-formed lines must parse.
+                    prop_assert!(parser.received(line).is_ok(), "{line}");
+                }
+                Step::Exited => {
+                    parser.exited(ExitInfo::default(), "");
+                }
             }
+        }
+        let last = parser.exited(ExitInfo::default(), "");
+        let ended = matches!(last.last(), Some(DriverEvent::SessionEnded { .. }));
+        prop_assert!(ended, "the exit ends with SessionEnded");
+        prop_assert!(parser.turn.is_none(), "the exit leaves no turn open");
+        Ok(())
+    }
+
+    proptest! {
+        /// One parser fed a recorded session in shuffled order, with lines repeated as
+        /// separate lines: it never panics, every line parses and the exit ends it.
+        #[test]
+        fn shuffled_and_duplicated_lines_never_panic(
+            (name, order) in prop::sample::select(PROPERTY_FIXTURES).prop_flat_map(|name| {
+                let count = steps(name).len();
+                (Just(name), Just((0..count).collect::<Vec<_>>()).prop_shuffle())
+            }),
+            repeats in proptest::collection::vec(0u8..3, 0..80),
+        ) {
+            let all = steps(name);
+            let mut fed = Vec::new();
+            for (n, index) in order.iter().enumerate() {
+                for _ in 0..=repeats.get(n).copied().unwrap_or(0) {
+                    fed.push(all[*index].clone());
+                }
+            }
+            feed(&fed)?;
+        }
+
+        /// One parser fed a recorded session cut short at any line, in order, as when the
+        /// process dies mid-stream.
+        #[test]
+        fn a_session_cut_short_at_any_line_never_panics(
+            (name, cut) in prop::sample::select(PROPERTY_FIXTURES).prop_flat_map(|name| {
+                let count = steps(name).len();
+                (Just(name), 0..=count)
+            }),
+        ) {
+            let all = steps(name);
+            feed(&all[..cut])?;
         }
     }
 }
