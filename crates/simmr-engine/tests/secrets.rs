@@ -156,7 +156,6 @@ fn start_failed() -> DriverError {
 /// a start that fails with it, a process that exits mid-turn with it, a resume that fails
 /// with it, and a provider error long enough to carry it past the 2 KiB cut.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn the_agent_s_stderr_never_reaches_the_journal_replies_or_the_logs() {
     let _ = logs();
     let crashes = Script::new()

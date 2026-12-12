@@ -73,7 +73,6 @@ fn paused_turn(text: &str) -> Script {
 /// Scenario: a message sent while a permission request is open joins the turn; the request
 /// stays open until answered.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_message_sent_while_a_permission_is_open() {
     let script = Script::new()
         .expect_send()
@@ -114,7 +113,6 @@ async fn a_message_sent_while_a_permission_is_open() {
 /// Scenario: two chats stream at the same time; each transcript gets only its own deltas,
 /// and every live delta is numbered one past the last and already in the live view.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn two_chats_at_once_keep_their_deltas_apart() {
     let h = Harness::start([paused_turn("alpha").build(), paused_turn("beta").build()]).await;
     let a = h.start_chat("First").await;
@@ -194,7 +192,6 @@ async fn a_duplicate_answer_sent_concurrently() {
 /// client that lost its connection retries. Both get the one reply; one chat is created
 /// and one session started.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_duplicate_command_id_in_flight_gets_the_same_reply() {
     let driver = SessionsDriver::planned([Plan::Slow(
         one_turn(("Hi", "!")).build(),
@@ -294,7 +291,6 @@ async fn an_interrupt_before_the_turn_starts() {
 /// Scenario: a tool's output over 16 KiB is cut at a character boundary, in the journal
 /// and in the live view while it streams.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn tool_output_over_16_kib_is_cut() {
     let big = "é".repeat(TOOL_OUTPUT_INLINE);
     let script = Script::new()
@@ -414,7 +410,6 @@ fn turn_then_exit() -> Script {
 /// Scenario: archiving while the session resumes is refused with a retry; once the resume
 /// is done, the archive goes through.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn archiving_while_the_session_starts_is_refused() {
     let resumed = Script::new()
         .expect_send()
@@ -499,7 +494,6 @@ async fn a_resume_the_agent_refuses_starts_a_fresh_session() {
 /// gone: the resume is refused, nothing starts and nothing is journaled.
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_chat_directory_replaced_by_a_link_is_refused() {
     let h = Harness::start([turn_then_exit().build()]).await;
     let chat = h.start_chat("Hello").await;
@@ -522,7 +516,6 @@ async fn a_chat_directory_replaced_by_a_link_is_refused() {
 /// Scenario: a session's actor panics. The engine handles it as the session's end with an
 /// unknown exit, and the chat goes on with the next message.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_session_s_actor_panics() {
     let stuck = Script::new()
         .expect_send()
@@ -563,7 +556,6 @@ async fn a_session_s_actor_panics() {
 /// Scenario: the driver's event channel closes without `SessionEnded`. The engine handles
 /// it as the session's end with an unknown exit and keeps the text it had.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn the_driver_s_event_channel_closes_without_session_ended() {
     let script = Script::new()
         .expect_send()
@@ -731,7 +723,6 @@ fn seed_open_item_of_a_lost_session(dir: &std::path::Path) -> simmr_proto::Needs
 /// Scenario: a command sent while the engine shuts down is refused; one sent after it
 /// stopped finds it stopped.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn commands_sent_during_a_shutdown_are_refused() {
     let script = Script::new()
         .expect_send()
@@ -778,7 +769,6 @@ async fn commands_sent_during_a_shutdown_are_refused() {
 /// the start is refused, nothing is journaled, and the session it was starting is
 /// stopped.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_start_pending_at_shutdown_is_refused_and_leaves_nothing() {
     let driver = SessionsDriver::planned([Plan::Slow(
         Script::new().build(),
@@ -802,7 +792,6 @@ async fn a_start_pending_at_shutdown_is_refused_and_leaves_nothing() {
 /// Scenario: text streamed in many small pieces reaches subscribers merged, at most one
 /// delta per item every 33 ms, and never after the commit that completes the item.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn streaming_text_is_coalesced_and_flushed_before_its_commit() {
     let pieces: Vec<String> = (0..200).map(|n| format!("{} ", n % 10)).collect();
     let chunks: Vec<&str> = pieces.iter().map(String::as_str).collect();
@@ -867,7 +856,6 @@ async fn streaming_text_is_coalesced_and_flushed_before_its_commit() {
 /// Scenario: titles are normalised: control and bidirectional characters go, whitespace
 /// collapses, and a rename is cut at 200 characters.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn titles_are_normalised() {
     let h = Harness::start([one_turn(("Ok", ".")).build()]).await;
     let chat = h

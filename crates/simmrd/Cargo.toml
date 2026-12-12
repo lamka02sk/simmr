@@ -21,6 +21,8 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+simmr-driver.workspace = true
+simmr-driver-claude = { path = "../simmr-driver-claude" }
 simmr-engine.workspace = true
 simmr-proto.workspace = true
 simmr-store.workspace = true
@@ -32,5 +34,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+simmr-client = { path = "../simmr-client" }
+simmr-driver.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }

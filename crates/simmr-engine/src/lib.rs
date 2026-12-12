@@ -97,9 +97,12 @@
 //!
 //! # What this version implements
 //!
-//! The types, tables and pure rules are complete and tested. The loop itself answers
-//! every command with [`EngineError::NotImplemented`]; the scenario tests in `tests/`
-//! that define its behaviour are ignored until it is filled in.
+//! The loop, the store thread, session actors and the turn path: starting and resuming
+//! sessions, sending messages, streaming text with coalescing, tool calls and results,
+//! usage and cost, permission items and their answers, configuring, renaming and
+//! archiving, and shutdown. Question and plan answers, compaction and recovery after a
+//! restart are specified but not built yet: they answer
+//! [`EngineError::NotImplemented`], and the scenario tests that define them stay ignored.
 //!
 //! # Not covered by this contract
 //!

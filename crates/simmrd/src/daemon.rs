@@ -7,11 +7,18 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use simmr_driver::{EnvVars, HostEnv};
+use simmr_driver_claude::{ClaudeDriver, POLICY};
+use simmr_engine::{
+    AgentSetup, Clock, Engine, EngineConfig, EngineError, EngineParts, NoHooks, SpecHooks,
+    SystemClock,
+};
 use simmr_store::Store;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
 use crate::cli::ServeOptions;
+use crate::engine::{EngineRouter, SourceSink};
 use crate::error::DaemonError;
 use crate::identity;
 use crate::logging;
@@ -19,7 +26,7 @@ use crate::notify;
 use crate::paths::{self, Paths};
 use crate::reaper::ChildReaper;
 use crate::server::Identity;
-use crate::server::{HeadlessRouter, Limits, Server};
+use crate::server::{Limits, Server};
 use crate::shutdown::{self, Shutdown};
 use crate::source::StoreSource;
 
@@ -61,6 +68,33 @@ pub fn take_activation(fd: &mut listenfd::ListenFd, requested: bool) -> Activati
     }
 }
 
+/// Builds the agents a daemon runs. Tests replace it to inject a fake agent; the daemon
+/// builds the real drivers with it.
+pub type AgentFactory = Arc<dyn Fn() -> Vec<AgentSetup> + Send + Sync>;
+
+/// The agents a daemon runs by default: Claude Code, with this process's environment as
+/// the login environment (minus the daemon's own systemd variables).
+#[must_use]
+pub fn default_agents() -> Vec<AgentSetup> {
+    let mut vars: EnvVars = std::env::vars_os().collect();
+    vars.retain_names(|name| {
+        let name = name.to_string_lossy();
+        !(name == "NOTIFY_SOCKET" || name.starts_with("WATCHDOG_") || name.starts_with("LISTEN_"))
+    });
+    let binary = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("claude"))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("claude"));
+    vec![AgentSetup {
+        driver: Arc::new(ClaudeDriver::new()),
+        env: HostEnv { binary, vars },
+        policy: POLICY,
+    }]
+}
+
 /// Runs the daemon until it is told to stop.
 ///
 /// # Errors
@@ -71,6 +105,21 @@ pub async fn serve(
     options: ServeOptions,
     socket: Option<std::path::PathBuf>,
     activation: Activation,
+) -> Result<(), DaemonError> {
+    serve_with(options, socket, activation, Arc::new(default_agents)).await
+}
+
+/// Runs the daemon with the agents `agents` builds: what [`serve`] does, for tests that
+/// inject a fake agent.
+///
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_with(
+    options: ServeOptions,
+    socket: Option<std::path::PathBuf>,
+    activation: Activation,
+    agents: AgentFactory,
 ) -> Result<(), DaemonError> {
     let paths = Paths::resolve(socket, options.data_dir)?;
     paths.prepare()?;
@@ -118,27 +167,83 @@ pub async fn serve(
         notify::stopping();
     });
 
+    let chats_root = paths.data_dir.join("chats");
+    paths::ensure_dir(&chats_root)?;
+    let sink = Arc::new(SourceSink::pending());
+    let (engine, handle) = Engine::new(EngineParts {
+        store,
+        agents: agents(),
+        sink: sink.clone(),
+        config: EngineConfig::new(identity.host_name.clone(), chats_root),
+        hooks: Arc::new(NoHooks) as Arc<dyn SpecHooks>,
+        clock: Arc::new(SystemClock) as Arc<dyn Clock>,
+    });
+    let source = Arc::new(StoreSource::with_live(reader, handle.live().clone()));
+    sink.connect(Arc::clone(&source));
+    let mut engine_task = tokio::spawn(engine.run());
+    if let Err(err) = handle.ready().await {
+        let joined = engine_task.await;
+        if own_socket {
+            let _ = std::fs::remove_file(&paths.socket);
+        }
+        return Err(engine_ended(joined, err));
+    }
     let server = Server::new(
         listener,
-        Arc::new(StoreSource::new(reader)),
-        Arc::new(HeadlessRouter),
+        source,
+        Arc::new(EngineRouter::new(handle.clone())),
         identity,
         Limits::default(),
     )
     .with_reaper(reaper);
     notify::ready();
-    let result = server.run(shutdown.clone()).await;
+    let mut engine_joined = None;
+    let result = tokio::select! {
+        biased;
+        result = server.run(shutdown.clone()) => result.map_err(DaemonError::Io),
+        joined = &mut engine_task => {
+            // The engine ended before the daemon was told to stop: a crash.
+            engine_joined = Some(joined);
+            Ok(())
+        }
+    };
+    let engine_outcome = match engine_joined {
+        Some(joined) => joined
+            .map_err(|_| EngineError::Stopped)
+            .and_then(|joined| joined),
+        None => {
+            let _ = handle.shutdown().await;
+            engine_task
+                .await
+                .map_err(|_| EngineError::Stopped)
+                .and_then(|joined| joined)
+        }
+    };
     if own_socket {
         let _ = std::fs::remove_file(&paths.socket);
     }
-    drop(store);
+    match engine_outcome {
+        Ok(store) => drop(store),
+        Err(err) => return Err(DaemonError::Engine(err)),
+    }
     info!("simmrd stopped");
-    result.map_err(DaemonError::Io)?;
+    result?;
     if shutdown.restart_requested() {
         // A failure is what makes systemd's Restart=on-failure start it again.
         return Err(DaemonError::RestartRequested);
     }
     Ok(())
+}
+
+/// The daemon error of an engine task that ended: its own error when it has one.
+fn engine_ended(
+    joined: Result<Result<Store, EngineError>, tokio::task::JoinError>,
+    fallback: EngineError,
+) -> DaemonError {
+    match joined {
+        Ok(Err(err)) => DaemonError::Engine(err),
+        Ok(Ok(_)) | Err(_) => DaemonError::Engine(fallback),
+    }
 }
 
 /// Sets the process up the way the design asks: not dumpable, so no core dumps and no other

@@ -1,21 +1,42 @@
 //! The engine task, its handle, and what it is built from.
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use simmr_driver::{Driver, EnvVars, HostEnv, McpServerSpec, ThinkingDisplay, VersionPolicy};
-use simmr_proto::{ChatId, Reply, SessionId, Timestamp};
-use simmr_store::Store;
+use simmr_driver::{
+    AgentError, AgentReply, AgentRequestId, BlockBody, BusyInput, Capabilities, Driver,
+    DriverError, DriverEvent, EnvVars, ExitInfo, HostEnv, InputId, ItemKey, McpServerSpec,
+    NativeSessionId, NativeStart, Session, SessionChange, SessionInfo, Shutdown, ThinkingDisplay,
+    TurnCost, TurnEnd, TurnInput, Unavailable, VersionPolicy,
+};
+use simmr_proto::{
+    AgentEntry, AgentKind, AgentsDelta, AnswerItem, ChatId, CommandId, ContextUse, Effort, EventId,
+    HostId, ItemBody, ItemIdx, JournalPos, Marker, Message, MessagePart, ModelId, NeedsYouId,
+    NeedsYouKind, NeedsYouOwner, PermissionMode, Reply, SessionConfig, SessionId, SessionRef,
+    Timestamp, ToolCall, ToolKind, ToolOutput, Topic, TopicDelta, TranscriptDelta, TranscriptItem,
+    TurnIdx, Usage, VoidReason,
+};
+use simmr_store::payload as p;
+use simmr_store::payload::ItemContent;
+use simmr_store::{
+    Actor, AggSeq, Aggregate, Appended, AppliedCommand, AppliedReply, Commit, Event, NewEvent,
+    Store, StoreError,
+};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use crate::command::{ChatCommand, Origin};
 use crate::error::EngineError;
-use crate::live::{ChangeSink, LiveView, LiveWriter};
+use crate::lifecycle::{self, Liveness, SpecInput, build_spec};
+use crate::live::{ChangeSink, LiveDelta, LiveView, LiveWriter, transcript_topic};
+use crate::permission::RuleSet;
 
 /// How many inputs may wait for the engine task: commands, driver events, call results.
 ///
@@ -29,6 +50,12 @@ pub const INPUT_CAPACITY: usize = 1024;
 /// second. Consecutive text and thinking deltas of an item are merged until then
 /// ([`events`](crate::events)).
 pub const TEXT_DELTA_INTERVAL: Duration = Duration::from_millis(33);
+
+/// How many journal events recovery reads per batch.
+const RECOVERY_BATCH: u32 = 1_000;
+
+/// How long a shutdown waits for a session's process to stop after asking it to.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Settings of the engine that are not in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,12 +218,60 @@ pub(crate) enum Input {
         origin: Origin,
         reply: oneshot::Sender<Result<Reply, EngineError>>,
     },
+    /// A driver event from a session's actor.
+    Driver {
+        session: SessionId,
+        event: DriverEvent,
+    },
+    /// A session's start answered.
+    Started {
+        session: SessionId,
+        info: Result<SessionInfo, DriverError>,
+    },
+    /// A driver call the loop sent returned.
+    CallDone { session: SessionId, done: CallDone },
+    /// A session's actor ended without the driver's event channel saying why.
+    ActorGone { session: SessionId },
     /// Probe every agent again.
     RefreshAgents {
         done: oneshot::Sender<Result<(), EngineError>>,
     },
     /// Stop: interrupt, suspend, flush, return.
     Shutdown { done: oneshot::Sender<()> },
+}
+
+/// What a driver call returned, for the loop to journal.
+pub(crate) enum CallDone {
+    Send(Result<(), DriverError>),
+    Respond(Result<(), DriverError>),
+    Interrupt(Result<(), DriverError>),
+    Configure {
+        change: SessionChange,
+        result: Result<(), DriverError>,
+    },
+    Shutdown(Result<ExitInfo, DriverError>),
+}
+
+/// A call the loop sends to a session's actor. The actor never answers it directly: what
+/// it returns comes back as [`Input::CallDone`].
+enum ActorCall {
+    Send(TurnInput),
+    Respond {
+        req: AgentRequestId,
+        reply: AgentReply,
+    },
+    Interrupt,
+    Configure(SessionChange),
+    Shutdown(Shutdown),
+}
+
+/// A request the store thread runs.
+enum StoreRequest {
+    Append(Commit, oneshot::Sender<Result<Appended, StoreError>>),
+    Applied(
+        CommandId,
+        oneshot::Sender<Result<Option<Reply>, StoreError>>,
+    ),
 }
 
 /// The engine: the task that owns chat and session state and writes the journal.
@@ -250,17 +325,14 @@ pub(crate) enum Input {
 ///   completion.
 pub struct Engine {
     store: Store,
+    inputs_tx: mpsc::Sender<Input>,
+    inputs: mpsc::Receiver<Input>,
     agents: Vec<AgentSetup>,
-    #[expect(dead_code, reason = "read by the loop once it is filled in")]
     sink: Arc<dyn ChangeSink>,
     config: EngineConfig,
-    #[expect(dead_code, reason = "read by the loop once it is filled in")]
     hooks: Arc<dyn SpecHooks>,
-    #[expect(dead_code, reason = "read by the loop once it is filled in")]
     clock: Arc<dyn Clock>,
-    #[expect(dead_code, reason = "read by the loop once it is filled in")]
     live: LiveWriter,
-    inputs: mpsc::Receiver<Input>,
     ready: watch::Sender<bool>,
 }
 
@@ -282,19 +354,20 @@ impl Engine {
         let (ready, ready_rx) = watch::channel(false);
         let (view, live) = LiveView::with_writer();
         let handle = EngineHandle {
-            inputs: input_tx,
+            inputs: input_tx.clone(),
             live: view,
             ready: ready_rx,
         };
         let engine = Self {
             store: parts.store,
+            inputs_tx: input_tx,
+            inputs,
             agents: parts.agents,
             sink: parts.sink,
             config: parts.config,
             hooks: parts.hooks,
             clock: parts.clock,
             live,
-            inputs,
             ready,
         };
         (engine, handle)
@@ -313,30 +386,63 @@ impl Engine {
     ///
     /// [`EngineError::Store`] when recovery cannot read or write the journal; the daemon
     /// then stops rather than serve state it could not recover.
-    pub async fn run(mut self) -> Result<Store, EngineError> {
-        // Recovery and probing go here; until they exist the engine has nothing to recover
-        // and reports no agents.
-        let _ = self.ready.send(true);
-        while let Some(input) = self.inputs.recv().await {
-            match input {
-                Input::Command {
-                    command,
-                    origin,
-                    reply,
-                } => {
-                    tracing::debug!(command = command.kind(), ?origin, "command not served yet");
-                    let _ = reply.send(Err(EngineError::NotImplemented(command.kind())));
-                }
-                Input::RefreshAgents { done } => {
-                    let _ = done.send(Err(EngineError::NotImplemented("probing agents")));
-                }
-                Input::Shutdown { done } => {
-                    let _ = done.send(());
-                    break;
-                }
+    pub async fn run(self) -> Result<Store, EngineError> {
+        let Engine {
+            store,
+            inputs_tx,
+            inputs,
+            agents,
+            sink,
+            config,
+            hooks,
+            clock,
+            live,
+            ready,
+        } = self;
+        let reader = store.reader()?;
+        let pos = reader.last_pos()?;
+        let (store_tx, store_join) = spawn_store_thread(store);
+        let mut running = Running {
+            store: store_tx,
+            agents,
+            records: HashMap::new(),
+            sink,
+            config,
+            hooks,
+            clock,
+            live,
+            inputs_tx,
+            inputs,
+            ready,
+            chats: HashMap::new(),
+            sessions: HashMap::new(),
+            items: HashMap::new(),
+            rules: RuleSet::new(),
+            pending: HashMap::new(),
+            seqs: HashMap::new(),
+            pos,
+            actors: JoinSet::new(),
+            actor_ids: HashMap::new(),
+            shutting_down: false,
+            dirty: HashSet::new(),
+        };
+        let recovered = running.recover(&reader);
+        drop(reader);
+        let outcome = match recovered {
+            Ok(()) => {
+                let _ = running.ready.send(true);
+                running.probe_all().await;
+                running.serve().await
             }
+            Err(err) => Err(err),
+        };
+        let Running { store, .. } = running;
+        drop(store);
+        let store = store_join.join();
+        match outcome {
+            Ok(()) => store.map_err(|_| EngineError::Stopped),
+            Err(err) => Err(err),
         }
-        Ok(self.store)
     }
 }
 
@@ -468,6 +574,3868 @@ impl Future for PendingReply {
     }
 }
 
+/// The running engine: everything the loop owns after [`Engine::run`] took the store.
+struct Running {
+    store: std::sync::mpsc::Sender<StoreRequest>,
+    agents: Vec<AgentSetup>,
+    records: HashMap<AgentKind, crate::agents::AgentRecord>,
+    sink: Arc<dyn ChangeSink>,
+    config: EngineConfig,
+    hooks: Arc<dyn SpecHooks>,
+    clock: Arc<dyn Clock>,
+    live: LiveWriter,
+    inputs_tx: mpsc::Sender<Input>,
+    inputs: mpsc::Receiver<Input>,
+    ready: watch::Sender<bool>,
+    chats: HashMap<ChatId, Chat>,
+    sessions: HashMap<SessionId, SessionRun>,
+    items: HashMap<NeedsYouId, OpenItem>,
+    rules: RuleSet,
+    pending: HashMap<CommandId, Vec<oneshot::Sender<Result<Reply, EngineError>>>>,
+    seqs: HashMap<Aggregate, AggSeq>,
+    pos: JournalPos,
+    actors: JoinSet<()>,
+    actor_ids: HashMap<tokio::task::Id, SessionId>,
+    shutting_down: bool,
+    /// Sessions whose last driver event could not be journaled; they are journaled lost on
+    /// the next commit that works.
+    dirty: HashSet<SessionId>,
+}
+
+/// A chat as the engine keeps it.
+struct Chat {
+    title: String,
+    config: SessionConfig,
+    archived: bool,
+    session: Option<SessionId>,
+}
+
+/// A session as the engine keeps it.
+struct SessionRun {
+    chat: ChatId,
+    agent: AgentKind,
+    native: Option<NativeSessionId>,
+    /// The settings in effect in the agent.
+    config: SessionConfig,
+    liveness: Liveness,
+    caps: Capabilities,
+    turn: Option<Turn>,
+    next_turn: u32,
+    next_item: u32,
+    /// Item index of every item key seen in this process.
+    keys: HashMap<ItemKey, ItemIdx>,
+    /// Items streaming in the live view, by key.
+    live: BTreeMap<ItemKey, LiveItem>,
+    /// Tool calls, by key, with what the journal knows of them.
+    tools: HashMap<ItemKey, ToolState>,
+    /// Inputs sent and not fully handled, by id.
+    inputs: HashMap<InputId, SentInput>,
+    /// Inputs sent to the driver that no turn has named yet, in order.
+    sent: VecDeque<InputId>,
+    /// Inputs held in the engine until the turn ends (agents that reject busy input).
+    held: VecDeque<InputId>,
+    /// Sends waiting for a start or resume in progress, in order.
+    waiting: VecDeque<Waiting>,
+    /// A configuration change waiting for the turn to end.
+    pending_config: Option<SessionConfig>,
+    /// Configure calls in flight, with the settings they will reach.
+    config_calls: VecDeque<SessionChange>,
+    /// The configuration the in-flight calls reach.
+    config_target: Option<SessionConfig>,
+    /// The context reading of the latest event in this turn.
+    context: Option<ContextUse>,
+    /// What the actor is starting, until it answers.
+    start: Option<StartKind>,
+    calls: Option<mpsc::UnboundedSender<ActorCall>>,
+    /// The engine stopped this session itself; later events are ignored.
+    ended_by_engine: bool,
+    /// The driver's end was handled.
+    ended: bool,
+}
+
+impl SessionRun {
+    fn new(chat: ChatId, agent: AgentKind, config: SessionConfig) -> Self {
+        Self {
+            chat,
+            agent,
+            native: None,
+            config,
+            liveness: Liveness::Unstarted,
+            caps: Capabilities::none(),
+            turn: None,
+            next_turn: 0,
+            next_item: 0,
+            keys: HashMap::new(),
+            live: BTreeMap::new(),
+            tools: HashMap::new(),
+            inputs: HashMap::new(),
+            sent: VecDeque::new(),
+            held: VecDeque::new(),
+            waiting: VecDeque::new(),
+            pending_config: None,
+            config_calls: VecDeque::new(),
+            config_target: None,
+            context: None,
+            start: None,
+            calls: None,
+            ended_by_engine: false,
+            ended: false,
+        }
+    }
+
+    /// The turn an item journaled now belongs to.
+    fn current_turn(&self) -> TurnIdx {
+        match &self.turn {
+            Some(turn) => turn.idx,
+            None => TurnIdx::new(self.next_turn.saturating_sub(1)),
+        }
+    }
+}
+
+/// One running turn.
+struct Turn {
+    idx: TurnIdx,
+}
+
+/// One item streaming in the live view.
+struct LiveItem {
+    idx: ItemIdx,
+    kind: LiveKind,
+    /// Everything received, for the journal when the item closes.
+    text: String,
+    /// Received but not published yet.
+    pending: String,
+    /// The latest reasoning-token estimate.
+    tokens: Option<u32>,
+    /// When it was last published, for coalescing.
+    last: Instant,
+    /// Bytes of tool output already appended, for the 16 KiB cap.
+    appended: usize,
+    /// A tool call whose item is already in the journal; it is not journaled again.
+    journaled: bool,
+}
+
+/// What kind of live item a key is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveKind {
+    Assistant,
+    Thinking,
+    Tool,
+}
+
+/// A tool call as the journal and the live view track it.
+struct ToolState {
+    idx: ItemIdx,
+    tool: ToolKind,
+    name: String,
+    title: String,
+    subject: Option<String>,
+    /// The tool call is journaled as an item.
+    journaled: bool,
+}
+
+/// An input the engine sent, until its turn journals it.
+struct SentInput {
+    idx: ItemIdx,
+    message: Message,
+    whisper: bool,
+    journaled: bool,
+    origin: Origin,
+    at: Timestamp,
+}
+
+/// A send waiting for a start or resume to finish.
+struct Waiting {
+    command: CommandId,
+    message: Message,
+    origin: Origin,
+}
+
+/// What a session's actor is starting.
+enum StartKind {
+    /// A `StartChat` whose chat is not journaled yet.
+    NewChat {
+        command: CommandId,
+        message: Message,
+        origin: Origin,
+        title: String,
+    },
+    /// A resume of a suspended or lost session; its sends wait in the session.
+    Resume,
+    /// A fresh session after a resume the agent refused.
+    Fresh {
+        ended: Option<SessionId>,
+        failed_resume: bool,
+    },
+}
+
+/// One open needs-you item.
+struct OpenItem {
+    chat: ChatId,
+    session: Option<SessionId>,
+    req: AgentRequestId,
+    kind: NeedsYouKind,
+    turn: TurnIdx,
+}
+
+/// What one input decided to write, and where the aggregates it writes stand.
+struct Pending {
+    at: Timestamp,
+    cause: Option<CommandId>,
+    events: Vec<NewEvent>,
+    seqs: HashMap<Aggregate, AggSeq>,
+}
+
+impl Pending {
+    fn new(at: Timestamp, cause: Option<CommandId>) -> Self {
+        Self {
+            at,
+            cause,
+            events: Vec::new(),
+            seqs: HashMap::new(),
+        }
+    }
+
+    /// Adds one event, taking the aggregate's next version from `base` plus what this
+    /// commit already wrote for it.
+    fn push(
+        &mut self,
+        base: &HashMap<Aggregate, AggSeq>,
+        aggregate: Aggregate,
+        actor: Actor,
+        event: impl Into<Event>,
+    ) {
+        let next = self
+            .seqs
+            .entry(aggregate)
+            .or_insert_with(|| base.get(&aggregate).copied().unwrap_or(AggSeq::NONE));
+        let seq = next.next();
+        *next = seq;
+        self.events.push(NewEvent {
+            event_id: EventId::generate(),
+            at: self.at,
+            aggregate,
+            agg_seq: seq,
+            actor,
+            cause: self.cause,
+            event: event.into(),
+        });
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Moves the events and versions out, leaving an empty decision behind.
+    fn take(&mut self) -> Self {
+        Self {
+            at: self.at,
+            cause: self.cause,
+            events: std::mem::take(&mut self.events),
+            seqs: std::mem::take(&mut self.seqs),
+        }
+    }
+}
+
+/// How a turn is closed into a pending commit.
+struct TurnClose {
+    turn: Option<TurnIdx>,
+    reason: p::TurnEndReason,
+    usage: Usage,
+    cost: p::TurnCost,
+    context: Option<ContextUse>,
+    duration_ms: u64,
+    /// Why open needs-you items are voided.
+    void: VoidReason,
+    /// Only items of this turn are voided; every item of the session when absent.
+    only_turn: Option<TurnIdx>,
+}
+
+impl Running {
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn setup_for(&self, agent: AgentKind) -> Option<&AgentSetup> {
+        self.agents
+            .iter()
+            .find(|setup| setup.driver.kind() == agent)
+    }
+
+    fn caps_of(&self, agent: AgentKind) -> Capabilities {
+        self.records
+            .get(&agent)
+            .map(|record| record.caps.clone())
+            .unwrap_or_else(Capabilities::none)
+    }
+
+    /// Opens the store thread.
+    fn send_store(&self, request: StoreRequest) -> Result<(), EngineError> {
+        self.store.send(request).map_err(|_| EngineError::Stopped)
+    }
+
+    async fn applied(&mut self, command: CommandId) -> Result<Option<Reply>, EngineError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_store(StoreRequest::Applied(command, tx))?;
+        rx.await
+            .map_err(|_| EngineError::Stopped)?
+            .map_err(EngineError::Store)
+    }
+
+    /// Commits one decision and publishes its changes. Memory is the caller's to update,
+    /// and only when this returns `Ok`.
+    async fn commit(
+        &mut self,
+        pending: Pending,
+        applied: Option<(CommandId, AppliedReply)>,
+    ) -> Result<Option<Reply>, EngineError> {
+        if pending.is_empty() && applied.is_none() {
+            return Ok(None);
+        }
+        let Pending {
+            at, events, seqs, ..
+        } = pending;
+        let commit = Commit {
+            events,
+            applied: applied.map(|(command, reply)| AppliedCommand { command, at, reply }),
+        };
+        let (tx, rx) = oneshot::channel();
+        self.send_store(StoreRequest::Append(commit, tx))?;
+        let appended = rx.await.map_err(|_| EngineError::Stopped)??;
+        if let Some(last) = appended.positions.last() {
+            self.pos = self.pos.max(*last);
+        }
+        for (aggregate, seq) in seqs {
+            self.seqs.insert(aggregate, seq);
+        }
+        if !appended.changes.is_empty() {
+            self.sink.committed(self.pos, &appended.changes);
+        }
+        Ok(appended.reply)
+    }
+
+    /// Commits a driver event's decision; a failure is logged and the session marked so
+    /// its loss is journaled on the next commit that works.
+    async fn commit_event(&mut self, session: SessionId, pending: Pending) -> bool {
+        match self.commit(pending, None).await {
+            Ok(_) => true,
+            Err(_) => {
+                let incident = Uuid::now_v7();
+                tracing::warn!(
+                    incident = %incident,
+                    session = %session,
+                    "a driver event could not be journaled; the session will be journaled lost"
+                );
+                self.dirty.insert(session);
+                false
+            }
+        }
+    }
+
+    /// Journals the loss of sessions whose events could not be written.
+    async fn lose_dirty(&mut self) {
+        let dirty: Vec<SessionId> = self.dirty.drain().collect();
+        for session in dirty {
+            if self.sessions.contains_key(&session) {
+                self.lose_session(session, false).await;
+            }
+        }
+    }
+
+    /// Merges and publishes the pending text of one live item.
+    fn flush_live(&mut self, session_id: SessionId, key: &ItemKey) {
+        let pos = self.pos;
+        let view = &self.live;
+        let sink = &*self.sink;
+        let session_ref = SessionRef::new(HostId::LOCAL, session_id);
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let Some(item) = session.live.get_mut(key) else {
+            return;
+        };
+        if item.pending.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut item.pending);
+        let Some(seq) = view.append_text(session_ref, item.idx, &text) else {
+            return;
+        };
+        let delta = match item.kind {
+            LiveKind::Thinking => TopicDelta::Transcript(TranscriptDelta::ThinkingDelta {
+                item: item.idx,
+                text: Some(text),
+                estimated_tokens: item.tokens,
+            }),
+            LiveKind::Assistant | LiveKind::Tool => {
+                TopicDelta::Transcript(TranscriptDelta::TextDelta {
+                    item: item.idx,
+                    text,
+                })
+            }
+        };
+        item.last = Instant::now();
+        sink.live(LiveDelta {
+            topic: transcript_topic(session_ref),
+            delta,
+            as_of: pos,
+            live_seq: seq,
+        });
+    }
+
+    /// Publishes everything pending for one session, before a commit that touches it.
+    fn flush_session(&mut self, session_id: SessionId) {
+        let keys: Vec<ItemKey> = match self.sessions.get(&session_id) {
+            Some(session) => session.live.keys().cloned().collect(),
+            None => return,
+        };
+        for key in keys {
+            self.flush_live(session_id, &key);
+        }
+    }
+
+    /// Removes a journaled item from the live view. Publishes nothing: the committed item
+    /// replaces it at the same index.
+    fn remove_live_item(&mut self, session_id: SessionId, idx: ItemIdx) {
+        self.live
+            .remove_item(SessionRef::new(HostId::LOCAL, session_id), idx);
+    }
+
+    fn send_call(&mut self, session_id: SessionId, call: ActorCall) {
+        if let Some(calls) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| session.calls.as_ref())
+        {
+            let _ = calls.send(call);
+        }
+    }
+
+    fn finish(&mut self, command: CommandId, result: Result<Reply, EngineError>) {
+        let Some(waiters) = self.pending.remove(&command) else {
+            return;
+        };
+        match result {
+            Ok(reply) => {
+                for waiter in waiters {
+                    let _ = waiter.send(Ok(reply.clone()));
+                }
+            }
+            Err(err) => {
+                let copies = waiters
+                    .iter()
+                    .skip(1)
+                    .map(|_| copy_error(&err))
+                    .collect::<Vec<_>>();
+                let mut waiters = waiters.into_iter();
+                if let Some(first) = waiters.next() {
+                    let _ = first.send(Err(err));
+                }
+                for (waiter, copy) in waiters.zip(copies) {
+                    let _ = waiter.send(Err(copy));
+                }
+            }
+        }
+    }
+}
+
+/// A copy of an error for a second waiter of the same command. Every variant that is not
+/// clonable is rebuilt with the same client-visible code and message.
+fn copy_error(err: &EngineError) -> EngineError {
+    match err {
+        EngineError::UnknownChat(chat) => EngineError::UnknownChat(*chat),
+        EngineError::ChatArchived(chat) => EngineError::ChatArchived(*chat),
+        EngineError::UnknownItem(item) => EngineError::UnknownItem(*item),
+        EngineError::Stale { item, state } => EngineError::Stale {
+            item: *item,
+            state: *state,
+        },
+        EngineError::NotIdle(chat) => EngineError::NotIdle(*chat),
+        EngineError::Busy => EngineError::Busy,
+        EngineError::ModeRefused { mode } => EngineError::ModeRefused { mode: *mode },
+        EngineError::Unsupported(what) => EngineError::Unsupported(what),
+        EngineError::Message(err) => EngineError::Message(*err),
+        EngineError::AnswerMismatch(why) => EngineError::AnswerMismatch(why),
+        EngineError::EmptyTitle => EngineError::EmptyTitle,
+        EngineError::CommandReused(command) => EngineError::CommandReused(*command),
+        EngineError::UnknownAgent(agent) => EngineError::UnknownAgent(*agent),
+        EngineError::AgentUnavailable { agent, reason } => EngineError::AgentUnavailable {
+            agent: *agent,
+            reason: reason.clone(),
+        },
+        EngineError::SignedOut(agent) => EngineError::SignedOut(*agent),
+        EngineError::Driver { context, .. } => EngineError::Driver {
+            context,
+            source: DriverError::WrongState("the command failed; see the daemon log"),
+        },
+        EngineError::ChatDirectory(source) => {
+            EngineError::ChatDirectory(std::io::Error::from(source.kind()))
+        }
+        EngineError::Store(_) => {
+            EngineError::Store(StoreError::NotImplemented("the command's journal write"))
+        }
+        EngineError::ShuttingDown => EngineError::ShuttingDown,
+        EngineError::Stopped => EngineError::Stopped,
+        EngineError::NotImplemented(what) => EngineError::NotImplemented(what),
+    }
+}
+
+/// Starts the thread that owns the write connection.
+fn spawn_store_thread(
+    mut store: Store,
+) -> (
+    std::sync::mpsc::Sender<StoreRequest>,
+    std::thread::JoinHandle<Store>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[expect(
+        clippy::expect_used,
+        reason = "a daemon that cannot start one thread cannot run; the failure is fatal"
+    )]
+    let join = std::thread::Builder::new()
+        .name("simmr-engine-store".to_owned())
+        .spawn(move || {
+            while let Ok(request) = rx.recv() {
+                match request {
+                    StoreRequest::Append(commit, done) => {
+                        let _ = done.send(store.append(&commit));
+                    }
+                    StoreRequest::Applied(command, done) => {
+                        let _ = done.send(store.applied_reply(command));
+                    }
+                }
+            }
+            store
+        })
+        .expect("spawning the store thread");
+    (tx, join)
+}
+
+/// Runs one session's actor: the start, then its driver calls and events.
+async fn session_actor(
+    driver: Arc<dyn Driver>,
+    spec: simmr_driver::SessionSpec,
+    session: SessionId,
+    inputs: mpsc::Sender<Input>,
+    mut calls: mpsc::UnboundedReceiver<ActorCall>,
+) {
+    let started = match driver.start(spec).await {
+        Ok(started) => started,
+        Err(err) => {
+            let _ = inputs
+                .send(Input::Started {
+                    session,
+                    info: Err(err),
+                })
+                .await;
+            return;
+        }
+    };
+    let Session {
+        control,
+        events,
+        info,
+    } = started;
+    let mut control = Some(control);
+    let mut events = events;
+    if inputs
+        .send(Input::Started {
+            session,
+            info: Ok(info),
+        })
+        .await
+        .is_err()
+    {
+        if let Some(control) = control.take() {
+            let _ = control.shutdown(Shutdown::Graceful).await;
+        }
+        return;
+    }
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => {
+                    if inputs.send(Input::Driver { session, event }).await.is_err() {
+                        return;
+                    }
+                }
+                None => {
+                    let _ = inputs.send(Input::ActorGone { session }).await;
+                    return;
+                }
+            },
+            call = calls.recv() => {
+                let Some(call) = call else {
+                    // The engine dropped the actor: end the agent process.
+                    if let Some(control) = control.take() {
+                        let _ = control.shutdown(Shutdown::Graceful).await;
+                    }
+                    return;
+                };
+                if let ActorCall::Shutdown(how) = call {
+                    if let Some(control) = control.take() {
+                        let result = control.shutdown(how).await;
+                        let _ = inputs
+                            .send(Input::CallDone {
+                                session,
+                                done: CallDone::Shutdown(result),
+                            })
+                            .await;
+                    }
+                    return;
+                }
+                let Some(control) = control.as_mut() else {
+                    return;
+                };
+                let done = match call {
+                    ActorCall::Send(input) => CallDone::Send(control.send(input).await),
+                    ActorCall::Respond { req, reply } => {
+                        CallDone::Respond(control.respond(req, reply).await)
+                    }
+                    ActorCall::Interrupt => CallDone::Interrupt(control.interrupt().await),
+                    ActorCall::Configure(change) => {
+                        let result = control.configure(change.clone()).await;
+                        CallDone::Configure { change, result }
+                    }
+                    ActorCall::Shutdown(_) => return,
+                };
+                if inputs.send(Input::CallDone { session, done }).await.is_err() {
+                    return;
+                }
+            },
+        }
+    }
+}
+
+impl Running {
+    /// Runs until shutdown, keeping the journal and the memory in step.
+    async fn serve(&mut self) -> Result<(), EngineError> {
+        loop {
+            tokio::select! {
+                joined = self.actors.join_next_with_id(), if !self.actors.is_empty() => {
+                    if let Some(joined) = joined {
+                        let id = match &joined {
+                            Ok((id, ())) => *id,
+                            Err(err) => err.id(),
+                        };
+                        let session = self.actor_ids.remove(&id);
+                        if let Some(session) = session
+                            && let Err(err) = joined
+                            && err.is_panic()
+                        {
+                            self.actor_gone(session).await;
+                        }
+                    }
+                }
+                input = self.inputs.recv() => {
+                    let Some(input) = input else { return Ok(()) };
+                    if let Input::Shutdown { done } = input {
+                        self.shutdown(done).await;
+                        return Ok(());
+                    }
+                    self.handle(input).await;
+                    self.lose_dirty().await;
+                }
+            }
+        }
+    }
+
+    async fn handle(&mut self, input: Input) {
+        match input {
+            Input::Command {
+                command,
+                origin,
+                reply,
+            } => self.command(command, origin, reply).await,
+            Input::Driver { session, event } => self.driver_event(session, event).await,
+            Input::Started { session, info } => self.started(session, info).await,
+            Input::CallDone { session, done } => self.call_done(session, done).await,
+            Input::ActorGone { session } => self.actor_gone(session).await,
+            Input::RefreshAgents { done } => {
+                self.probe_all().await;
+                let _ = done.send(Ok(()));
+            }
+            Input::Shutdown { done } => {
+                // A second shutdown request while one runs: it is already stopping.
+                let _ = done.send(());
+            }
+        }
+    }
+
+    // ---- recovery ---------------------------------------------------------------------
+
+    /// Folds the journal into memory, then journals what it left open.
+    fn recover(&mut self, reader: &simmr_store::Reader) -> Result<(), EngineError> {
+        let mut after = JournalPos::new(0);
+        loop {
+            let batch = reader.events_after(after, RECOVERY_BATCH)?;
+            if batch.is_empty() {
+                break;
+            }
+            let len = batch.len();
+            for stored in &batch {
+                self.fold(stored);
+                after = stored.envelope.pos;
+            }
+            if len < usize::try_from(RECOVERY_BATCH).unwrap_or(usize::MAX) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One journal event, into memory.
+    fn fold(&mut self, stored: &simmr_store::StoredEvent) {
+        let env = &stored.envelope;
+        let current = self.seqs.entry(env.aggregate).or_insert(AggSeq::NONE);
+        if env.agg_seq > *current {
+            *current = env.agg_seq;
+        }
+        match &stored.event {
+            Event::ChatCreated(created) => {
+                let Aggregate::Chat(chat) = env.aggregate else {
+                    return;
+                };
+                self.chats.insert(
+                    chat,
+                    Chat {
+                        title: created.title.clone(),
+                        config: created.config.clone(),
+                        archived: false,
+                        session: None,
+                    },
+                );
+            }
+            Event::ChatRenamed(renamed) => {
+                if let Aggregate::Chat(chat) = env.aggregate
+                    && let Some(chat) = self.chats.get_mut(&chat)
+                {
+                    chat.title.clone_from(&renamed.title);
+                }
+            }
+            Event::ChatArchived(_) => {
+                if let Aggregate::Chat(chat) = env.aggregate
+                    && let Some(chat) = self.chats.get_mut(&chat)
+                {
+                    chat.archived = true;
+                }
+            }
+            Event::ChatConfigSet(set) => {
+                if let Aggregate::Chat(chat) = env.aggregate
+                    && let Some(chat) = self.chats.get_mut(&chat)
+                {
+                    chat.config.clone_from(&set.config);
+                }
+            }
+            Event::SessionAttached(attached) => {
+                if let Aggregate::Chat(chat) = env.aggregate
+                    && let Some(chat) = self.chats.get_mut(&chat)
+                {
+                    chat.session = Some(attached.session.id);
+                }
+            }
+            Event::SessionStarted(started) => {
+                let Aggregate::Session(session) = env.aggregate else {
+                    return;
+                };
+                let p::SessionOwner::Chat(chat) = started.owner;
+                let mut run = SessionRun::new(chat, started.config.agent, started.config.clone());
+                run.native = started.native_id.clone().map(NativeSessionId::new);
+                run.liveness = Liveness::Live;
+                self.sessions.insert(session, run);
+            }
+            Event::SessionResumed(resumed) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    if let Some(native) = &resumed.native_id {
+                        run.native = Some(NativeSessionId::new(native.clone()));
+                    }
+                    run.liveness = Liveness::Live;
+                }
+            }
+            Event::SessionConfigChanged(changed) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.config.clone_from(&changed.config);
+                }
+            }
+            Event::TurnStarted(started) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.next_turn = run.next_turn.max(started.turn.get() + 1);
+                    run.turn = Some(Turn { idx: started.turn });
+                }
+            }
+            Event::ItemCompleted(item) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.next_item = run.next_item.max(item.idx.get() + 1);
+                }
+            }
+            Event::TurnEnded(ended) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.turn = None;
+                    run.next_turn = run.next_turn.max(ended.turn.get() + 1);
+                }
+            }
+            Event::SessionSuspended(_) | Event::SessionLost(_) | Event::SessionEnded(_) => {
+                if let Aggregate::Session(session) = env.aggregate
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.turn = None;
+                    run.liveness = match &stored.event {
+                        Event::SessionSuspended(_) => Liveness::Suspended,
+                        Event::SessionLost(_) => Liveness::Lost,
+                        _ => Liveness::Ended,
+                    };
+                }
+            }
+            Event::NeedsYouRaised(raised) => {
+                let Aggregate::NeedsYou(item) = env.aggregate else {
+                    return;
+                };
+                let NeedsYouOwner::Chat(owner) = raised.owner;
+                let (idx, turn, session) = match raised.place {
+                    Some(place) => (place.item, place.turn, Some(place.session.id)),
+                    None => (ItemIdx::new(0), TurnIdx::new(0), None),
+                };
+                if let Some(session) = session
+                    && let Some(run) = self.sessions.get_mut(&session)
+                {
+                    run.next_item = run.next_item.max(idx.get() + 1);
+                }
+                self.items.insert(
+                    item,
+                    OpenItem {
+                        chat: owner,
+                        session,
+                        req: AgentRequestId::new(String::new()),
+                        kind: raised.kind.clone(),
+                        turn,
+                    },
+                );
+            }
+            Event::NeedsYouAnswered(answered) => {
+                let Aggregate::NeedsYou(item) = env.aggregate else {
+                    return;
+                };
+                if let Some(open) = self.items.remove(&item)
+                    && let simmr_proto::RecordedAnswer::Permission(
+                        simmr_proto::PermissionDecision::AllowAlways { matcher },
+                    ) = &answered.answer
+                {
+                    self.rules.insert(crate::permission::PermissionRule {
+                        created_by: env.event_id,
+                        chat: open.chat,
+                        matcher: matcher.clone(),
+                    });
+                }
+            }
+            Event::NeedsYouVoided(_) => {
+                if let Aggregate::NeedsYou(item) = env.aggregate {
+                    self.items.remove(&item);
+                }
+            }
+            Event::MessageSent(_)
+            | Event::UsageRecorded(_)
+            | Event::LimitsObserved(_)
+            | Event::SessionCompacted(_)
+            | Event::ItemUpdated(_)
+            | Event::SettingsChanged(_) => {}
+        }
+    }
+
+    // ---- agents -----------------------------------------------------------------------
+
+    /// Probes every agent and updates the Agents topic.
+    async fn probe_all(&mut self) {
+        let agents: Vec<(Arc<dyn Driver>, HostEnv, VersionPolicy)> = self
+            .agents
+            .iter()
+            .map(|setup| (Arc::clone(&setup.driver), setup.env.clone(), setup.policy))
+            .collect();
+        for (driver, env, policy) in agents {
+            let agent = driver.kind();
+            self.publish_agent(crate::agents::probing(agent));
+            match driver.probe(&env).await {
+                Ok(probe) => {
+                    let record = crate::agents::from_probe(agent, &probe, &policy);
+                    self.publish_agent(record.entry.clone());
+                    self.records.insert(agent, record);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        agent = ?agent,
+                        driver_error = crate::driver_error_kind(&err),
+                        "probing an agent failed"
+                    );
+                    let record = crate::agents::probe_failed(agent, &err);
+                    self.publish_agent(record.entry.clone());
+                    self.records.insert(agent, record);
+                }
+            }
+        }
+    }
+
+    fn publish_agent(&mut self, entry: AgentEntry) {
+        let seq = self.live.upsert_agent(entry.clone());
+        self.sink.live(LiveDelta {
+            topic: Topic::Agents,
+            delta: TopicDelta::Agents(AgentsDelta::AgentUpserted(entry)),
+            as_of: self.pos,
+            live_seq: seq,
+        });
+    }
+
+    // ---- commands ---------------------------------------------------------------------
+
+    /// Takes one command: joins an in-flight duplicate, replays an applied one, or
+    /// decides it.
+    async fn command(
+        &mut self,
+        command: ChatCommand,
+        origin: Origin,
+        reply: oneshot::Sender<Result<Reply, EngineError>>,
+    ) {
+        if self.shutting_down {
+            let _ = reply.send(Err(EngineError::ShuttingDown));
+            return;
+        }
+        let command_id = command.command();
+        if let Some(waiters) = self.pending.get_mut(&command_id) {
+            waiters.push(reply);
+            return;
+        }
+        match self.applied(command_id).await {
+            Ok(Some(recorded)) => {
+                let _ = reply.send(Ok(recorded));
+                return;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        }
+        self.pending.insert(command_id, vec![reply]);
+        match command {
+            ChatCommand::Start(start) => self.start_chat(start, origin).await,
+            ChatCommand::Send(send) => self.send_message(send, origin).await,
+            ChatCommand::Configure(configure) => self.configure(configure, origin).await,
+            ChatCommand::Rename(rename) => self.rename(rename, origin).await,
+            ChatCommand::Archive(archive) => self.archive(archive, origin).await,
+            ChatCommand::Interrupt(interrupt) => self.interrupt(interrupt, origin).await,
+            ChatCommand::Answer(answer) => self.answer(answer, origin).await,
+            ChatCommand::Compact(compact) => {
+                let _ = compact;
+                self.finish(command_id, Err(EngineError::NotImplemented("Compact")));
+            }
+        }
+    }
+
+    fn check_start(&self, start: &simmr_proto::StartChat) -> Result<(), EngineError> {
+        start.message.validate()?;
+        if start.host != HostId::LOCAL {
+            return Err(EngineError::Unsupported("a chat on another host"));
+        }
+        if self.setup_for(start.config.agent).is_none() {
+            return Err(EngineError::UnknownAgent(start.config.agent));
+        }
+        let entry = match self.records.get(&start.config.agent) {
+            Some(record) => record.entry.clone(),
+            None => crate::agents::probing(start.config.agent),
+        };
+        crate::agents::check_usable(&entry)?;
+        crate::permission::check_mode(start.config.mode, &self.caps_of(start.config.agent))?;
+        Ok(())
+    }
+
+    fn spec(
+        &self,
+        setup: &AgentSetup,
+        chat: ChatId,
+        session: SessionId,
+        chat_config: &SessionConfig,
+        native: NativeStart,
+    ) -> simmr_driver::SessionSpec {
+        build_spec(SpecInput {
+            agent: setup,
+            config: &self.config,
+            hooks: &*self.hooks,
+            chat,
+            session,
+            chat_config,
+            native: &native,
+        })
+    }
+
+    /// Spawns the actor of `session`, which starts it with `spec`.
+    fn spawn_actor(&mut self, session: SessionId, spec: simmr_driver::SessionSpec) {
+        let Some(agent) = self.sessions.get(&session).map(|run| run.agent) else {
+            return;
+        };
+        let Some(setup) = self.setup_for(agent) else {
+            return;
+        };
+        let driver = Arc::clone(&setup.driver);
+        let (calls, calls_rx) = mpsc::unbounded_channel();
+        if let Some(run) = self.sessions.get_mut(&session) {
+            run.calls = Some(calls);
+        }
+        let inputs = self.inputs_tx.clone();
+        let future = session_actor(driver, spec, session, inputs, calls_rx);
+        let abort = self.actors.spawn(future);
+        self.actor_ids.insert(abort.id(), session);
+    }
+
+    async fn start_chat(&mut self, start: simmr_proto::StartChat, origin: Origin) {
+        let command = start.command;
+        if let Err(err) = self.check_start(&start) {
+            self.finish(command, Err(err));
+            return;
+        }
+        let chat = ChatId::generate();
+        let session = SessionId::generate();
+        if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
+            self.finish(command, Err(EngineError::ChatDirectory(err)));
+            return;
+        }
+        let Some(setup) = self.setup_for(start.config.agent) else {
+            self.finish(command, Err(EngineError::UnknownAgent(start.config.agent)));
+            return;
+        };
+        let native = NativeSessionId::new(Uuid::now_v7().to_string());
+        let spec = self.spec(
+            setup,
+            chat,
+            session,
+            &start.config,
+            NativeStart::New { id: native.clone() },
+        );
+        let title = lifecycle::title_from(&start.message);
+        let mut run = SessionRun::new(chat, start.config.agent, start.config.clone());
+        run.liveness = Liveness::Starting;
+        run.native = Some(native);
+        run.start = Some(StartKind::NewChat {
+            command,
+            message: start.message,
+            origin,
+            title,
+        });
+        self.sessions.insert(session, run);
+        self.spawn_actor(session, spec);
+    }
+
+    async fn send_message(&mut self, send: simmr_proto::SendMessage, origin: Origin) {
+        let command = send.command;
+        if let Err(err) = send.message.validate() {
+            self.finish(command, Err(EngineError::Message(err)));
+            return;
+        }
+        let chat_id = send.chat;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        if chat.archived {
+            self.finish(command, Err(EngineError::ChatArchived(chat_id)));
+            return;
+        }
+        let waiting = Waiting {
+            command,
+            message: send.message,
+            origin,
+        };
+        let Some(session_id) = chat.session else {
+            self.start_for_send(chat_id, waiting, None).await;
+            return;
+        };
+        let (liveness, native) = match self.sessions.get(&session_id) {
+            Some(run) => (run.liveness, run.native.clone()),
+            None => (Liveness::Unstarted, None),
+        };
+        match liveness {
+            Liveness::Live => {
+                let Waiting {
+                    command,
+                    message,
+                    origin,
+                } = waiting;
+                self.accept_send(session_id, chat_id, message, origin, command)
+                    .await;
+            }
+            Liveness::Starting => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.waiting.push_back(waiting);
+                }
+            }
+            Liveness::Suspended | Liveness::Lost => {
+                let Some(native) = native else {
+                    self.start_for_send(chat_id, waiting, Some(session_id))
+                        .await;
+                    return;
+                };
+                self.resume_for_send(session_id, chat_id, native, waiting)
+                    .await;
+            }
+            Liveness::Unstarted => {
+                self.start_for_send(chat_id, waiting, Some(session_id))
+                    .await
+            }
+            Liveness::Ended => self.finish(command, Err(EngineError::ChatArchived(chat_id))),
+        }
+    }
+
+    /// Journals a message and hands it to the live agent.
+    async fn accept_send(
+        &mut self,
+        session_id: SessionId,
+        chat: ChatId,
+        message: Message,
+        origin: Origin,
+        command: CommandId,
+    ) {
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::Chat(chat),
+            origin.actor(),
+            p::MessageSent {
+                message: message.clone(),
+            },
+        );
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                self.finish(command, Ok(reply));
+                self.deliver(session_id, message, origin);
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    /// Shows a sent message in the overlay and sends it, or holds it for the turn's end.
+    fn deliver(&mut self, session_id: SessionId, message: Message, origin: Origin) {
+        let id = InputId::generate();
+        let at = self.now();
+        let session_ref = SessionRef::new(HostId::LOCAL, session_id);
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let idx = reserve(run);
+        let whisper = run.turn.is_some();
+        let turn = run.current_turn();
+        let item = TranscriptItem {
+            idx,
+            turn,
+            at,
+            state: simmr_proto::ItemState::Streaming,
+            body: ItemBody::User {
+                message: message.clone(),
+                whisper,
+            },
+        };
+        let seq = self.live.upsert_item(session_ref, item.clone());
+        self.sink.live(LiveDelta {
+            topic: transcript_topic(session_ref),
+            delta: TopicDelta::Transcript(TranscriptDelta::ItemAppended(item)),
+            as_of: self.pos,
+            live_seq: seq,
+        });
+        run.inputs.insert(
+            id,
+            SentInput {
+                idx,
+                message: message.clone(),
+                whisper,
+                journaled: false,
+                origin,
+                at,
+            },
+        );
+        run.sent.push_back(id);
+        let hold = whisper && run.caps.input_while_busy == BusyInput::Reject;
+        if hold {
+            run.held.push_back(id);
+            return;
+        }
+        self.send_call(
+            session_id,
+            ActorCall::Send(TurnInput {
+                id,
+                parts: message.parts,
+            }),
+        );
+    }
+
+    async fn resume_for_send(
+        &mut self,
+        session_id: SessionId,
+        chat: ChatId,
+        native: NativeSessionId,
+        waiting: Waiting,
+    ) {
+        let command = waiting.command;
+        if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
+            self.finish(command, Err(EngineError::ChatDirectory(err)));
+            return;
+        }
+        let config = match self.chats.get(&chat) {
+            Some(chat) => chat.config.clone(),
+            None => {
+                self.finish(command, Err(EngineError::UnknownChat(chat)));
+                return;
+            }
+        };
+        let Some(setup) = self.setup_for(config.agent) else {
+            self.finish(command, Err(EngineError::UnknownAgent(config.agent)));
+            return;
+        };
+        let spec = self.spec(
+            setup,
+            chat,
+            session_id,
+            &config,
+            NativeStart::Resume { id: native },
+        );
+        if let Some(run) = self.sessions.get_mut(&session_id) {
+            run.liveness = Liveness::Starting;
+            run.ended = false;
+            run.waiting.push_back(waiting);
+            run.start = Some(StartKind::Resume);
+        }
+        self.spawn_actor(session_id, spec);
+    }
+
+    /// Starts a fresh session for a message: a chat with no session yet, or one whose
+    /// session has no native id to resume.
+    async fn start_for_send(&mut self, chat: ChatId, waiting: Waiting, old: Option<SessionId>) {
+        let command = waiting.command;
+        if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
+            self.finish(command, Err(EngineError::ChatDirectory(err)));
+            return;
+        }
+        let config = match self.chats.get(&chat) {
+            Some(chat) => chat.config.clone(),
+            None => {
+                self.finish(command, Err(EngineError::UnknownChat(chat)));
+                return;
+            }
+        };
+        let Some(setup) = self.setup_for(config.agent) else {
+            self.finish(command, Err(EngineError::UnknownAgent(config.agent)));
+            return;
+        };
+        let session_id = SessionId::generate();
+        let native = NativeSessionId::new(Uuid::now_v7().to_string());
+        let spec = self.spec(
+            setup,
+            chat,
+            session_id,
+            &config,
+            NativeStart::New { id: native.clone() },
+        );
+        let mut run = SessionRun::new(chat, config.agent, config);
+        run.liveness = Liveness::Starting;
+        run.native = Some(native);
+        run.waiting.push_back(waiting);
+        run.start = Some(StartKind::Fresh {
+            ended: old,
+            failed_resume: false,
+        });
+        if let Some(old) = old {
+            self.sessions.remove(&old);
+        }
+        self.sessions.insert(session_id, run);
+        if let Some(chat) = self.chats.get_mut(&chat) {
+            chat.session = Some(session_id);
+        }
+        self.spawn_actor(session_id, spec);
+    }
+
+    async fn configure(&mut self, configure: simmr_proto::ConfigureSession, origin: Origin) {
+        let command = configure.command;
+        let simmr_proto::Target::Chat(chat_id) = configure.target;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        if chat.archived {
+            self.finish(command, Err(EngineError::ChatArchived(chat_id)));
+            return;
+        }
+        let mut config = chat.config.clone();
+        if let Some(model) = &configure.model {
+            config.model = model.clone();
+        }
+        if let Some(effort) = configure.effort {
+            config.effort = Some(effort);
+        }
+        if let Some(mode) = configure.mode {
+            if let Err(err) = crate::permission::check_mode(mode, &self.caps_of(config.agent)) {
+                self.finish(command, Err(err));
+                return;
+            }
+            config.mode = mode;
+        }
+        if config == self.chats[&chat_id].config {
+            self.finish(
+                command,
+                Ok(Reply::Accepted {
+                    pos: self.pos,
+                    delivery: simmr_proto::Delivery::Applied,
+                }),
+            );
+            return;
+        }
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::Chat(chat_id),
+            origin.actor(),
+            p::ChatConfigSet {
+                config: config.clone(),
+            },
+        );
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.config = config.clone();
+                }
+                self.finish(command, Ok(reply));
+                self.apply_config_now(chat_id, config);
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    /// Applies a configuration to a live session: now when it is idle, after the turn
+    /// otherwise.
+    fn apply_config_now(&mut self, chat_id: ChatId, config: SessionConfig) {
+        let Some(session_id) = self.chats.get(&chat_id).and_then(|chat| chat.session) else {
+            return;
+        };
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if run.liveness != Liveness::Live {
+            return;
+        }
+        if run.turn.is_some() {
+            run.pending_config = Some(config);
+            return;
+        }
+        let changes = config_changes(&run.config, &config);
+        if changes.is_empty() {
+            run.config = config;
+            return;
+        }
+        run.config_calls = changes.into_iter().collect();
+        run.config_target = Some(config);
+        let calls: Vec<SessionChange> = run.config_calls.iter().cloned().collect();
+        for change in calls {
+            self.send_call(session_id, ActorCall::Configure(change));
+        }
+    }
+
+    async fn apply_pending_config(&mut self, session_id: SessionId) {
+        let changes = {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let Some(config) = run.pending_config.take() else {
+                return;
+            };
+            let changes = config_changes(&run.config, &config);
+            if changes.is_empty() {
+                run.config = config;
+                return;
+            }
+            run.config_calls = changes.iter().cloned().collect();
+            run.config_target = Some(config);
+            changes
+        };
+        for change in changes {
+            self.send_call(session_id, ActorCall::Configure(change));
+        }
+    }
+
+    async fn rename(&mut self, rename: simmr_proto::RenameChat, origin: Origin) {
+        let command = rename.command;
+        let chat_id = rename.chat;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        let Some(title) = lifecycle::normalize_title(&rename.title, lifecycle::RENAME_MAX_CHARS)
+        else {
+            self.finish(command, Err(EngineError::EmptyTitle));
+            return;
+        };
+        if title == chat.title {
+            self.finish(
+                command,
+                Ok(Reply::Accepted {
+                    pos: self.pos,
+                    delivery: simmr_proto::Delivery::Applied,
+                }),
+            );
+            return;
+        }
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::Chat(chat_id),
+            origin.actor(),
+            p::ChatRenamed {
+                title: title.clone(),
+            },
+        );
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.title = title;
+                }
+                self.finish(command, Ok(reply));
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    async fn archive(&mut self, archive: simmr_proto::ArchiveChat, origin: Origin) {
+        let command = archive.command;
+        let chat_id = archive.chat;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        if chat.archived {
+            self.finish(
+                command,
+                Ok(Reply::Accepted {
+                    pos: self.pos,
+                    delivery: simmr_proto::Delivery::Applied,
+                }),
+            );
+            return;
+        }
+        let session_id = chat.session;
+        if let Some(session_id) = session_id
+            && self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|run| run.liveness == Liveness::Starting)
+        {
+            self.finish(command, Err(EngineError::NotIdle(chat_id)));
+            return;
+        }
+        self.flush_sessions_of(chat_id);
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::Chat(chat_id),
+            origin.actor(),
+            p::ChatArchived {},
+        );
+        let mut stop = false;
+        let mut removed = Vec::new();
+        if let Some(session_id) = session_id
+            && let Some(run) = self.sessions.get_mut(&session_id)
+        {
+            match run.liveness {
+                Liveness::Live => {
+                    stop = true;
+                    let turn = run.turn.take().map(|turn| turn.idx);
+                    let end = TurnClose {
+                        turn,
+                        reason: p::TurnEndReason::Interrupted,
+                        usage: Usage::default(),
+                        cost: p::TurnCost::Lost,
+                        context: run.context,
+                        duration_ms: 0,
+                        void: VoidReason::SessionLost,
+                        only_turn: None,
+                    };
+                    removed.extend(close_turn_into(
+                        &mut pending,
+                        &self.seqs,
+                        session_id,
+                        run,
+                        &mut self.items,
+                        end,
+                    ));
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        Actor::Engine,
+                        p::SessionEnded {},
+                    );
+                }
+                Liveness::Suspended | Liveness::Lost => {
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        Actor::Engine,
+                        p::SessionEnded {},
+                    );
+                }
+                Liveness::Ended | Liveness::Unstarted | Liveness::Starting => {}
+            }
+        }
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                if let Some(chat) = self.chats.get_mut(&chat_id) {
+                    chat.archived = true;
+                }
+                self.rules.remove_chat(chat_id);
+                if let Some(session_id) = session_id
+                    && let Some(run) = self.sessions.get_mut(&session_id)
+                {
+                    run.turn = None;
+                    run.liveness = Liveness::Ended;
+                    run.ended_by_engine = true;
+                }
+                if let Some(session_id) = session_id {
+                    for idx in removed {
+                        self.remove_live_item(session_id, idx);
+                    }
+                }
+                self.finish(command, Ok(reply));
+                if stop && let Some(session_id) = session_id {
+                    self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    /// Publishes pending deltas of every session of a chat.
+    fn flush_sessions_of(&mut self, chat: ChatId) {
+        let sessions: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, run)| run.chat == chat)
+            .map(|(id, _)| *id)
+            .collect();
+        for session in sessions {
+            self.flush_session(session);
+        }
+    }
+
+    async fn interrupt(&mut self, interrupt: simmr_proto::Interrupt, origin: Origin) {
+        let command = interrupt.command;
+        let simmr_proto::Target::Chat(chat_id) = interrupt.target;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        if chat.archived {
+            self.finish(command, Err(EngineError::ChatArchived(chat_id)));
+            return;
+        }
+        let Some(session_id) = chat.session else {
+            self.finish(
+                command,
+                Ok(Reply::Accepted {
+                    pos: self.pos,
+                    delivery: simmr_proto::Delivery::Applied,
+                }),
+            );
+            return;
+        };
+        let (running, caps) = match self.sessions.get(&session_id) {
+            Some(run) => (
+                run.turn.is_some() || !run.sent.is_empty(),
+                run.caps.interrupt,
+            ),
+            None => (false, false),
+        };
+        if !running {
+            self.finish(
+                command,
+                Ok(Reply::Accepted {
+                    pos: self.pos,
+                    delivery: simmr_proto::Delivery::Applied,
+                }),
+            );
+            return;
+        }
+        if !caps {
+            self.finish(
+                command,
+                Err(EngineError::Unsupported("interrupting this agent")),
+            );
+            return;
+        }
+        self.flush_session(session_id);
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                origin.actor(),
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Marker(Marker::Interrupted),
+                },
+            );
+        }
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                self.finish(command, Ok(reply));
+                self.send_call(session_id, ActorCall::Interrupt);
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    async fn answer(&mut self, answer: AnswerItem, origin: Origin) {
+        let command = answer.command;
+        // The secret, if any, is dropped with this binding; it never reaches a log, an
+        // event or a driver.
+        let (recorded, secret) = answer.answer.into_record();
+        drop(secret);
+        let item_ref = answer.item;
+        let Some(open) = self.items.get(&item_ref.id) else {
+            self.finish(command, Err(EngineError::UnknownItem(item_ref)));
+            return;
+        };
+        let (chat, session_id, kind, req) =
+            (open.chat, open.session, open.kind.clone(), open.req.clone());
+        let live = session_id
+            .and_then(|session| self.sessions.get(&session))
+            .is_some_and(|run| run.liveness == Liveness::Live);
+        if !live {
+            let at = self.now();
+            let mut pending = Pending::new(at, None);
+            pending.push(
+                &self.seqs,
+                Aggregate::NeedsYou(item_ref.id),
+                Actor::Engine,
+                p::NeedsYouVoided {
+                    reason: VoidReason::SessionLost,
+                },
+            );
+            let _ = self.commit(pending, None).await;
+            self.items.remove(&item_ref.id);
+            self.finish(
+                command,
+                Err(EngineError::Stale {
+                    item: item_ref,
+                    state: crate::error::StaleState::Voided,
+                }),
+            );
+            return;
+        }
+        let caps = session_id
+            .and_then(|session| self.sessions.get(&session))
+            .map_or_else(Capabilities::none, |run| run.caps.clone());
+        if let Err(err) = crate::permission::check_answer(&kind, &recorded, &caps) {
+            self.finish(command, Err(err));
+            return;
+        }
+        if matches!(
+            recorded,
+            simmr_proto::RecordedAnswer::Question(_) | simmr_proto::RecordedAnswer::Plan(_)
+        ) {
+            self.finish(
+                command,
+                Err(EngineError::NotImplemented("this kind of answer")),
+            );
+            return;
+        }
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::NeedsYou(item_ref.id),
+            origin.actor(),
+            p::NeedsYouAnswered {
+                by: origin.answerer(),
+                answer: recorded.clone(),
+            },
+        );
+        let answered_id = pending.events.last().map(|event| event.event_id);
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                self.items.remove(&item_ref.id);
+                if let (
+                    Some(created_by),
+                    simmr_proto::RecordedAnswer::Permission(
+                        simmr_proto::PermissionDecision::AllowAlways { matcher },
+                    ),
+                ) = (answered_id, &recorded)
+                {
+                    self.rules.insert(crate::permission::PermissionRule {
+                        created_by,
+                        chat,
+                        matcher: matcher.clone(),
+                    });
+                }
+                self.finish(command, Ok(reply));
+                if let (Some(session_id), Some(reply)) =
+                    (session_id, crate::permission::agent_reply(&recorded))
+                {
+                    self.send_call(session_id, ActorCall::Respond { req, reply });
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.finish(command, Err(err)),
+        }
+    }
+
+    // ---- driver events ----------------------------------------------------------------
+
+    async fn driver_event(&mut self, session_id: SessionId, event: DriverEvent) {
+        let Some(run) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if run.ended || run.ended_by_engine {
+            return;
+        }
+        let chat = run.chat;
+        let at = self.now();
+        match event {
+            DriverEvent::NativeSessionAssigned { native } => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.native = Some(native);
+                }
+            }
+            DriverEvent::TurnStarted { inputs } => {
+                self.on_turn_started(session_id, inputs, at).await;
+            }
+            DriverEvent::InputFolded { input } => {
+                self.on_input_folded(session_id, input, at).await;
+            }
+            DriverEvent::TextDelta { item, text, .. } => self.on_text(session_id, item, text, at),
+            DriverEvent::ThinkingDelta {
+                item,
+                text,
+                estimated_tokens,
+                ..
+            } => self.on_thinking(session_id, item, text, estimated_tokens, at),
+            DriverEvent::ToolOutputDelta { item, text } => {
+                self.on_tool_output(session_id, item, text);
+            }
+            DriverEvent::ItemCompleted { item, body, .. } => {
+                self.on_item_completed(session_id, item, body, at).await;
+            }
+            DriverEvent::ToolCallStarted {
+                item, tool, name, ..
+            } => self.on_tool_started(session_id, item, tool, name, at),
+            DriverEvent::ToolCallInput {
+                item,
+                title,
+                subject,
+                ..
+            } => {
+                self.on_tool_input(session_id, item, title, subject, at)
+                    .await
+            }
+            DriverEvent::ToolCallProgress { .. } => {}
+            DriverEvent::ToolCallFinished {
+                item,
+                outcome,
+                output,
+            } => {
+                self.on_tool_finished(session_id, item, outcome, output, at)
+                    .await
+            }
+            DriverEvent::PermissionRequested {
+                req,
+                item,
+                tool,
+                subject,
+                reason,
+                ..
+            } => {
+                self.on_permission(session_id, chat, req, item, tool, subject, reason, at)
+                    .await;
+            }
+            DriverEvent::QuestionAsked {
+                req,
+                item,
+                questions,
+            } => {
+                let kind = NeedsYouKind::Question { questions };
+                self.on_request(session_id, chat, req, item, kind, at).await;
+            }
+            DriverEvent::PlanReady { req, item, plan } => {
+                let kind = NeedsYouKind::Plan { plan };
+                self.on_request(session_id, chat, req, item, kind, at).await;
+            }
+            DriverEvent::RequestCancelled { req } => {
+                self.on_cancelled(session_id, req, at).await;
+            }
+            DriverEvent::PermissionAutoDenied { item, tool, reason } => {
+                self.on_auto_denied(session_id, item, tool, reason, at)
+                    .await
+            }
+            DriverEvent::ContextUpdated { context } => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.context = Some(context);
+                }
+            }
+            DriverEvent::LimitsObserved { limits } => {
+                let reading = crate::convert::limits_of(&limits);
+                let mut pending = Pending::new(at, None);
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::LimitsObserved { reading },
+                );
+                self.commit_event(session_id, pending).await;
+            }
+            DriverEvent::ConfigChanged {
+                model,
+                effort,
+                mode,
+            } => {
+                self.on_config_changed(session_id, model, effort, mode, at)
+                    .await
+            }
+            DriverEvent::Compacting => {}
+            DriverEvent::Compacted { before, after, .. } => {
+                self.on_compacted(session_id, before, after, at).await;
+            }
+            DriverEvent::TurnEnded {
+                inputs,
+                reason,
+                usage,
+                cost,
+                duration_ms,
+            } => {
+                self.on_turn_ended(session_id, inputs, reason, usage, cost, duration_ms, at)
+                    .await;
+            }
+            DriverEvent::Notice { kind, .. } => {
+                tracing::debug!(kind = ?kind, "agent notice");
+            }
+            DriverEvent::Error(error) => self.on_agent_error(session_id, error, at).await,
+            DriverEvent::SessionEnded { .. } => {
+                self.lose_session(session_id, false).await;
+            }
+        }
+    }
+
+    async fn on_turn_started(
+        &mut self,
+        session_id: SessionId,
+        inputs: Vec<InputId>,
+        at: Timestamp,
+    ) {
+        self.flush_session(session_id);
+        let mut pending = Pending::new(at, None);
+        let mut removed = Vec::new();
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            if run.turn.is_some() {
+                let end = TurnClose {
+                    turn: run.turn.take().map(|turn| turn.idx),
+                    reason: p::TurnEndReason::Failed,
+                    usage: Usage::default(),
+                    cost: p::TurnCost::Lost,
+                    context: run.context,
+                    duration_ms: 0,
+                    void: VoidReason::SessionLost,
+                    only_turn: None,
+                };
+                removed.extend(close_turn_into(
+                    &mut pending,
+                    &self.seqs,
+                    session_id,
+                    run,
+                    &mut self.items,
+                    end,
+                ));
+            }
+            let turn = TurnIdx::new(run.next_turn);
+            run.next_turn += 1;
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::TurnStarted { turn },
+            );
+            for input in &inputs {
+                let Some(record) = run.inputs.get_mut(input) else {
+                    tracing::debug!(input = %input, "a turn named an input this engine did not send");
+                    continue;
+                };
+                if record.journaled {
+                    continue;
+                }
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    record.origin.actor(),
+                    p::ItemCompleted {
+                        idx: record.idx,
+                        turn,
+                        at: record.at,
+                        content: ItemContent::User {
+                            message: record.message.clone(),
+                            whisper: false,
+                        },
+                    },
+                );
+                record.journaled = true;
+                removed.push(record.idx);
+            }
+            run.sent.retain(|id| !inputs.contains(id));
+            run.turn = Some(Turn { idx: turn });
+        }
+        if self.commit_event(session_id, pending).await {
+            for idx in removed {
+                self.remove_live_item(session_id, idx);
+            }
+        }
+    }
+
+    async fn on_input_folded(&mut self, session_id: SessionId, input: InputId, at: Timestamp) {
+        self.flush_session(session_id);
+        let mut pending = Pending::new(at, None);
+        let removed;
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let turn = run.current_turn();
+            let Some(record) = run.inputs.get_mut(&input) else {
+                return;
+            };
+            if record.journaled {
+                return;
+            }
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                record.origin.actor(),
+                p::ItemCompleted {
+                    idx: record.idx,
+                    turn,
+                    at: record.at,
+                    content: ItemContent::User {
+                        message: record.message.clone(),
+                        whisper: true,
+                    },
+                },
+            );
+            record.journaled = true;
+            removed = record.idx;
+            run.sent.retain(|id| *id != input);
+        }
+        if self.commit_event(session_id, pending).await {
+            self.remove_live_item(session_id, removed);
+        }
+    }
+
+    fn on_text(&mut self, session_id: SessionId, key: ItemKey, text: String, at: Timestamp) {
+        let session_ref = SessionRef::new(HostId::LOCAL, session_id);
+        let pos = self.pos;
+        let live_view = &self.live;
+        let sink = &*self.sink;
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if let Some(item) = run.live.get_mut(&key) {
+            item.text.push_str(&text);
+            item.pending.push_str(&text);
+            if item.last.elapsed() >= TEXT_DELTA_INTERVAL {
+                let pending = std::mem::take(&mut item.pending);
+                if let Some(seq) = live_view.append_text(session_ref, item.idx, &pending) {
+                    sink.live(LiveDelta {
+                        topic: transcript_topic(session_ref),
+                        delta: TopicDelta::Transcript(TranscriptDelta::TextDelta {
+                            item: item.idx,
+                            text: pending,
+                        }),
+                        as_of: pos,
+                        live_seq: seq,
+                    });
+                    item.last = Instant::now();
+                }
+            }
+            return;
+        }
+        let idx = reserve(run);
+        run.keys.insert(key.clone(), idx);
+        let turn = run.current_turn();
+        let item = TranscriptItem {
+            idx,
+            turn,
+            at,
+            state: simmr_proto::ItemState::Streaming,
+            body: ItemBody::Assistant { text: text.clone() },
+        };
+        run.live.insert(
+            key,
+            LiveItem {
+                idx,
+                kind: LiveKind::Assistant,
+                text,
+                pending: String::new(),
+                tokens: None,
+                last: Instant::now(),
+                appended: 0,
+                journaled: false,
+            },
+        );
+        let seq = live_view.upsert_item(session_ref, item.clone());
+        sink.live(LiveDelta {
+            topic: transcript_topic(session_ref),
+            delta: TopicDelta::Transcript(TranscriptDelta::ItemAppended(item)),
+            as_of: pos,
+            live_seq: seq,
+        });
+    }
+
+    fn on_thinking(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        text: Option<String>,
+        estimated_tokens: Option<u32>,
+        at: Timestamp,
+    ) {
+        let session_ref = SessionRef::new(HostId::LOCAL, session_id);
+        let pos = self.pos;
+        let live_view = &self.live;
+        let sink = &*self.sink;
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if let Some(item) = run.live.get_mut(&key) {
+            if let Some(tokens) = estimated_tokens {
+                item.tokens = Some(tokens);
+            }
+            let Some(text) = text else {
+                return;
+            };
+            item.text.push_str(&text);
+            item.pending.push_str(&text);
+            if item.last.elapsed() >= TEXT_DELTA_INTERVAL {
+                let pending = std::mem::take(&mut item.pending);
+                if let Some(seq) = live_view.append_text(session_ref, item.idx, &pending) {
+                    sink.live(LiveDelta {
+                        topic: transcript_topic(session_ref),
+                        delta: TopicDelta::Transcript(TranscriptDelta::ThinkingDelta {
+                            item: item.idx,
+                            text: Some(pending),
+                            estimated_tokens: item.tokens,
+                        }),
+                        as_of: pos,
+                        live_seq: seq,
+                    });
+                    item.last = Instant::now();
+                }
+            }
+            return;
+        }
+        let idx = reserve(run);
+        run.keys.insert(key.clone(), idx);
+        let turn = run.current_turn();
+        let item = TranscriptItem {
+            idx,
+            turn,
+            at,
+            state: simmr_proto::ItemState::Streaming,
+            body: ItemBody::Thinking { text: text.clone() },
+        };
+        run.live.insert(
+            key,
+            LiveItem {
+                idx,
+                kind: LiveKind::Thinking,
+                text: text.unwrap_or_default(),
+                pending: String::new(),
+                tokens: estimated_tokens,
+                last: Instant::now(),
+                appended: 0,
+                journaled: false,
+            },
+        );
+        let seq = live_view.upsert_item(session_ref, item.clone());
+        sink.live(LiveDelta {
+            topic: transcript_topic(session_ref),
+            delta: TopicDelta::Transcript(TranscriptDelta::ItemAppended(item)),
+            as_of: pos,
+            live_seq: seq,
+        });
+    }
+
+    fn on_tool_output(&mut self, session_id: SessionId, key: ItemKey, text: String) {
+        let limit = crate::TOOL_OUTPUT_INLINE;
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let Some(item) = run.live.get_mut(&key) else {
+            return;
+        };
+        if item.kind != LiveKind::Tool {
+            return;
+        }
+        let room = limit.saturating_sub(item.appended);
+        if room == 0 {
+            return;
+        }
+        let mut end = text.len().min(room);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            return;
+        }
+        let piece = &text[..end];
+        item.appended += end;
+        item.text.push_str(piece);
+        item.pending.push_str(piece);
+        if item.last.elapsed() >= TEXT_DELTA_INTERVAL {
+            self.flush_live(session_id, &key);
+        }
+    }
+
+    async fn on_item_completed(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        body: BlockBody,
+        at: Timestamp,
+    ) {
+        self.flush_live_key(session_id, &key);
+        let mut pending = Pending::new(at, None);
+        let idx_out;
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = index_of(run, &key);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Agent {
+                    session: session_id,
+                },
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: crate::convert::block_content(body),
+                },
+            );
+            run.live.remove(&key);
+            idx_out = idx;
+        }
+        if self.commit_event(session_id, pending).await {
+            self.remove_live_item(session_id, idx_out);
+        }
+    }
+
+    fn on_tool_started(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        tool: ToolKind,
+        name: String,
+        at: Timestamp,
+    ) {
+        let session_ref = SessionRef::new(HostId::LOCAL, session_id);
+        let pos = self.pos;
+        let live_view = &self.live;
+        let sink = &*self.sink;
+        let Some(run) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let idx = index_of(run, &key);
+        run.tools.insert(
+            key.clone(),
+            ToolState {
+                idx,
+                tool: tool.clone(),
+                name: name.clone(),
+                title: name.clone(),
+                subject: None,
+                journaled: false,
+            },
+        );
+        let turn = run.current_turn();
+        let item = TranscriptItem {
+            idx,
+            turn,
+            at,
+            state: simmr_proto::ItemState::Streaming,
+            body: ItemBody::ToolCall(ToolCall {
+                tool,
+                name: name.clone(),
+                title: name,
+                subject: None,
+                outcome: None,
+                output: None,
+            }),
+        };
+        run.live.insert(
+            key,
+            LiveItem {
+                idx,
+                kind: LiveKind::Tool,
+                text: String::new(),
+                pending: String::new(),
+                tokens: None,
+                last: Instant::now(),
+                appended: 0,
+                journaled: false,
+            },
+        );
+        let seq = live_view.upsert_item(session_ref, item.clone());
+        sink.live(LiveDelta {
+            topic: transcript_topic(session_ref),
+            delta: TopicDelta::Transcript(TranscriptDelta::ItemAppended(item)),
+            as_of: pos,
+            live_seq: seq,
+        });
+    }
+
+    async fn on_tool_input(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        title: String,
+        subject: Option<String>,
+        at: Timestamp,
+    ) {
+        self.flush_live_key(session_id, &key);
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let turn = run.current_turn();
+            let Some(state) = run.tools.get_mut(&key) else {
+                return;
+            };
+            state.title.clone_from(&title);
+            state.subject.clone_from(&subject);
+            let call = ToolCall {
+                tool: state.tool.clone(),
+                name: state.name.clone(),
+                title,
+                subject,
+                outcome: None,
+                output: None,
+            };
+            let idx = state.idx;
+            if state.journaled {
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Agent {
+                        session: session_id,
+                    },
+                    p::ItemUpdated {
+                        idx,
+                        content: ItemContent::ToolCall(call),
+                    },
+                );
+            } else {
+                state.journaled = true;
+                if let Some(live) = run.live.get_mut(&key) {
+                    live.journaled = true;
+                }
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Agent {
+                        session: session_id,
+                    },
+                    p::ItemCompleted {
+                        idx,
+                        turn,
+                        at,
+                        content: ItemContent::ToolCall(call),
+                    },
+                );
+            }
+        }
+        self.commit_event(session_id, pending).await;
+    }
+
+    async fn on_tool_finished(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        outcome: simmr_proto::ToolOutcome,
+        output: simmr_driver::ToolResult,
+        at: Timestamp,
+    ) {
+        self.flush_live_key(session_id, &key);
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let (idx, tool, name, title, subject, journaled) = match run.tools.get(&key) {
+                Some(state) => (
+                    state.idx,
+                    state.tool.clone(),
+                    state.name.clone(),
+                    state.title.clone(),
+                    state.subject.clone(),
+                    state.journaled,
+                ),
+                None => (
+                    index_of(run, &key),
+                    ToolKind::Other(String::new()),
+                    String::new(),
+                    String::new(),
+                    None,
+                    false,
+                ),
+            };
+            let turn = run.current_turn();
+            if !journaled {
+                if let Some(state) = run.tools.get_mut(&key) {
+                    state.journaled = true;
+                }
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Agent {
+                        session: session_id,
+                    },
+                    p::ItemCompleted {
+                        idx,
+                        turn,
+                        at,
+                        content: ItemContent::ToolCall(ToolCall {
+                            tool: tool.clone(),
+                            name: name.clone(),
+                            title: title.clone(),
+                            subject: subject.clone(),
+                            outcome: None,
+                            output: None,
+                        }),
+                    },
+                );
+            }
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Agent {
+                    session: session_id,
+                },
+                p::ItemUpdated {
+                    idx,
+                    content: ItemContent::ToolCall(ToolCall {
+                        tool,
+                        name,
+                        title,
+                        subject,
+                        outcome: Some(outcome),
+                        output: Some(crate::convert::tool_output(&output)),
+                    }),
+                },
+            );
+        }
+        if self.commit_event(session_id, pending).await {
+            self.remove_live_item(session_id, {
+                let idx = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|run| run.tools.get(&key))
+                    .map(|state| state.idx);
+                match idx {
+                    Some(idx) => idx,
+                    None => return,
+                }
+            });
+        }
+    }
+
+    /// The tool call of `key`, journaled first if it is not yet.
+    fn ensure_tool_journaled(
+        &mut self,
+        pending: &mut Pending,
+        session_id: SessionId,
+        key: &ItemKey,
+        at: Timestamp,
+    ) {
+        let turn = self.current_turn_of(session_id);
+        if let Some(run) = self.sessions.get_mut(&session_id)
+            && let Some(state) = run.tools.get_mut(key)
+            && !state.journaled
+        {
+            state.journaled = true;
+            if let Some(live) = run.live.get_mut(key) {
+                live.journaled = true;
+            }
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Agent {
+                    session: session_id,
+                },
+                p::ItemCompleted {
+                    idx: state.idx,
+                    turn,
+                    at,
+                    content: ItemContent::ToolCall(ToolCall {
+                        tool: state.tool.clone(),
+                        name: state.name.clone(),
+                        title: state.title.clone(),
+                        subject: state.subject.clone(),
+                        outcome: None,
+                        output: None,
+                    }),
+                },
+            );
+        }
+    }
+
+    fn current_turn_of(&self, session_id: SessionId) -> TurnIdx {
+        self.sessions
+            .get(&session_id)
+            .map_or(TurnIdx::new(0), SessionRun::current_turn)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call per driver event, whose fields are the arguments"
+    )]
+    async fn on_permission(
+        &mut self,
+        session_id: SessionId,
+        chat: ChatId,
+        req: AgentRequestId,
+        key: ItemKey,
+        tool: ToolKind,
+        subject: String,
+        reason: Option<String>,
+        at: Timestamp,
+    ) {
+        self.flush_session(session_id);
+        let mut pending = Pending::new(at, None);
+        self.ensure_tool_journaled(&mut pending, session_id, &key, at);
+        let kind = NeedsYouKind::Permission {
+            tool: tool.clone(),
+            subject: subject.clone(),
+            reason,
+            host_name: self.config.host_name.clone(),
+        };
+        self.raise_item(&mut pending, session_id, chat, req, kind, at)
+            .await;
+    }
+
+    async fn on_request(
+        &mut self,
+        session_id: SessionId,
+        chat: ChatId,
+        req: AgentRequestId,
+        key: ItemKey,
+        kind: NeedsYouKind,
+        at: Timestamp,
+    ) {
+        self.flush_session(session_id);
+        let mut pending = Pending::new(at, None);
+        self.ensure_tool_journaled(&mut pending, session_id, &key, at);
+        self.raise_item(&mut pending, session_id, chat, req, kind, at)
+            .await;
+    }
+
+    /// Journals a needs-you item and remembers it, or answers it by a rule in the same
+    /// commit.
+    async fn raise_item(
+        &mut self,
+        pending: &mut Pending,
+        session_id: SessionId,
+        chat: ChatId,
+        req: AgentRequestId,
+        kind: NeedsYouKind,
+        _at: Timestamp,
+    ) {
+        let mut respond = false;
+        let mut answer = None;
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            let id = NeedsYouId::generate();
+            let place = p::ItemPlace {
+                session: SessionRef::new(HostId::LOCAL, session_id),
+                turn,
+                item: idx,
+            };
+            pending.push(
+                &self.seqs,
+                Aggregate::NeedsYou(id),
+                Actor::Agent {
+                    session: session_id,
+                },
+                p::NeedsYouRaised {
+                    place: Some(place),
+                    owner: NeedsYouOwner::Chat(chat),
+                    asker: self.config.asker.clone(),
+                    kind: kind.clone(),
+                },
+            );
+            let rule = match &kind {
+                NeedsYouKind::Permission { tool, subject, .. } => self
+                    .rules
+                    .find(chat, tool, subject)
+                    .map(|rule| rule.created_by),
+                NeedsYouKind::Question { .. } | NeedsYouKind::Plan { .. } => None,
+            };
+            match rule {
+                Some(created_by) => {
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::NeedsYou(id),
+                        Actor::Rule { created_by },
+                        p::NeedsYouAnswered {
+                            by: simmr_proto::Answerer::Rule,
+                            answer: simmr_proto::RecordedAnswer::Permission(
+                                simmr_proto::PermissionDecision::AllowOnce,
+                            ),
+                        },
+                    );
+                    respond = true;
+                    answer = Some(req);
+                }
+                None => {
+                    self.items.insert(
+                        id,
+                        OpenItem {
+                            chat,
+                            session: Some(session_id),
+                            req,
+                            kind,
+                            turn,
+                        },
+                    );
+                }
+            }
+        }
+        let pending = pending.take();
+        if self.commit_event(session_id, pending).await
+            && respond
+            && let Some(req) = answer
+        {
+            self.send_call(
+                session_id,
+                ActorCall::Respond {
+                    req,
+                    reply: AgentReply::Allow,
+                },
+            );
+        }
+    }
+
+    async fn on_cancelled(&mut self, session_id: SessionId, req: AgentRequestId, at: Timestamp) {
+        let found = self
+            .items
+            .iter()
+            .find(|(_, open)| open.req == req)
+            .map(|(id, open)| (*id, open.session));
+        let Some((id, session)) = found else {
+            return;
+        };
+        let mut pending = Pending::new(at, None);
+        pending.push(
+            &self.seqs,
+            Aggregate::NeedsYou(id),
+            session.map_or(Actor::Engine, |session| Actor::Agent { session }),
+            p::NeedsYouVoided {
+                reason: VoidReason::Withdrawn,
+            },
+        );
+        if self.commit_event(session_id, pending).await {
+            self.items.remove(&id);
+        }
+    }
+
+    async fn on_auto_denied(
+        &mut self,
+        session_id: SessionId,
+        key: ItemKey,
+        tool: String,
+        reason: String,
+        at: Timestamp,
+    ) {
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let (idx, journaled) = match run.tools.get(&key) {
+                Some(state) => (state.idx, state.journaled),
+                None => (index_of(run, &key), false),
+            };
+            let turn = run.current_turn();
+            let call = ToolCall {
+                tool: ToolKind::Other(tool),
+                name: String::new(),
+                title: String::new(),
+                subject: None,
+                outcome: Some(simmr_proto::ToolOutcome::Denied),
+                output: Some(ToolOutput {
+                    text: reason,
+                    truncated: false,
+                    full: None,
+                }),
+            };
+            if journaled {
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Agent {
+                        session: session_id,
+                    },
+                    p::ItemUpdated {
+                        idx,
+                        content: ItemContent::ToolCall(call),
+                    },
+                );
+            } else {
+                if let Some(state) = run.tools.get_mut(&key) {
+                    state.journaled = true;
+                }
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Agent {
+                        session: session_id,
+                    },
+                    p::ItemCompleted {
+                        idx,
+                        turn,
+                        at,
+                        content: ItemContent::ToolCall(call),
+                    },
+                );
+            }
+        }
+        self.commit_event(session_id, pending).await;
+    }
+
+    async fn on_config_changed(
+        &mut self,
+        session_id: SessionId,
+        model: Option<ModelId>,
+        effort: Option<Effort>,
+        mode: Option<PermissionMode>,
+        at: Timestamp,
+    ) {
+        let config = {
+            let Some(run) = self.sessions.get(&session_id) else {
+                return;
+            };
+            let mut config = run.config.clone();
+            let mut changed = false;
+            if let Some(model) = model
+                && model != config.model
+            {
+                config.model = model;
+                changed = true;
+            }
+            if let Some(effort) = effort
+                && Some(effort) != config.effort
+            {
+                config.effort = Some(effort);
+                changed = true;
+            }
+            if let Some(mode) = mode
+                && mode != config.mode
+            {
+                config.mode = mode;
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+            config
+        };
+        let mut pending = Pending::new(at, None);
+        pending.push(
+            &self.seqs,
+            Aggregate::Session(session_id),
+            Actor::Agent {
+                session: session_id,
+            },
+            p::SessionConfigChanged {
+                config: config.clone(),
+            },
+        );
+        if self.commit_event(session_id, pending).await
+            && let Some(run) = self.sessions.get_mut(&session_id)
+        {
+            run.config = config;
+        }
+    }
+
+    async fn on_compacted(
+        &mut self,
+        session_id: SessionId,
+        before: u64,
+        after: u64,
+        at: Timestamp,
+    ) {
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::SessionCompacted { before, after },
+            );
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Marker(Marker::Compacted { before, after }),
+                },
+            );
+        }
+        self.commit_event(session_id, pending).await;
+    }
+
+    async fn on_agent_error(&mut self, session_id: SessionId, error: AgentError, at: Timestamp) {
+        let message = crate::convert::safe_error_message(&error);
+        let signed_out = matches!(error, AgentError::NotSignedIn);
+        tracing::debug!("the agent reported an error");
+        self.flush_session(session_id);
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Agent {
+                    session: session_id,
+                },
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Error { message },
+                },
+            );
+        }
+        self.commit_event(session_id, pending).await;
+        if signed_out && let Some(record) = self.records.get_mut(&self.agent_of(session_id)) {
+            record.entry.status = simmr_proto::AgentStatus::SignedOut;
+            let entry = record.entry.clone();
+            self.publish_agent(entry);
+        }
+    }
+
+    fn agent_of(&self, session_id: SessionId) -> AgentKind {
+        self.sessions
+            .get(&session_id)
+            .map_or(AgentKind::ClaudeCode, |run| run.agent)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call per driver event, whose fields are the arguments"
+    )]
+    async fn on_turn_ended(
+        &mut self,
+        session_id: SessionId,
+        inputs: Vec<InputId>,
+        reason: TurnEnd,
+        usage: Usage,
+        cost: TurnCost,
+        duration_ms: u64,
+        at: Timestamp,
+    ) {
+        self.flush_session(session_id);
+        let turn = self
+            .sessions
+            .get(&session_id)
+            .and_then(|run| run.turn.as_ref().map(|turn| turn.idx));
+        let Some(turn_idx) = turn else {
+            tracing::debug!(session = %session_id, "a turn ended without one open");
+            return;
+        };
+        let mut pending = Pending::new(at, None);
+        let mut removed = Vec::new();
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            for input in &inputs {
+                if let Some(record) = run.inputs.get_mut(input)
+                    && !record.journaled
+                {
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        record.origin.actor(),
+                        p::ItemCompleted {
+                            idx: record.idx,
+                            turn: turn_idx,
+                            at: record.at,
+                            content: ItemContent::User {
+                                message: record.message.clone(),
+                                whisper: record.whisper,
+                            },
+                        },
+                    );
+                    record.journaled = true;
+                    removed.push(record.idx);
+                }
+                run.sent.retain(|id| id != input);
+            }
+            let end = TurnClose {
+                turn: Some(turn_idx),
+                reason: crate::convert::turn_end_reason(reason),
+                usage,
+                cost: turn_cost(cost, reason),
+                context: run.context,
+                duration_ms,
+                void: VoidReason::Withdrawn,
+                only_turn: Some(turn_idx),
+            };
+            run.turn = None;
+            removed.extend(close_turn_into(
+                &mut pending,
+                &self.seqs,
+                session_id,
+                run,
+                &mut self.items,
+                end,
+            ));
+        }
+        if self.commit_event(session_id, pending).await {
+            for idx in removed {
+                self.remove_live_item(session_id, idx);
+            }
+            self.apply_pending_config(session_id).await;
+            self.release_held(session_id);
+        }
+    }
+
+    /// Sends the inputs held for a turn's end.
+    fn release_held(&mut self, session_id: SessionId) {
+        let held: Vec<(InputId, Vec<MessagePart>)> = {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            run.held
+                .drain(..)
+                .filter_map(|id| {
+                    run.inputs
+                        .get(&id)
+                        .map(|record| (id, record.message.parts.clone()))
+                })
+                .collect()
+        };
+        for (id, parts) in held {
+            self.send_call(session_id, ActorCall::Send(TurnInput { id, parts }));
+        }
+    }
+
+    /// Ends a session that ended on its own (or whose actor went away): closes its turn,
+    /// journals what was open and `session.lost`.
+    async fn lose_session(&mut self, session_id: SessionId, stop_actor: bool) {
+        let Some(run) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if run.ended || run.ended_by_engine {
+            return;
+        }
+        self.flush_session(session_id);
+        let at = self.now();
+        let mut pending = Pending::new(at, None);
+        let mut removed = Vec::new();
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            run.ended = true;
+            run.liveness = Liveness::Lost;
+            run.calls = None;
+            let turn = run.turn.take().map(|turn| turn.idx);
+            let end = TurnClose {
+                turn,
+                reason: p::TurnEndReason::Failed,
+                usage: Usage::default(),
+                cost: p::TurnCost::Lost,
+                context: run.context,
+                duration_ms: 0,
+                void: VoidReason::SessionLost,
+                only_turn: None,
+            };
+            removed.extend(close_turn_into(
+                &mut pending,
+                &self.seqs,
+                session_id,
+                run,
+                &mut self.items,
+                end,
+            ));
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::SessionLost {},
+            );
+        }
+        if self.commit_event(session_id, pending).await {
+            for idx in removed {
+                self.remove_live_item(session_id, idx);
+            }
+            if stop_actor {
+                self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
+            }
+        }
+    }
+
+    async fn actor_gone(&mut self, session_id: SessionId) {
+        self.lose_session(session_id, false).await;
+    }
+
+    async fn call_done(&mut self, session_id: SessionId, done: CallDone) {
+        match done {
+            CallDone::Send(result) => {
+                if let Err(err) = result {
+                    tracing::debug!(
+                        driver_error = crate::driver_error_kind(&err),
+                        "a send failed"
+                    );
+                }
+            }
+            CallDone::Respond(result) => {
+                if let Err(err) = result {
+                    tracing::debug!(
+                        driver_error = crate::driver_error_kind(&err),
+                        "a respond failed"
+                    );
+                }
+            }
+            CallDone::Interrupt(result) => {
+                if let Err(err) = result {
+                    tracing::debug!(
+                        driver_error = crate::driver_error_kind(&err),
+                        "an interrupt failed"
+                    );
+                }
+            }
+            CallDone::Configure { change, result } => {
+                self.configure_done(session_id, change, result).await;
+            }
+            CallDone::Shutdown(result) => {
+                if let Err(err) = result {
+                    tracing::debug!(
+                        driver_error = crate::driver_error_kind(&err),
+                        "a shutdown failed"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn configure_done(
+        &mut self,
+        session_id: SessionId,
+        change: SessionChange,
+        result: Result<(), DriverError>,
+    ) {
+        match result {
+            Ok(()) => {
+                let target = {
+                    let Some(run) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    if let Some(front) = run.config_calls.front()
+                        && *front == change
+                    {
+                        run.config_calls.pop_front();
+                    }
+                    if run.config_calls.is_empty() {
+                        run.config_target.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(config) = target {
+                    self.journal_config_applied(session_id, config).await;
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    driver_error = crate::driver_error_kind(&err),
+                    "the agent refused a configuration"
+                );
+                let refused = {
+                    let Some(run) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    run.config_calls.clear();
+                    run.config_target.take();
+                    run.config.clone()
+                };
+                self.journal_config_refused(session_id, refused).await;
+            }
+        }
+    }
+
+    async fn journal_config_applied(&mut self, session_id: SessionId, config: SessionConfig) {
+        let at = self.now();
+        let mut pending = Pending::new(at, None);
+        {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::SessionConfigChanged {
+                    config: config.clone(),
+                },
+            );
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Marker(Marker::ConfigChanged(config.clone())),
+                },
+            );
+        }
+        if self.commit_event(session_id, pending).await
+            && let Some(run) = self.sessions.get_mut(&session_id)
+        {
+            run.config = config;
+        }
+    }
+
+    async fn journal_config_refused(&mut self, session_id: SessionId, config: SessionConfig) {
+        let at = self.now();
+        let mut pending = Pending::new(at, None);
+        let chat = {
+            let Some(run) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let chat = run.chat;
+            let idx = reserve(run);
+            let turn = run.current_turn();
+            pending.push(
+                &self.seqs,
+                Aggregate::Session(session_id),
+                Actor::Engine,
+                p::ItemCompleted {
+                    idx,
+                    turn,
+                    at,
+                    content: ItemContent::Error {
+                        message: "The agent refused the new settings.".to_owned(),
+                    },
+                },
+            );
+            pending.push(
+                &self.seqs,
+                Aggregate::Chat(chat),
+                Actor::Engine,
+                p::ChatConfigSet { config },
+            );
+            chat
+        };
+        let _ = chat;
+        self.commit_event(session_id, pending).await;
+    }
+
+    // ---- starts -----------------------------------------------------------------------
+
+    async fn started(&mut self, session_id: SessionId, info: Result<SessionInfo, DriverError>) {
+        let start = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|run| run.start.take());
+        let Some(start) = start else {
+            return;
+        };
+        if self.shutting_down {
+            self.quiet_stop(session_id);
+            return;
+        }
+        match info {
+            Ok(info) => self.start_ok(session_id, start, info).await,
+            Err(err) => self.start_failed(session_id, start, err).await,
+        }
+    }
+
+    /// Stops a session the engine will not journal: nothing was written for it yet.
+    fn quiet_stop(&mut self, session_id: SessionId) {
+        if let Some(run) = self.sessions.get_mut(&session_id) {
+            run.ended_by_engine = true;
+            run.liveness = Liveness::Ended;
+        }
+        self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
+    }
+
+    async fn start_ok(&mut self, session_id: SessionId, start: StartKind, info: SessionInfo) {
+        let agent = self.agent_of(session_id);
+        if let Some(record) = self.records.get(&agent) {
+            let updated = crate::agents::after_start(record, &info);
+            self.publish_agent(updated.entry.clone());
+            self.records.insert(agent, updated);
+        }
+        let caps = info.caps.clone();
+        let reported_native = info.native.clone();
+        match start {
+            StartKind::NewChat {
+                command,
+                message,
+                origin,
+                title,
+            } => {
+                let at = self.now();
+                let (chat, config, native) = {
+                    let Some(run) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    run.liveness = Liveness::Live;
+                    run.caps = caps;
+                    if let Some(native) = reported_native {
+                        run.native = Some(native);
+                    }
+                    (run.chat, run.config.clone(), run.native.clone())
+                };
+                let mut pending = Pending::new(at, Some(command));
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    origin.actor(),
+                    p::ChatCreated {
+                        title: title.clone(),
+                        host: HostId::LOCAL,
+                        config: config.clone(),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    origin.actor(),
+                    p::MessageSent {
+                        message: message.clone(),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::SessionStarted {
+                        owner: p::SessionOwner::Chat(chat),
+                        config: config.clone(),
+                        native_id: native.as_ref().map(ToString::to_string),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    Actor::Engine,
+                    p::SessionAttached {
+                        session: SessionRef::new(HostId::LOCAL, session_id),
+                    },
+                );
+                let applied = (
+                    command,
+                    AppliedReply::CreatedAtFirstEvent(simmr_proto::AnyId::Chat(chat)),
+                );
+                match self.commit(pending, Some(applied)).await {
+                    Ok(Some(reply)) => {
+                        self.chats.insert(
+                            chat,
+                            Chat {
+                                title,
+                                config,
+                                archived: false,
+                                session: Some(session_id),
+                            },
+                        );
+                        self.finish(command, Ok(reply));
+                        self.deliver(session_id, message, origin);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.finish(command, Err(err));
+                        self.quiet_stop(session_id);
+                    }
+                }
+            }
+            StartKind::Resume => {
+                let at = self.now();
+                let (chat, old_native, waiting) = {
+                    let Some(run) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    let old_native = run.native.clone();
+                    run.liveness = Liveness::Live;
+                    run.caps = caps;
+                    if let Some(native) = reported_native {
+                        run.native = Some(native);
+                    }
+                    if let Some(chat) = self.chats.get(&run.chat) {
+                        run.config.clone_from(&chat.config);
+                    }
+                    (run.chat, old_native, std::mem::take(&mut run.waiting))
+                };
+                let resumed = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|run| run.native.clone())
+                    .filter(|native| Some(native) != old_native.as_ref())
+                    .map(|native| native.to_string());
+                let mut waiting = waiting;
+                let Some(first) = waiting.pop_front() else {
+                    return;
+                };
+                let mut pending = Pending::new(at, Some(first.command));
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    first.origin.actor(),
+                    p::MessageSent {
+                        message: first.message.clone(),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::SessionResumed { native_id: resumed },
+                );
+                let applied = (
+                    first.command,
+                    AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+                );
+                match self.commit(pending, Some(applied)).await {
+                    Ok(Some(reply)) => {
+                        self.finish(first.command, Ok(reply));
+                        self.deliver(session_id, first.message, first.origin);
+                        for next in waiting {
+                            self.accept_send(
+                                session_id,
+                                chat,
+                                next.message,
+                                next.origin,
+                                next.command,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.finish(first.command, Err(copy_error(&err)));
+                        for next in waiting {
+                            self.finish(next.command, Err(copy_error(&err)));
+                        }
+                    }
+                }
+            }
+            StartKind::Fresh {
+                ended,
+                failed_resume,
+            } => {
+                let at = self.now();
+                let mut waiting = match self.sessions.get_mut(&session_id) {
+                    Some(run) => std::mem::take(&mut run.waiting),
+                    None => return,
+                };
+                let Some(first) = waiting.pop_front() else {
+                    return;
+                };
+                let chat = match self.sessions.get(&session_id) {
+                    Some(run) => run.chat,
+                    None => return,
+                };
+                let mut pending = Pending::new(at, Some(first.command));
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    first.origin.actor(),
+                    p::MessageSent {
+                        message: first.message.clone(),
+                    },
+                );
+                if let Some(ended) = ended {
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(ended),
+                        Actor::Engine,
+                        p::SessionEnded {},
+                    );
+                }
+                let (config, native) = {
+                    let Some(run) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    run.liveness = Liveness::Live;
+                    run.caps = caps;
+                    if let Some(native) = reported_native {
+                        run.native = Some(native);
+                    }
+                    (run.config.clone(), run.native.clone())
+                };
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::SessionStarted {
+                        owner: p::SessionOwner::Chat(chat),
+                        config: config.clone(),
+                        native_id: native.as_ref().map(ToString::to_string),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Chat(chat),
+                    Actor::Engine,
+                    p::SessionAttached {
+                        session: SessionRef::new(HostId::LOCAL, session_id),
+                    },
+                );
+                if failed_resume {
+                    let idx = match self.sessions.get_mut(&session_id) {
+                        Some(run) => reserve(run),
+                        None => return,
+                    };
+                    let turn = self.current_turn_of(session_id);
+                    pending.push(
+                        &self.seqs,
+                        Aggregate::Session(session_id),
+                        Actor::Engine,
+                        p::ItemCompleted {
+                            idx,
+                            turn,
+                            at,
+                            content: ItemContent::Error {
+                                message: crate::convert::RESUME_FAILED.to_owned(),
+                            },
+                        },
+                    );
+                }
+                let applied = (
+                    first.command,
+                    AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+                );
+                match self.commit(pending, Some(applied)).await {
+                    Ok(Some(reply)) => {
+                        self.finish(first.command, Ok(reply));
+                        self.deliver(session_id, first.message, first.origin);
+                        for next in waiting {
+                            self.accept_send(
+                                session_id,
+                                chat,
+                                next.message,
+                                next.origin,
+                                next.command,
+                            )
+                            .await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.finish(first.command, Err(copy_error(&err)));
+                        for next in waiting {
+                            self.finish(next.command, Err(copy_error(&err)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn start_failed(&mut self, session_id: SessionId, start: StartKind, err: DriverError) {
+        tracing::debug!(
+            driver_error = crate::driver_error_kind(&err),
+            "starting a session failed"
+        );
+        match start {
+            StartKind::NewChat { command, .. } => {
+                self.sessions.remove(&session_id);
+                self.finish(
+                    command,
+                    Err(EngineError::Driver {
+                        context: "starting the session",
+                        source: err,
+                    }),
+                );
+            }
+            StartKind::Resume => {
+                let waiting = match self.sessions.get_mut(&session_id) {
+                    Some(run) => std::mem::take(&mut run.waiting),
+                    None => return,
+                };
+                if matches!(err, DriverError::Unavailable(_)) {
+                    let error = EngineError::Driver {
+                        context: "resuming the session",
+                        source: err,
+                    };
+                    let mut waiting = waiting;
+                    if let Some(first) = waiting.pop_front() {
+                        self.finish(first.command, Err(error));
+                    }
+                    for next in waiting {
+                        self.finish(
+                            next.command,
+                            Err(EngineError::AgentUnavailable {
+                                agent: self.agent_of(session_id),
+                                reason: Unavailable::UnknownVersion,
+                            }),
+                        );
+                    }
+                    if let Some(run) = self.sessions.get_mut(&session_id) {
+                        run.liveness = Liveness::Lost;
+                    }
+                    return;
+                }
+                let (chat, config) = match self.sessions.get(&session_id) {
+                    Some(run) => (
+                        run.chat,
+                        self.chats
+                            .get(&run.chat)
+                            .map(|chat| chat.config.clone())
+                            .unwrap_or_else(|| run.config.clone()),
+                    ),
+                    None => return,
+                };
+                if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
+                    for next in waiting {
+                        self.finish(next.command, Err(EngineError::ChatDirectory(err_of(&err))));
+                    }
+                    return;
+                }
+                let Some(setup) = self.setup_for(config.agent) else {
+                    return;
+                };
+                let new_session = SessionId::generate();
+                let native = NativeSessionId::new(Uuid::now_v7().to_string());
+                let spec = self.spec(
+                    setup,
+                    chat,
+                    new_session,
+                    &config,
+                    NativeStart::New { id: native.clone() },
+                );
+                let mut run = SessionRun::new(chat, config.agent, config);
+                run.liveness = Liveness::Starting;
+                run.native = Some(native);
+                run.waiting = waiting;
+                run.start = Some(StartKind::Fresh {
+                    ended: Some(session_id),
+                    failed_resume: true,
+                });
+                self.sessions.remove(&session_id);
+                self.sessions.insert(new_session, run);
+                if let Some(chat) = self.chats.get_mut(&chat) {
+                    chat.session = Some(new_session);
+                }
+                self.spawn_actor(new_session, spec);
+            }
+            StartKind::Fresh { .. } => {
+                let waiting = match self.sessions.get_mut(&session_id) {
+                    Some(run) => std::mem::take(&mut run.waiting),
+                    None => return,
+                };
+                let error = EngineError::Driver {
+                    context: "starting the session",
+                    source: err,
+                };
+                let copies: Vec<EngineError> =
+                    (1..waiting.len()).map(|_| copy_error(&error)).collect();
+                let mut waiting = waiting.into_iter();
+                if let Some(first) = waiting.next() {
+                    self.finish(first.command, Err(error));
+                }
+                for (next, copy) in waiting.zip(copies) {
+                    self.finish(next.command, Err(copy));
+                }
+            }
+        }
+    }
+
+    // ---- live deltas ------------------------------------------------------------------
+
+    fn flush_live_key(&mut self, session_id: SessionId, key: &ItemKey) {
+        let pending = self
+            .sessions
+            .get(&session_id)
+            .and_then(|run| run.live.get(key))
+            .is_some_and(|item| !item.pending.is_empty());
+        if pending {
+            self.flush_live(session_id, key);
+        }
+    }
+
+    // ---- shutdown ---------------------------------------------------------------------
+
+    async fn shutdown(&mut self, done: oneshot::Sender<()>) {
+        self.shutting_down = true;
+        let pending: Vec<CommandId> = self.pending.keys().copied().collect();
+        for command in pending {
+            self.finish(command, Err(EngineError::ShuttingDown));
+        }
+        let running: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, run)| run.turn.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for session_id in running {
+            self.send_call(session_id, ActorCall::Interrupt);
+        }
+        let deadline = Instant::now() + self.config.shutdown_grace;
+        while self.sessions.values().any(|run| run.turn.is_some()) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, self.inputs.recv()).await {
+                Ok(Some(Input::Shutdown { done })) => {
+                    let _ = done.send(());
+                }
+                Ok(Some(input)) => self.handle(input).await,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        // Turns that did not end in time are journaled interrupted.
+        let open: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, run)| run.turn.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for session_id in open {
+            self.flush_session(session_id);
+            let at = self.now();
+            let mut pending = Pending::new(at, None);
+            {
+                let Some(run) = self.sessions.get_mut(&session_id) else {
+                    continue;
+                };
+                let turn = run.turn.take().map(|turn| turn.idx);
+                let end = TurnClose {
+                    turn,
+                    reason: p::TurnEndReason::Interrupted,
+                    usage: Usage::default(),
+                    cost: p::TurnCost::Lost,
+                    context: run.context,
+                    duration_ms: 0,
+                    void: VoidReason::SessionLost,
+                    only_turn: None,
+                };
+                close_turn_into(
+                    &mut pending,
+                    &self.seqs,
+                    session_id,
+                    run,
+                    &mut self.items,
+                    end,
+                );
+            }
+            self.commit_event(session_id, pending).await;
+        }
+        // Suspend every live session in one commit, then stop it.
+        let live: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, run)| run.liveness == Liveness::Live)
+            .map(|(id, _)| *id)
+            .collect();
+        if !live.is_empty() {
+            let at = self.now();
+            let mut pending = Pending::new(at, None);
+            for session_id in &live {
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(*session_id),
+                    Actor::Engine,
+                    p::SessionSuspended {},
+                );
+            }
+            if self.commit(pending, None).await.is_ok() {
+                for session_id in &live {
+                    if let Some(run) = self.sessions.get_mut(session_id) {
+                        run.liveness = Liveness::Suspended;
+                        run.ended_by_engine = true;
+                    }
+                    self.send_call(*session_id, ActorCall::Shutdown(Shutdown::Graceful));
+                }
+            }
+        }
+        // Wait for the sessions to stop, then stop whatever is left (a start still in
+        // progress is dropped with its actor).
+        let mut remaining = live.len();
+        let deadline = Instant::now() + STOP_GRACE;
+        while remaining > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, self.inputs.recv()).await {
+                Ok(Some(Input::CallDone {
+                    done: CallDone::Shutdown(_),
+                    ..
+                })) => remaining -= 1,
+                Ok(Some(Input::Shutdown { done })) => {
+                    let _ = done.send(());
+                }
+                Ok(Some(input)) => self.handle(input).await,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        self.actors.abort_all();
+        while self.actors.join_next().await.is_some() {}
+        // Commands queued behind the shutdown are refused.
+        while let Ok(input) = self.inputs.try_recv() {
+            match input {
+                Input::Shutdown { done } => {
+                    let _ = done.send(());
+                }
+                input => self.handle(input).await,
+            }
+        }
+        let _ = done.send(());
+    }
+}
+
+/// A fresh I/O error with the same kind, for a second waiter of one failed command.
+fn err_of(source: &std::io::Error) -> std::io::Error {
+    std::io::Error::from(source.kind())
+}
+
+/// The next item index of a session.
+fn reserve(session: &mut SessionRun) -> ItemIdx {
+    let idx = ItemIdx::new(session.next_item);
+    session.next_item += 1;
+    idx
+}
+
+/// The index of `key`, reserving the next one when it is new.
+fn index_of(session: &mut SessionRun, key: &ItemKey) -> ItemIdx {
+    if let Some(idx) = session.keys.get(key) {
+        return *idx;
+    }
+    let idx = reserve(session);
+    session.keys.insert(key.clone(), idx);
+    idx
+}
+
+/// The driver changes between what is in effect and what the chat asks for, in the order
+/// the driver takes them: model, effort, mode.
+fn config_changes(current: &SessionConfig, wanted: &SessionConfig) -> Vec<SessionChange> {
+    let mut changes = Vec::new();
+    if wanted.model != current.model {
+        changes.push(SessionChange::Model(wanted.model.clone()));
+    }
+    if wanted.effort != current.effort
+        && let Some(effort) = wanted.effort
+    {
+        changes.push(SessionChange::Effort(effort));
+    }
+    if wanted.mode != current.mode {
+        changes.push(SessionChange::Mode(wanted.mode));
+    }
+    changes
+}
+
+/// A turn's cost as the journal records it: a failed turn the agent reported no cost for
+/// lost its cost.
+fn turn_cost(cost: TurnCost, reason: TurnEnd) -> p::TurnCost {
+    if reason == TurnEnd::Failed && cost == TurnCost::None {
+        return p::TurnCost::Lost;
+    }
+    crate::convert::cost_of(cost)
+}
+
+/// Closes a turn into `pending`: open live items, unjournaled user inputs the turn names,
+/// open needs-you items, usage and the turn's end. Returns the live indices to remove
+/// after the commit.
+fn close_turn_into(
+    pending: &mut Pending,
+    seqs: &HashMap<Aggregate, AggSeq>,
+    session_id: SessionId,
+    run: &mut SessionRun,
+    items: &mut HashMap<NeedsYouId, OpenItem>,
+    end: TurnClose,
+) -> Vec<ItemIdx> {
+    let at = pending.at;
+    let turn = end.turn;
+    let actor = Actor::Agent {
+        session: session_id,
+    };
+    let mut removed = Vec::new();
+    let mut keys: Vec<(ItemIdx, ItemKey)> = run
+        .live
+        .iter()
+        .map(|(key, item)| (item.idx, key.clone()))
+        .collect();
+    keys.sort_by_key(|(idx, _)| *idx);
+    for (_, key) in keys {
+        let Some(item) = run.live.remove(&key) else {
+            continue;
+        };
+        if item.journaled {
+            removed.push(item.idx);
+            continue;
+        }
+        let content = match item.kind {
+            LiveKind::Assistant => ItemContent::Assistant { text: item.text },
+            LiveKind::Thinking => ItemContent::Thinking {
+                text: (!item.text.is_empty()).then_some(item.text),
+            },
+            LiveKind::Tool => {
+                let (tool, name, title, subject) = match run.tools.get(&key) {
+                    Some(state) => (
+                        state.tool.clone(),
+                        state.name.clone(),
+                        state.title.clone(),
+                        state.subject.clone(),
+                    ),
+                    None => (
+                        ToolKind::Other(String::new()),
+                        String::new(),
+                        String::new(),
+                        None,
+                    ),
+                };
+                ItemContent::ToolCall(ToolCall {
+                    tool,
+                    name,
+                    title,
+                    subject,
+                    outcome: None,
+                    output: None,
+                })
+            }
+        };
+        pending.push(
+            seqs,
+            Aggregate::Session(session_id),
+            actor,
+            p::ItemCompleted {
+                idx: item.idx,
+                turn: turn.unwrap_or_else(|| run.current_turn()),
+                at,
+                content,
+            },
+        );
+        removed.push(item.idx);
+    }
+    let closed: Vec<NeedsYouId> = items
+        .iter()
+        .filter(|(_, open)| {
+            open.session == Some(session_id) && end.only_turn.is_none_or(|turn| open.turn == turn)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in closed {
+        items.remove(&id);
+        pending.push(
+            seqs,
+            Aggregate::NeedsYou(id),
+            Actor::Engine,
+            p::NeedsYouVoided { reason: end.void },
+        );
+    }
+    if let Some(turn) = end.turn {
+        pending.push(
+            seqs,
+            Aggregate::Session(session_id),
+            Actor::Engine,
+            p::UsageRecorded {
+                turn,
+                usage: end.usage,
+                cost: end.cost,
+                context: end.context,
+            },
+        );
+        pending.push(
+            seqs,
+            Aggregate::Session(session_id),
+            Actor::Engine,
+            p::TurnEnded {
+                turn,
+                reason: end.reason,
+                duration_ms: end.duration_ms,
+            },
+        );
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use simmr_proto::{CommandId, Message, Request, SendMessage};
@@ -506,7 +4474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_unfinished_loop_refuses_commands_and_shuts_down() {
+    async fn the_loop_answers_commands_until_it_shuts_down() {
         let (engine, handle) = Engine::new(parts());
         let task = tokio::spawn(engine.run());
         handle.ready().await.unwrap();
@@ -518,7 +4486,7 @@ mod tests {
         });
         let command = ChatCommand::from_request(request).unwrap();
         let error = handle.execute(command, Origin::Desktop).await.unwrap_err();
-        assert!(matches!(error, EngineError::NotImplemented("SendMessage")));
+        assert!(matches!(error, EngineError::UnknownChat(_)));
 
         handle.shutdown().await.unwrap();
         task.await.unwrap().unwrap();
