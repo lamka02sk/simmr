@@ -927,9 +927,10 @@ mod tests {
     async fn a_stuck_login_shell_is_killed_at_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
+        // A job of its own, waited for: killing only the shell would leave it running.
         let shell = shell_script(
             dir.path(),
-            &format!("echo $$ > {}\nsleep 30", pid_file.display()),
+            &format!("sleep 30 & echo $! > {}\nwait", pid_file.display()),
         );
         let reaper = Arc::new(ChildReaper::new());
         let started = std::time::Instant::now();
