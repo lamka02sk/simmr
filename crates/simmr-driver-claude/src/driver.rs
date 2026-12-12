@@ -41,17 +41,17 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use simmr_driver::{
     AccountKind, AgentOutput, AgentProbe, AgentReply, AgentRequestId, BoxFuture, BusyInput,
-    Capabilities, ConfigWhen, CostBasis, CostKind, Driver, DriverError, DriverEvent, DriverResult,
-    EffectiveSettings, ExitInfo, HostEnv, InputId, LimitStatus, LimitWindow, LimitsKind,
-    LimitsReading, NativeSessionId, NativeStart, QueryReply, Session, SessionChange,
-    SessionControl, SessionInfo, SessionQuery, SessionSpec, Shutdown, TurnInput, Unavailable,
-    VersionSupport, WindowKind,
+    Capabilities, ConfigWhen, CostBasis, CostKind, DirectSpawner, Driver, DriverError, DriverEvent,
+    DriverResult, EffectiveSettings, ExitInfo, HostEnv, InputId, LimitStatus, LimitWindow,
+    LimitsKind, LimitsReading, NativeSessionId, NativeStart, ProcessSpawner, QueryReply, Session,
+    SessionChange, SessionControl, SessionInfo, SessionLabels, SessionQuery, SessionSpec, Shutdown,
+    SpawnedChild, TurnInput, Unavailable, VersionSupport, WindowKind,
 };
 use simmr_proto::{
     AgentKind, ContextUse, MessagePart, ModelId, ModelInfo, PermissionMode, Timestamp,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::{self, WeakSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -63,14 +63,49 @@ use crate::version::{self, POLICY};
 use crate::wire;
 
 /// Runs Claude Code sessions.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ClaudeDriver;
+///
+/// Every process it starts, the agent and the `--version` probe, goes through its
+/// [`ProcessSpawner`]: [`DirectSpawner`] by default, the daemon's child reaper inside the
+/// daemon.
+#[derive(Clone)]
+pub struct ClaudeDriver {
+    spawner: Arc<dyn ProcessSpawner>,
+}
+
+impl std::fmt::Debug for ClaudeDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeDriver").finish_non_exhaustive()
+    }
+}
+
+impl Default for ClaudeDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ClaudeDriver {
-    /// A driver for the `claude` binary found by probing.
+    /// A driver for the `claude` binary found by probing, starting processes directly.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self {
+            spawner: Arc::new(DirectSpawner),
+        }
+    }
+
+    /// The same driver, starting every process through `spawner`.
+    ///
+    /// The daemon passes the spawner of its child reaper, so its reaper never collects an
+    /// exit status the driver waits for.
+    #[must_use]
+    pub fn with_spawner(mut self, spawner: Arc<dyn ProcessSpawner>) -> Self {
+        self.spawner = spawner;
+        self
+    }
+
+    /// The spawner in use.
+    fn spawner(&self) -> &dyn ProcessSpawner {
+        &*self.spawner
     }
 }
 
@@ -80,11 +115,11 @@ impl Driver for ClaudeDriver {
     }
 
     fn probe<'a>(&'a self, env: &'a HostEnv) -> BoxFuture<'a, DriverResult<AgentProbe>> {
-        Box::pin(async move { probe(env).await })
+        Box::pin(async move { probe(env, self.spawner()).await })
     }
 
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, DriverResult<Session>> {
-        Box::pin(async move { start(spec, Timings::STANDARD).await })
+        Box::pin(async move { start(spec, Timings::STANDARD, self.spawner()).await })
     }
 }
 
@@ -145,8 +180,8 @@ fn capabilities() -> Capabilities {
 ///
 /// The `--version` process is killed if it outlives [`VERSION_TIMEOUT`] or this future, and
 /// at most [`VERSION_OUTPUT_CAP`] bytes of each of its outputs are read.
-async fn probe(env: &HostEnv) -> DriverResult<AgentProbe> {
-    let version = match version_of(env).await {
+async fn probe(env: &HostEnv, spawner: &dyn ProcessSpawner) -> DriverResult<AgentProbe> {
+    let version = match version_of(env, spawner).await {
         Ok(version) => version,
         Err(DriverError::Unavailable(Unavailable::NotInstalled)) => {
             return Ok(AgentProbe {
@@ -178,6 +213,9 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of `claude --version`'s output is read.
 const VERSION_OUTPUT_CAP: u64 = 4096;
 
+/// How long a `claude --version` that timed out may take to die and be waited on.
+const VERSION_STOP: Duration = Duration::from_secs(1);
+
 /// Runs `claude --version` and reads the version. A version command that fails is an
 /// error even when it printed a version: a broken install can print one and still not run.
 ///
@@ -187,7 +225,10 @@ const VERSION_OUTPUT_CAP: u64 = 4096;
 /// it cannot be run, [`DriverError::StartFailed`] when it fails or prints nothing (its
 /// stderr kept apart from the message), and [`DriverError::Protocol`] when it hangs or
 /// prints something that is not a version.
-async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
+async fn version_of(
+    env: &HostEnv,
+    spawner: &dyn ProcessSpawner,
+) -> DriverResult<simmr_driver::AgentVersion> {
     let mut command = Command::new(&env.binary);
     command
         .arg("--version")
@@ -197,24 +238,24 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let mut child = match spawner.spawn(&mut command, &SessionLabels::default()) {
+        Ok(child) => child,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DriverError::Unavailable(Unavailable::NotInstalled));
+        }
+        Err(source) => {
+            return Err(DriverError::Io {
+                context: "running the agent's --version",
+                source,
+            });
+        }
+    };
     let run = async {
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Err(DriverError::Unavailable(Unavailable::NotInstalled));
-            }
-            Err(source) => {
-                return Err(DriverError::Io {
-                    context: "running the agent's --version",
-                    source,
-                });
-            }
-        };
         // Both pipes are read at once, so a child that fills one while the other is
         // being read cannot stall the probe.
         let (stdout, stderr) = tokio::join!(
-            read_capped(child.stdout.take()),
-            read_capped(child.stderr.take())
+            read_capped(child.take_stdout()),
+            read_capped(child.take_stderr())
         );
         let stdout = stdout?;
         let stderr = String::from_utf8_lossy(&stderr?).trim().to_owned();
@@ -227,6 +268,10 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
     let (stdout, stderr, status) = match tokio::time::timeout(VERSION_TIMEOUT, run).await {
         Ok(result) => result?,
         Err(_) => {
+            // The timeout dropped the reads; the process itself is killed and waited on,
+            // so its registration is released instead of staying tracked forever.
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(VERSION_STOP, child.wait()).await;
             return Err(DriverError::Protocol(
                 "the agent did not answer --version in time".to_owned(),
             ));
@@ -304,10 +349,14 @@ impl ProcessState {
 }
 
 /// Starts one Claude Code process and completes its handshake.
-async fn start(spec: SessionSpec, timings: Timings) -> DriverResult<Session> {
+async fn start(
+    spec: SessionSpec,
+    timings: Timings,
+    spawner: &dyn ProcessSpawner,
+) -> DriverResult<Session> {
     let thinking_flag = if spec.thinking == simmr_driver::ThinkingDisplay::Summary {
         // The hidden flag is passed only to versions it was tested with.
-        version_of(&spec.env)
+        version_of(&spec.env, spawner)
             .await
             .map(|version| version <= version::HIGHEST_TESTED)
             .unwrap_or(false)
@@ -335,31 +384,33 @@ async fn start(spec: SessionSpec, timings: Timings) -> DriverResult<Session> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = command.spawn().map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            DriverError::Unavailable(Unavailable::NotInstalled)
-        } else {
-            DriverError::Io {
-                context: "starting the agent",
-                source,
+    let mut child = spawner
+        .spawn(&mut command, &spec.labels)
+        .map_err(|source| {
+            if source.kind() == std::io::ErrorKind::NotFound {
+                DriverError::Unavailable(Unavailable::NotInstalled)
+            } else {
+                DriverError::Io {
+                    context: "starting the agent",
+                    source,
+                }
             }
-        }
-    })?;
+        })?;
     tracing::debug!(pid = child.id(), "spawned the agent");
-    let process = ProcessState::new(child.id(), timings);
+    let process = ProcessState::new(Some(child.id()), timings);
     // If this future is dropped before the session exists, the agent must not survive it.
     let mut guard = SpawnGuard {
         process: Arc::clone(&process),
         armed: true,
     };
 
-    let Some(stdin) = child.stdin.take() else {
+    let Some(stdin) = child.take_stdin() else {
         return Err(no_pipe("stdin"));
     };
-    let Some(stdout) = child.stdout.take() else {
+    let Some(stdout) = child.take_stdout() else {
         return Err(no_pipe("stdout"));
     };
-    let Some(stderr) = child.stderr.take() else {
+    let Some(stderr) = child.take_stderr() else {
         return Err(no_pipe("stderr"));
     };
 
@@ -914,8 +965,11 @@ struct Supervision {
 }
 
 /// Waits for the child, drains the readers, closes the stream and records the exit.
+///
+/// The [`SpawnedChild`] stays here until it has been waited on; its registration releases
+/// the pid only then.
 async fn supervise(
-    mut child: Child,
+    mut child: SpawnedChild,
     mut reader: JoinHandle<()>,
     mut stderr: JoinHandle<()>,
     shared: Supervision,
@@ -927,11 +981,13 @@ async fn supervise(
         exit,
         ring,
     } = shared;
-    let exit_info = child
-        .wait()
-        .await
-        .map(|status| exit_of(&status))
-        .unwrap_or_default();
+    let exit_info = match child.wait().await {
+        Ok(status) => exit_of(&status),
+        Err(err) => {
+            tracing::warn!(error = %err, "waiting for the agent failed");
+            ExitInfo::default()
+        }
+    };
     // From here on no signal may reach the group: its id can be given to another
     // process once the child is reaped.
     process.reaped.store(true, Ordering::SeqCst);
@@ -2627,6 +2683,9 @@ while :; do sleep 1; done
         answer: Duration::from_secs(2),
     };
 
+    /// The untracked spawner, for the tests that do not record spawns.
+    const DIRECT: DirectSpawner = DirectSpawner;
+
     #[test]
     fn the_standard_waits_are_10_5_and_10_seconds() {
         assert_eq!(Timings::STANDARD.interrupt_grace, Duration::from_secs(10));
@@ -2641,6 +2700,148 @@ while :; do sleep 1; done
                 text: text.to_owned(),
             }],
         }
+    }
+
+    /// A spawner that records every process it starts, then starts it untracked.
+    #[derive(Clone, Default)]
+    struct Recording {
+        inner: DirectSpawner,
+        spawns: Arc<Mutex<Vec<(String, SessionLabels)>>>,
+    }
+
+    impl ProcessSpawner for Recording {
+        fn spawn(
+            &self,
+            command: &mut Command,
+            label: &SessionLabels,
+        ) -> std::io::Result<SpawnedChild> {
+            let std_command = command.as_std();
+            let mut line = std_command.get_program().to_string_lossy().into_owned();
+            for arg in std_command.get_args() {
+                line.push(' ');
+                line.push_str(&arg.to_string_lossy());
+            }
+            lock(&self.spawns).push((line, *label));
+            self.inner.spawn(command, label)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_and_its_version_probe_go_through_the_spawner() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"if [ "$1" = "--version" ]; then
+echo '2.1.345 (Claude Code)'
+exit 0
+fi
+read -r first
+printf '%s\n' '{}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID)
+            ),
+        );
+        let recording = Recording::default();
+        let driver = ClaudeDriver::new().with_spawner(Arc::new(recording.clone()));
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        assert_eq!(
+            driver.probe(&env).await.unwrap().version,
+            Some(AgentVersion::new(2, 1, 345))
+        );
+        let labels = SessionLabels {
+            session: Some(simmr_proto::SessionId::from_uuid(Uuid::from_u128(0x5e55))),
+            chat: Some(simmr_proto::ChatId::from_uuid(Uuid::from_u128(0x0a7))),
+        };
+        let mut session_spec = spec(&scenario, dir.path());
+        session_spec.labels = labels;
+        let session = driver.start(session_spec).await.unwrap();
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+        let spawns = lock(&recording.spawns);
+        assert_eq!(spawns.len(), 2, "{spawns:?}");
+        assert!(spawns[0].0.contains("--version"), "{spawns:?}");
+        assert_eq!(
+            spawns[0].1,
+            SessionLabels::default(),
+            "a probe has no labels"
+        );
+        assert!(!spawns[1].0.contains("--version"), "{spawns:?}");
+        assert_eq!(
+            spawns[1].1, labels,
+            "the session's labels reach the spawner"
+        );
+    }
+
+    /// A spawner that counts the children it registered and has not released yet.
+    #[derive(Clone, Default)]
+    struct Registering {
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct Release(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl simmr_driver::ChildRegistration for Release {
+        fn unregister(self: Box<Self>) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ProcessSpawner for Registering {
+        fn spawn(
+            &self,
+            command: &mut Command,
+            _label: &SessionLabels,
+        ) -> std::io::Result<SpawnedChild> {
+            let child = command.spawn()?;
+            self.live.fetch_add(1, Ordering::SeqCst);
+            SpawnedChild::new(child, Box::new(Release(Arc::clone(&self.live))))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_registration_is_released_once_the_session_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"if [ "$1" = "--version" ]; then
+echo '2.1.345 (Claude Code)'
+exit 0
+fi
+read -r first
+printf '%s\n' '{}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID)
+            ),
+        );
+        let spawner = Registering::default();
+        let driver = ClaudeDriver::new().with_spawner(Arc::new(spawner.clone()));
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        driver.probe(&env).await.unwrap();
+        assert_eq!(spawner.live.load(Ordering::SeqCst), 0, "the probe");
+        let session = driver.start(spec(&scenario, dir.path())).await.unwrap();
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+        assert_eq!(spawner.live.load(Ordering::SeqCst), 0, "the agent");
+    }
+
+    #[tokio::test]
+    async fn a_hung_version_probe_releases_its_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(dir.path(), "exec sleep 30\n");
+        let spawner = Registering::default();
+        let driver = ClaudeDriver::new().with_spawner(Arc::new(spawner.clone()));
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        assert!(matches!(
+            driver.probe(&env).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            spawner.live.load(Ordering::SeqCst),
+            0,
+            "the killed probe was waited on and released"
+        );
     }
 
     /// Collects events up to and including `SessionEnded`.
@@ -2703,7 +2904,9 @@ while read -r line; do :; done
                 log.display()
             ),
         );
-        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let mut session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         session.control.send(input("go")).await.unwrap();
         session.control.interrupt().await.unwrap();
         let written = read_when_written(&log).await;
@@ -2741,7 +2944,9 @@ while read -r line; do :; done
                 initialize_response(FIRST_REQUEST_ID),
             ),
         );
-        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let mut session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         session.control.send(input_n(1, "first")).await.unwrap();
         loop {
             if let DriverEvent::TextDelta { .. } = next(&mut session).await {
@@ -2792,7 +2997,7 @@ case "$third" in *'"subtype":"interrupt"'*) ;; *) exit 4 ;; esac
 
     /// Interrupts a turn of `scenario` and returns every event to the session's end.
     async fn interrupt_and_collect(scenario: &Path, dir: &Path) -> Vec<DriverEvent> {
-        let session = start(spec(scenario, dir), FAST).await.unwrap();
+        let session = start(spec(scenario, dir), FAST, &DIRECT).await.unwrap();
         let Session {
             mut control,
             mut events,
@@ -2851,7 +3056,9 @@ while :; do sleep 1; done
             control,
             mut events,
             ..
-        } = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        } = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         drop(control);
         let seen = until_session_end(&mut events).await;
         assert_eq!(session_exit(&seen).signal, Some(9), "{seen:?}");
@@ -2861,7 +3068,9 @@ while :; do sleep 1; done
     async fn a_graceful_shutdown_kills_an_agent_that_ignores_sigterm() {
         let dir = tempfile::tempdir().unwrap();
         let scenario = deaf_agent(dir.path());
-        let session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         let exit = session.control.shutdown(Shutdown::Graceful).await.unwrap();
         assert_eq!(exit.signal, Some(9), "{exit:?}");
     }
@@ -2942,7 +3151,9 @@ while read -r line; do :; done
                 initialize_response(FIRST_REQUEST_ID),
             ),
         );
-        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let mut session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         session.control.send(input("plan it")).await.unwrap();
         let req = loop {
             if let DriverEvent::PlanReady { req, .. } = next(&mut session).await {
@@ -2985,7 +3196,9 @@ while read -r line; do :; done
                 log.display()
             ),
         );
-        let session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         let reply: Value = serde_json::from_str(read_when_written(&log).await.trim()).unwrap();
         assert_eq!(
             reply,
@@ -3096,7 +3309,9 @@ while read -r line; do :; done
                 LINE_CAP
             ),
         );
-        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let mut session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         session.control.send(input("go")).await.unwrap();
         let events = until_turn_end(&mut session).await;
         assert!(
@@ -3137,7 +3352,9 @@ while read -r line; do :; done
                 initialize_response(FIRST_REQUEST_ID),
             ),
         );
-        let mut session = start(spec(&scenario, dir.path()), FAST).await.unwrap();
+        let mut session = start(spec(&scenario, dir.path()), FAST, &DIRECT)
+            .await
+            .unwrap();
         session.control.send(input("go")).await.unwrap();
         let events = until_turn_end(&mut session).await;
         assert!(

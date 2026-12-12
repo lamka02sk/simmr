@@ -93,7 +93,7 @@ fn script() -> FakeScript {
 
 fn agents() -> AgentFactory {
     let fake = FakeDriver::new(script());
-    Arc::new(move || {
+    Arc::new(move |_reaper| {
         vec![AgentSetup {
             driver: Arc::new(fake.clone()),
             env: HostEnv {

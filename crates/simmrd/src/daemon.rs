@@ -68,9 +68,9 @@ pub fn take_activation(fd: &mut listenfd::ListenFd, requested: bool) -> Activati
     }
 }
 
-/// Builds the agents a daemon runs. Tests replace it to inject a fake agent; the daemon
-/// builds the real drivers with it.
-pub type AgentFactory = Arc<dyn Fn() -> Vec<AgentSetup> + Send + Sync>;
+/// Builds the agents a daemon runs, given the child reaper their processes register with.
+/// Tests replace it to inject a fake agent; the daemon builds the real drivers with it.
+pub type AgentFactory = Arc<dyn Fn(Arc<ChildReaper>) -> Vec<AgentSetup> + Send + Sync>;
 
 /// Environment variables the daemon removes before it hands its environment to an agent:
 /// the ones systemd sets for the daemon itself, which a child could use to pose as it, and
@@ -113,7 +113,7 @@ pub fn scrub_environment(vars: &mut EnvVars) {
 /// only on the shell's `PATH` (such as `~/.local/bin/claude`) is not found here; that
 /// capture belongs to a later package.
 #[must_use]
-pub fn default_agents() -> Vec<AgentSetup> {
+pub fn default_agents(reaper: Arc<ChildReaper>) -> Vec<AgentSetup> {
     let mut vars: EnvVars = std::env::vars_os().collect();
     scrub_environment(&mut vars);
     let binary = std::env::var_os("PATH")
@@ -123,8 +123,9 @@ pub fn default_agents() -> Vec<AgentSetup> {
                 .find(|candidate| candidate.is_file())
         })
         .unwrap_or_else(|| std::path::PathBuf::from("claude"));
+    let spawner = Arc::new(crate::reaper::ReaperSpawner::new(reaper));
     vec![AgentSetup {
-        driver: Arc::new(ClaudeDriver::new()),
+        driver: Arc::new(ClaudeDriver::new().with_spawner(spawner)),
         env: HostEnv { binary, vars },
         policy: POLICY,
     }]
@@ -212,7 +213,7 @@ pub async fn serve_with(
     let sink = Arc::new(SourceSink::pending());
     let (engine, handle) = Engine::new(EngineParts {
         store,
-        agents: agents(),
+        agents: agents(Arc::clone(&reaper)),
         sink: sink.clone(),
         config: EngineConfig::new(identity.host_name.clone(), chats_root),
         hooks: Arc::new(NoHooks) as Arc<dyn SpecHooks>,
