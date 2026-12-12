@@ -101,7 +101,7 @@ pub use actor::{Actor, DeviceRef};
 pub use aggregate::{AggKind, AggSeq, Aggregate};
 pub use blobs::{BlobStore, INLINE_LIMIT};
 pub use envelope::{
-    Appended, AppliedCommand, Change, Commit, Deltas, Envelope, NewEvent, StoredEvent,
+    Appended, AppliedCommand, AppliedReply, Change, Commit, Deltas, Envelope, NewEvent, StoredEvent,
 };
 pub use error::StoreError;
 pub use event::{Event, EventKind, EventPayload};

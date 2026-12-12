@@ -40,8 +40,8 @@ use std::time::Duration;
 use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use simmr_driver::{
-    AccountKind, AgentProbe, AgentReply, AgentRequestId, BoxFuture, BusyInput, Capabilities,
-    ConfigWhen, CostBasis, CostKind, Driver, DriverError, DriverEvent, DriverResult,
+    AccountKind, AgentOutput, AgentProbe, AgentReply, AgentRequestId, BoxFuture, BusyInput,
+    Capabilities, ConfigWhen, CostBasis, CostKind, Driver, DriverError, DriverEvent, DriverResult,
     EffectiveSettings, ExitInfo, HostEnv, InputId, LimitStatus, LimitWindow, LimitsKind,
     LimitsReading, NativeSessionId, NativeStart, QueryReply, Session, SessionChange,
     SessionControl, SessionInfo, SessionQuery, SessionSpec, Shutdown, TurnInput, Unavailable,
@@ -184,8 +184,9 @@ const VERSION_OUTPUT_CAP: u64 = 4096;
 /// # Errors
 ///
 /// [`Unavailable::NotInstalled`] when the binary does not exist, [`DriverError::Io`] when
-/// it cannot be run, and [`DriverError::Protocol`] when it fails, hangs or prints no
-/// version.
+/// it cannot be run, [`DriverError::StartFailed`] when it fails or prints nothing (its
+/// stderr kept apart from the message), and [`DriverError::Protocol`] when it hangs or
+/// prints something that is not a version.
 async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
     let mut command = Command::new(&env.binary);
     command
@@ -232,18 +233,19 @@ async fn version_of(env: &HostEnv) -> DriverResult<simmr_driver::AgentVersion> {
         }
     };
     if !status.success() {
-        return Err(DriverError::Protocol(format!(
-            "the agent's --version failed ({status}): {stderr}"
-        )));
+        return Err(DriverError::StartFailed {
+            reason: "the agent's --version failed",
+            stderr_tail: AgentOutput::new(stderr.to_string()),
+        });
     }
     let text = String::from_utf8_lossy(&stdout);
     let version = version::parse_version_output(&text).map_err(|_| {
         let reported = text.trim();
         if reported.is_empty() {
-            DriverError::Protocol(format!(
-                "the agent's --version printed nothing ({}): {stderr}",
-                status
-            ))
+            DriverError::StartFailed {
+                reason: "the agent's --version printed nothing",
+                stderr_tail: AgentOutput::new(stderr.to_string()),
+            }
         } else {
             DriverError::Protocol(format!("unreadable version output: {reported:?}"))
         }
@@ -508,12 +510,13 @@ async fn start(spec: SessionSpec, timings: Timings) -> DriverResult<Session> {
 /// The request id of the handshake, so the first control request is `simmr-2`.
 const FIRST_REQUEST_ID: &str = "simmr-1";
 
-/// Stops the agent after a failed handshake, and returns the reason with its stderr tail.
+/// Stops the agent after a failed handshake, and returns the reason with its stderr tail
+/// kept apart from the message.
 async fn failure(
     process: &ProcessState,
     exit: &mut watch::Receiver<Option<ExitInfo>>,
     ring: &Arc<Mutex<RingBuffer>>,
-    reason: &str,
+    reason: &'static str,
 ) -> DriverError {
     let step = process.timings.stop_step;
     signal_group(process, Signal::SIGTERM);
@@ -522,11 +525,9 @@ async fn failure(
         let _ = wait_for(exit, step).await;
     }
     let tail = lock(ring).tail();
-    let tail = tail.trim();
-    if tail.is_empty() {
-        DriverError::Protocol(reason.to_owned())
-    } else {
-        DriverError::Protocol(format!("{reason}: {tail}"))
+    DriverError::StartFailed {
+        reason,
+        stderr_tail: AgentOutput::new(tail.trim().to_owned()),
     }
 }
 
@@ -2153,10 +2154,14 @@ while read -r line; do :; done
         );
         let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
         match ClaudeDriver::new().probe(&env).await {
-            Err(DriverError::Protocol(message)) => {
-                assert!(message.contains("broken install"), "{message}");
+            Err(error @ DriverError::StartFailed { .. }) => {
+                assert!(!error.to_string().contains("broken install"), "{error}");
+                let DriverError::StartFailed { stderr_tail, .. } = error else {
+                    unreachable!()
+                };
+                assert!(stderr_tail.as_str().contains("broken install"));
             }
-            other => panic!("expected a protocol error, got {other:?}"),
+            other => panic!("expected a start failure, got {other:?}"),
         }
     }
 
@@ -2170,8 +2175,8 @@ while read -r line; do :; done
         );
         let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
         match ClaudeDriver::new().probe(&env).await {
-            Err(DriverError::Protocol(_)) => {}
-            other => panic!("expected a protocol error, got {other:?}"),
+            Err(DriverError::StartFailed { .. }) => {}
+            other => panic!("expected a start failure, got {other:?}"),
         }
     }
 
@@ -2184,11 +2189,11 @@ while read -r line; do :; done
         );
         let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
         match ClaudeDriver::new().probe(&env).await {
-            Err(DriverError::Protocol(message)) => {
-                let kept = message.matches("eeee").count() * 4;
+            Err(DriverError::StartFailed { stderr_tail, .. }) => {
+                let kept = stderr_tail.as_str().matches("eeee").count() * 4;
                 assert!(kept > 4000 && kept <= 4096, "{kept} bytes of stderr kept");
             }
-            other => panic!("expected a protocol error, got {other:?}"),
+            other => panic!("expected a start failure, got {other:?}"),
         }
     }
 
@@ -2360,10 +2365,14 @@ exit 1
             .start(with_mcp(spec(&scenario, dir.path())))
             .await
         {
-            Err(DriverError::Protocol(message)) => {
-                assert!(message.contains("the tail of stderr"), "{message}");
+            Err(error @ DriverError::StartFailed { .. }) => {
+                assert!(!format!("{error} {error:?}").contains("the tail of stderr"));
+                let DriverError::StartFailed { stderr_tail, .. } = error else {
+                    unreachable!()
+                };
+                assert!(stderr_tail.as_str().contains("the tail of stderr"));
             }
-            other => panic!("expected a protocol error, got {other:?}"),
+            other => panic!("expected a start failure, got {other:?}"),
         }
         assert!(!mcp_path(&argv).exists(), "the file is removed on error");
     }

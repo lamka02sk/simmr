@@ -7129,6 +7129,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "simmr-engine"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "simmr-driver",
+ "simmr-proto",
+ "simmr-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "simmr-proto"
 version = "0.0.0"
 dependencies = [
@@ -7177,6 +7193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "simmr-engine",
  "simmr-proto",
  "simmr-store",
  "tempfile",

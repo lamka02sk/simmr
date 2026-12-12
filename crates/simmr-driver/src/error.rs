@@ -41,6 +41,17 @@ pub enum DriverError {
     /// The agent answered something the driver cannot read.
     #[error("the agent broke its protocol: {0}")]
     Protocol(String),
+    /// Starting the agent, or running it to read its version, failed: it exited, hung or
+    /// answered nothing usable. The message is fixed text; what the agent wrote to stderr
+    /// is kept apart, never part of `Display` or `Debug`, so logging the error cannot leak
+    /// it.
+    #[error("{reason}")]
+    StartFailed {
+        /// What went wrong, as fixed text.
+        reason: &'static str,
+        /// The end of the agent's stderr, for a user who asks to see it.
+        stderr_tail: AgentOutput,
+    },
     /// The agent refused a control request, with its own explanation.
     #[error("the agent refused: {0}")]
     Refused(String),
@@ -64,6 +75,40 @@ pub enum DriverError {
     },
 }
 
+/// Text an agent wrote that Simmr does not control, such as its stderr.
+///
+/// It may print anything, a credential included, so `Debug` shows only its length and it
+/// implements neither `Display` nor `Serialize`. Code that shows it to the user reads
+/// [`AgentOutput::as_str`] on purpose.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AgentOutput(String);
+
+impl AgentOutput {
+    /// Wraps the agent's text.
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    /// The text, for showing to the user. Never log it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the agent wrote nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for AgentOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AgentOutput({} bytes)", self.0.len())
+    }
+}
+
 /// Why an agent cannot be used on a host.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unavailable {
@@ -81,4 +126,24 @@ pub enum Unavailable {
     /// The version could not be read from the agent's output.
     #[error("its version could not be read")]
     UnknownVersion,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_failure_never_prints_the_agent_s_stderr() {
+        let error = DriverError::StartFailed {
+            reason: "the agent stopped before its handshake",
+            stderr_tail: AgentOutput::new("token=canary-stderr-4Kq".to_owned()),
+        };
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("canary-stderr-4Kq"), "{shown}");
+        assert!(shown.contains("handshake"));
+        let DriverError::StartFailed { stderr_tail, .. } = &error else {
+            unreachable!()
+        };
+        assert_eq!(stderr_tail.as_str(), "token=canary-stderr-4Kq");
+    }
 }

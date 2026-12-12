@@ -11,7 +11,7 @@ use rusqlite::OptionalExtension;
 use simmr_proto::{CommandId, HostId, JournalPos, Reply, Timestamp};
 use uuid::Uuid;
 
-use crate::envelope::{Appended, AppliedCommand, Commit, StoredEvent};
+use crate::envelope::{Appended, Commit, StoredEvent};
 use crate::error::StoreError;
 use crate::journal::{self, Outcome};
 use crate::migrate::{JOURNAL_MIGRATIONS, Migration, migrate};
@@ -124,6 +124,7 @@ impl Store {
         let mut appended = Appended {
             positions: Vec::with_capacity(commit.events.len()),
             changes: Vec::new(),
+            reply: None,
         };
         for new in &commit.events {
             match journal::append_local(&tx, new)? {
@@ -135,7 +136,9 @@ impl Store {
             }
         }
         if let Some(applied) = &commit.applied {
-            record_applied(&tx, applied)?;
+            let reply = applied.reply.resolve(appended.positions.first().copied())?;
+            record_applied(&tx, applied.command, applied.at, &reply)?;
+            appended.reply = Some(reply);
         }
         tx.commit()?;
         Ok(appended)
@@ -279,22 +282,18 @@ impl Store {
     }
 }
 
-/// Records an applied command in the commit's transaction.
-fn record_applied(conn: &Connection, applied: &AppliedCommand) -> Result<(), StoreError> {
-    let kind = match &applied.reply {
-        Reply::Accepted { .. } | Reply::Created { .. } => None,
-        Reply::Transcript(_) => Some("Transcript"),
-        Reply::Blob(_) => Some("Blob"),
-        Reply::Done => Some("Done"),
-    };
-    if let Some(kind) = kind {
-        return Err(StoreError::UnrecordableReply(kind));
-    }
-    let reply = rmp_serde::to_vec_named(&applied.reply).map_err(|source| StoreError::Encode {
+/// Records an applied command and its completed reply in the commit's transaction.
+fn record_applied(
+    conn: &Connection,
+    command: CommandId,
+    at: Timestamp,
+    reply: &Reply,
+) -> Result<(), StoreError> {
+    let reply = rmp_serde::to_vec_named(reply).map_err(|source| StoreError::Encode {
         what: "applied command reply",
         source,
     })?;
-    let id = applied.command.as_uuid().into_bytes();
+    let id = command.as_uuid().into_bytes();
     let existing: Option<Vec<u8>> = conn
         .query_row(
             "SELECT reply FROM applied_commands WHERE command_id = ?1",
@@ -304,11 +303,11 @@ fn record_applied(conn: &Connection, applied: &AppliedCommand) -> Result<(), Sto
         .optional()?;
     match existing {
         Some(stored) if stored == reply => Ok(()),
-        Some(_) => Err(StoreError::CommandReused(applied.command)),
+        Some(_) => Err(StoreError::CommandReused(command)),
         None => {
             conn.execute(
                 "INSERT INTO applied_commands (command_id, at_ms, reply) VALUES (?1, ?2, ?3)",
-                rusqlite::params![id.as_slice(), applied.at.get(), reply],
+                rusqlite::params![id.as_slice(), at.get(), reply],
             )?;
             Ok(())
         }
@@ -400,7 +399,7 @@ mod tests {
     use super::*;
     use crate::actor::Actor;
     use crate::aggregate::{AggSeq, Aggregate};
-    use crate::envelope::NewEvent;
+    use crate::envelope::{AppliedCommand, AppliedReply, NewEvent};
     use crate::payload::{LimitsObserved, LimitsReading};
     use crate::sample;
 
@@ -512,7 +511,7 @@ mod tests {
             applied: Some(AppliedCommand {
                 command,
                 at: Timestamp::new(1),
-                reply: accepted(1),
+                reply: AppliedReply::Fixed(accepted(1)),
             }),
         });
         assert!(matches!(result, Err(StoreError::SeqConflict { .. })));
@@ -538,7 +537,7 @@ mod tests {
             applied: Some(AppliedCommand {
                 command: CommandId::generate(),
                 at: Timestamp::new(1),
-                reply: accepted(1),
+                reply: AppliedReply::Fixed(accepted(1)),
             }),
         };
         let once = store.append(&first).unwrap();
@@ -551,6 +550,53 @@ mod tests {
     }
 
     #[test]
+    fn the_store_completes_a_reply_with_the_commit_s_first_position() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session = SessionId::generate();
+        store.append(&commit(vec![limits(session, 1)])).unwrap();
+        let command = CommandId::generate();
+        let applied = Commit {
+            events: vec![limits(session, 2), limits(session, 3)],
+            applied: Some(AppliedCommand {
+                command,
+                at: Timestamp::new(1),
+                reply: AppliedReply::AcceptedAtFirstEvent(Delivery::Applied),
+            }),
+        };
+        let appended = store.append(&applied).unwrap();
+        assert_eq!(appended.reply, Some(accepted(2)));
+        assert_eq!(store.applied_reply(command).unwrap(), Some(accepted(2)));
+
+        let chat = simmr_proto::ChatId::generate();
+        let created = AppliedReply::CreatedAtFirstEvent(simmr_proto::AnyId::Chat(chat));
+        assert_eq!(
+            created.resolve(Some(JournalPos::new(9))).unwrap(),
+            Reply::Created {
+                id: simmr_proto::AnyId::Chat(chat),
+                pos: JournalPos::new(9)
+            }
+        );
+        assert!(matches!(
+            store.append(&Commit {
+                events: vec![],
+                applied: Some(AppliedCommand {
+                    command: CommandId::generate(),
+                    at: Timestamp::new(1),
+                    reply: created,
+                }),
+            }),
+            Err(StoreError::UnrecordableReply(_))
+        ));
+
+        let retried = store.append(&applied).unwrap();
+        assert_eq!(
+            retried.reply,
+            Some(accepted(2)),
+            "a repeated commit resolves the same"
+        );
+    }
+
+    #[test]
     fn applied_commands_are_recorded_with_their_events_and_pruned() {
         let mut store = Store::open_in_memory().unwrap();
         let session = SessionId::generate();
@@ -558,7 +604,7 @@ mod tests {
         let applied = AppliedCommand {
             command,
             at: Timestamp::new(5_000),
-            reply: accepted(1),
+            reply: AppliedReply::Fixed(accepted(1)),
         };
         store
             .append(&Commit {
@@ -569,7 +615,7 @@ mod tests {
         assert_eq!(store.applied_reply(command).unwrap(), Some(accepted(1)));
 
         let changed = AppliedCommand {
-            reply: accepted(2),
+            reply: AppliedReply::Fixed(accepted(2)),
             ..applied.clone()
         };
         assert!(matches!(
@@ -581,7 +627,7 @@ mod tests {
         ));
         let done = AppliedCommand {
             command: CommandId::generate(),
-            reply: Reply::Done,
+            reply: AppliedReply::Fixed(Reply::Done),
             ..applied
         };
         assert!(matches!(
