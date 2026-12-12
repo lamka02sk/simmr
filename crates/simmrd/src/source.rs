@@ -536,6 +536,40 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_holds_events_up_to_its_counters_and_no_further() {
+        let mark = SnapshotMark {
+            as_of: JournalPos::new(7),
+            live_seq: 4,
+        };
+        let committed = |pos| SourceEvent::Committed {
+            pos: JournalPos::new(pos),
+            changes: Vec::new().into_boxed_slice(),
+        };
+        let live = |live_seq, as_of| SourceEvent::Live {
+            topic: Topic::Sidebar,
+            delta: Box::new(TopicDelta::Sidebar(SidebarDelta::ChatUpserted(row("x")))),
+            as_of: JournalPos::new(as_of),
+            live_seq,
+        };
+        assert!(committed(6).is_in(mark), "below the position");
+        assert!(committed(7).is_in(mark), "at the position");
+        assert!(!committed(8).is_in(mark), "one above the position");
+
+        assert!(live(3, 7).is_in(mark), "below the live number");
+        assert!(live(4, 7).is_in(mark), "at the live number");
+        assert!(!live(5, 7).is_in(mark), "one above the live number");
+        // A live change is judged by its live number only, never by its position.
+        assert!(
+            !live(5, 2).is_in(mark),
+            "an old position does not hide a new live change"
+        );
+        assert!(
+            live(4, 99).is_in(mark),
+            "a new position does not unhide an old one"
+        );
+    }
+
+    #[test]
     fn memory_source_snapshots_its_view_and_positions_its_changes() {
         let source = MemorySource::new();
         source
