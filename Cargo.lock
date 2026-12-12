@@ -7073,6 +7073,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "simmr-client"
+version = "0.0.0"
+dependencies = [
+ "simmr-proto",
+ "simmrd",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "simmr-driver"
 version = "0.0.0"
 dependencies = [
