@@ -104,11 +104,15 @@ fn walk_with(
     Ancestry::Unknown
 }
 
-/// The parent and start time of a process, from `/proc/<pid>/stat`.
+/// The parent and start time of a process, from one read of `/proc/<pid>/stat`.
 fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
     Some(ProcStat {
-        parent: parent_pid(pid)?,
-        start: start_time(pid)?,
+        // Field 4 (parent) and field 22 (start time); the state is field 3, at index 0.
+        parent: fields.get(1)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
     })
 }
 
@@ -143,11 +147,6 @@ pub fn role_rejection(
             },
         },
     }
-}
-
-/// The parent of a process, from `/proc/<pid>/stat`.
-fn parent_pid(pid: u32) -> Option<u32> {
-    stat_field(pid, 4)?.try_into().ok()
 }
 
 /// The process's start time in clock ticks, `/proc/<pid>/stat` field 22, which identifies
@@ -276,7 +275,7 @@ mod tests {
                     let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                         continue;
                     };
-                    if parent_pid(pid) == Some(parent) {
+                    if proc_stat(pid).is_some_and(|stat| stat.parent == parent) {
                         return pid;
                     }
                 }

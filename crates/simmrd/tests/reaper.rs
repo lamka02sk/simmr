@@ -1,4 +1,4 @@
-//! The child reaper against a real orphaned grandchild.
+//! The child reaper's signal loop against a real orphaned grandchild.
 //!
 //! This file holds one test on purpose: becoming a subreaper is a process-wide setting, and
 //! a test binary is its own process.
@@ -9,13 +9,13 @@
     reason = "tests panic on failure by design"
 )]
 
-use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use simmrd::reaper::ChildReaper;
 
-/// The zombie children of this process, from `/proc`.
-fn zombie_children() -> Vec<u32> {
+/// This process's live children whose command line starts with `prefix`.
+fn children_matching(prefix: &str) -> Vec<u32> {
     let me = std::process::id();
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -35,38 +35,66 @@ fn zombie_children() -> Vec<u32> {
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
-        let mut fields = rest.split_whitespace();
-        if fields.next() == Some("Z")
-            && fields.next().and_then(|ppid| ppid.parse().ok()) == Some(me)
+        if rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|ppid| ppid.parse().ok())
+            != Some(me)
         {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let first = cmdline.split(|byte| *byte == 0).next().unwrap_or_default();
+        if first.starts_with(prefix.as_bytes()) {
             found.push(pid);
         }
     }
     found
 }
 
-#[test]
-fn an_orphaned_grandchild_is_reaped() {
+#[tokio::test]
+async fn the_signal_loop_reaps_an_orphaned_grandchild() {
     // Only zero/nonzero matters to the kernel; rustix takes the argument as a pid.
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
         .expect("the test process becomes a subreaper");
-    let reaper = ChildReaper::new();
-    // The shell forks `sleep` and exits, so the grandchild reparents to this process. It
-    // exits a moment later and becomes a zombie nobody waits on.
-    let mut shell = Command::new("sh")
-        .args(["-c", "sleep 0.3 & exit 0"])
-        .spawn()
+    let reaper = Arc::new(ChildReaper::new());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let watcher =
+        simmrd::reaper::watch(Arc::clone(&reaper), stop_rx).expect("the signal loop starts");
+
+    // The shell forks `sleep` and exits, so the grandchild reparents to this process and
+    // becomes a zombie when it exits. Nothing here calls reap(). The shell itself goes
+    // through the reaper, so the signal loop leaves it to tokio.
+    let mut shell = reaper
+        .spawn_tracked(|| {
+            tokio::process::Command::new("sh")
+                .args(["-c", "sleep 1 & exit 0"])
+                .spawn()
+        })
         .expect("the shell starts");
-    shell.wait().expect("the shell exits");
+    shell.wait().await.expect("tokio reaps the shell");
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while zombie_children().is_empty() {
+    let pid = loop {
+        if let Some(pid) = children_matching("sleep").into_iter().next() {
+            break pid;
+        }
         assert!(
             Instant::now() < deadline,
-            "the grandchild never became a zombie"
+            "the grandchild was never reparented"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    while std::fs::metadata(format!("/proc/{pid}")).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the signal loop did not reap the orphan"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(reaper.reap() >= 1, "the orphan is reaped");
-    assert!(zombie_children().is_empty(), "no zombie is left behind");
+
+    let _ = stop_tx.send(true);
+    watcher.await.expect("the signal loop ends");
 }

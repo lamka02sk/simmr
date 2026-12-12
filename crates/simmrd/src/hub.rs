@@ -50,15 +50,18 @@ pub async fn spawn(
         Err(_) => return Err(EndReason::Closed),
     };
     let snapshot_pos = snapshot.as_of;
-    if let Err(err) = queue.try_send_snapshot(
-        ServerMsg::Snapshot {
-            sub,
-            seq: 0,
-            as_of: snapshot.as_of,
-            body: Box::new(snapshot.body),
-        },
-        Some(sub),
-    ) {
+    if let Err(err) = queue
+        .send_snapshot(
+            ServerMsg::Snapshot {
+                sub,
+                seq: 0,
+                as_of: snapshot.as_of,
+                body: Box::new(snapshot.body),
+            },
+            Some(sub),
+        )
+        .await
+    {
         return Err(match err {
             SendError::Full => EndReason::Lagging,
             SendError::Closed | SendError::Encode(_) => EndReason::Closed,
@@ -78,7 +81,7 @@ pub async fn spawn(
                     let deltas = deltas_of(Arc::clone(&source), topic.clone(), event).await;
                     match deltas {
                         Ok(deltas) => {
-                            for delta in deltas {
+                            for delta in deltas.iter() {
                                 let next = seq + 1;
                                 if queue
                                     .try_send(
@@ -86,7 +89,7 @@ pub async fn spawn(
                                             sub,
                                             seq: next,
                                             as_of: delta.as_of,
-                                            body: delta.body,
+                                            body: delta.body.clone(),
                                         },
                                         Some(sub),
                                     )
@@ -144,7 +147,7 @@ async fn deltas_of(
     source: Arc<dyn TopicSource>,
     topic: Topic,
     event: SourceEvent,
-) -> Result<Vec<crate::source::Delta>, SourceError> {
+) -> Result<Arc<[crate::source::Delta]>, SourceError> {
     match tokio::task::spawn_blocking(move || source.deltas(&topic, &event)).await {
         Ok(result) => result,
         Err(_) => Err(SourceError::Poisoned),

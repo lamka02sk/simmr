@@ -6,7 +6,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,12 +91,16 @@ fn rotate(state: &mut LogState, dir: &Path, date: &str) -> std::io::Result<()> {
 }
 
 /// Opens one day's log file, readable only by its owner.
+///
+/// The mode applies only when the file is created, so an older file is tightened too.
 fn open_log(dir: &Path, date: &str) -> std::io::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(dir.join(format!("simmrd.{date}.jsonl")))
+        .open(dir.join(format!("simmrd.{date}.jsonl")))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 impl<'a> MakeWriter<'a> for DailyFile {
@@ -143,6 +147,10 @@ fn prune(log_dir: &Path) {
         .collect();
     files.sort();
     let excess = files.len().saturating_sub(KEEP_DAYS);
+    // Older files may predate the 0600 default; tighten what is kept.
+    for path in files.iter().skip(excess) {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     for path in files.into_iter().take(excess) {
         let _ = std::fs::remove_file(path);
     }
@@ -175,8 +183,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]

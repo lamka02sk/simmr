@@ -27,7 +27,12 @@
 //! # Logging
 //!
 //! Logs are structured and never carry message bodies, answers or secrets: only ids, kinds
-//! and counts. The default level is `info`; `RUST_LOG` filters it.
+//! and counts. The default level is `info`; `RUST_LOG` filters it. The log file is private
+//! (`0600`), rotates at midnight and keeps seven days.
+//!
+//! The daemon refuses a runtime, data or log directory that is not private to its user. An
+//! existing data directory with mode `0755` therefore stops it with `InsecureDir`; that is
+//! intended, because the database holds every message.
 //!
 //! # What the engine must keep out of agent environments
 //!
@@ -64,10 +69,7 @@ use cli::{Cli, Command};
 /// # Errors
 ///
 /// [`RunError`] from the daemon or the debug client.
-pub async fn run(
-    cli: Cli,
-    activation: Option<std::os::unix::net::UnixListener>,
-) -> Result<(), RunError> {
+pub async fn run(cli: Cli, activation: daemon::Activation) -> Result<(), RunError> {
     match cli.command {
         Command::Serve(options) => daemon::serve(options, cli.socket, activation).await?,
         Command::Ctl(command) => client::run(command, cli.socket).await?,

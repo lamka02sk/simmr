@@ -1,7 +1,7 @@
 //! The unix socket server: preamble and handshake, role checks, requests and the hub that
 //! turns source changes into per-subscription snapshots and deltas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,12 +20,13 @@ use tokio::net::{
     UnixListener, UnixStream,
     unix::{OwnedReadHalf, OwnedWriteHalf},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::hub;
 use crate::outbound::{Outbound, OutboundQueue, ReleaseHandle, SendError};
+use crate::reaper::ChildReaper;
 use crate::role::{self, Ancestry};
 use crate::shutdown::{self, Shutdown};
 use crate::source::TopicSource;
@@ -47,6 +48,9 @@ const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a refused connection may take to read the preamble and the rejection.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How many refusals may hold a descriptor at once. Beyond it, the connection is closed.
+const MAX_REFUSALS: usize = 8;
 
 /// How many read bytes are buffered between frames.
 const READ_CHUNK: usize = 8 * 1024;
@@ -129,6 +133,7 @@ pub struct Server {
     router: Arc<dyn RequestRouter>,
     identity: Identity,
     limits: Limits,
+    reaper: Arc<ChildReaper>,
 }
 
 impl Server {
@@ -147,7 +152,22 @@ impl Server {
             router,
             identity,
             limits,
+            reaper: Arc::new(ChildReaper::new()),
         }
+    }
+
+    /// Uses `reaper` for the children this daemon starts, so the engine and the server
+    /// share one tracked set.
+    #[must_use]
+    pub fn with_reaper(mut self, reaper: Arc<ChildReaper>) -> Self {
+        self.reaper = reaper;
+        self
+    }
+
+    /// The reaper the engine registers its children with.
+    #[must_use]
+    pub fn reaper(&self) -> Arc<ChildReaper> {
+        Arc::clone(&self.reaper)
     }
 
     /// Accepts connections until `shutdown` fires, then drains them and closes.
@@ -161,6 +181,7 @@ impl Server {
             router,
             identity,
             limits,
+            ..
         } = self;
         let context = Arc::new(ConnectionContext {
             source,
@@ -173,6 +194,9 @@ impl Server {
             pid: std::process::id(),
         });
         let mut tasks = JoinSet::new();
+        // Refusals are bounded: each holds a descriptor for up to its timeout, so a
+        // connection flood must not spawn one task per attempt.
+        let refusals = Arc::new(tokio::sync::Semaphore::new(MAX_REFUSALS));
         let mut stop = shutdown.subscribe();
         let mut last_accept_warning: Option<Instant> = None;
         loop {
@@ -207,9 +231,7 @@ impl Server {
                     while tasks.try_join_next().is_some() {}
                     if tasks.len() >= limits.max_connections {
                         debug!(limit = limits.max_connections, "connection limit reached; refusing a client");
-                        // The refusal holds one descriptor for at most its timeout, so a
-                        // flood cannot keep it alive; it is not part of the connection set.
-                        tokio::spawn(refuse_connection(stream));
+                        refuse_or_close(&refusals, stream);
                         continue;
                     }
                     tasks.spawn(handle_connection(stream, Arc::clone(&context)));
@@ -306,6 +328,21 @@ async fn refuse_connection(mut stream: UnixStream) {
         .await
     };
     let _ = tokio::time::timeout(REFUSAL_TIMEOUT, answer).await;
+}
+
+/// Starts one bounded refusal, or closes the connection at once when too many are running.
+///
+/// Each refusal holds one descriptor until its peer answers or [`REFUSAL_TIMEOUT`] passes, so
+/// under a flood the excess connections are closed immediately rather than exhausting the
+/// descriptor table.
+fn refuse_or_close(refusals: &Arc<Semaphore>, stream: UnixStream) {
+    let Ok(permit) = Arc::clone(refusals).try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        refuse_connection(stream).await;
+    });
 }
 
 /// Runs the handshake, then the frame loop.
@@ -688,7 +725,12 @@ fn topic_allowed(role: ClientRole) -> bool {
 }
 
 /// How many commands the log keeps before evicting the oldest finished ones.
-const COMMAND_LOG_CAP: usize = 1024;
+///
+/// The 24-hour retry window is honoured while a reply stays inside this window. A client
+/// that sends more than this many commands in a day can push an older reply out, so a retry
+/// then runs the command again; the window is a bound on memory, not a promise to keep
+/// every reply.
+const COMMAND_LOG_CAP: usize = 16_384;
 
 /// What the log knows about one command id.
 #[derive(Clone, Debug)]
@@ -732,6 +774,9 @@ struct CommandLog {
 #[derive(Debug)]
 struct CommandLogState {
     entries: HashMap<simmr_proto::CommandId, CommandEntry>,
+    /// Finished commands in completion order, for O(1) eviction. Entries of commands that
+    /// were since pruned or reused are stale and skipped when popped.
+    finished: VecDeque<(Instant, simmr_proto::CommandId)>,
     last_prune: Instant,
 }
 
@@ -741,6 +786,7 @@ impl CommandLog {
             ttl,
             state: Mutex::new(CommandLogState {
                 entries: HashMap::new(),
+                finished: VecDeque::new(),
                 last_prune: Instant::now(),
             }),
         }
@@ -817,14 +863,16 @@ impl CommandGuard<'_> {
         };
         match result {
             Ok(reply) => {
+                let at = Instant::now();
                 state.entries.insert(
                     self.command,
                     CommandEntry {
                         fingerprint: self.fingerprint,
-                        at: Instant::now(),
+                        at,
                         state: CommandState::Applied(reply.clone()),
                     },
                 );
+                state.finished.push_back((at, self.command));
             }
             Err(_) => {
                 state.entries.remove(&self.command);
@@ -889,16 +937,14 @@ impl CommandLogState {
     /// still running are never evicted; a burst of them may exceed the cap until they end.
     fn enforce_cap(&mut self) {
         while self.entries.len() > COMMAND_LOG_CAP {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| matches!(entry.state, CommandState::Applied(_)))
-                .min_by_key(|(_, entry)| entry.at)
-                .map(|(command, _)| *command);
-            let Some(oldest) = oldest else {
+            let Some((at, command)) = self.finished.pop_front() else {
                 return;
             };
-            self.entries.remove(&oldest);
+            if self.entries.get(&command).is_some_and(|entry| {
+                entry.at == at && matches!(entry.state, CommandState::Applied(_))
+            }) {
+                self.entries.remove(&command);
+            }
         }
     }
 }
@@ -1120,6 +1166,54 @@ mod tests {
             log.begin(&request).unwrap(),
             CommandStart::Running(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_aborted_request_releases_its_command() {
+        let log = Arc::new(CommandLog::new(COMMAND_TTL));
+        let command = CommandId::generate();
+        let chat = ChatId::generate();
+        let task = {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let request = compact(command, chat);
+                let CommandStart::Running(_guard) = log.begin(&request).unwrap() else {
+                    panic!("the first attempt runs");
+                };
+                std::future::pending::<()>().await;
+            })
+        };
+        // Let the task take the guard, then cancel it.
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            log.begin(&compact(command, chat)).unwrap(),
+            CommandStart::Running(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn refusals_are_bounded_by_their_semaphore() {
+        let refusals = Arc::new(Semaphore::new(1));
+        let (first, mut first_peer) = UnixStream::pair().unwrap();
+        let (second, mut second_peer) = UnixStream::pair().unwrap();
+        refuse_or_close(&refusals, first);
+        assert_eq!(refusals.available_permits(), 0);
+        refuse_or_close(&refusals, second);
+        // The excess connection is closed at once...
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_millis(500), second_peer.read(&mut byte))
+            .await
+            .expect("the excess connection is closed")
+            .unwrap();
+        assert_eq!(closed, 0);
+        // ...while the first still holds its permit and descriptor.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), first_peer.read(&mut byte))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

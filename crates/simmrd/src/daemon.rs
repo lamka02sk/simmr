@@ -23,21 +23,41 @@ use crate::server::{HeadlessRouter, Limits, Server};
 use crate::shutdown::{self, Shutdown};
 use crate::source::StoreSource;
 
+/// What socket activation handed to the daemon.
+#[derive(Debug, Default)]
+pub struct Activation {
+    /// The listening socket systemd passed, if any.
+    pub listener: Option<std::os::unix::net::UnixListener>,
+    /// Why an announced socket could not be taken. It is logged once logging is up, so the
+    /// daemon does not silently fall back to binding its own socket.
+    pub error: Option<io::Error>,
+}
+
 /// Takes the socket systemd passed, if any. It must run before the tokio runtime is built:
 /// `ListenFd::from_env` removes `LISTEN_*` from the environment, which edition 2024 only
 /// allows in a single-threaded process.
+///
+/// `requested` says whether `LISTEN_FDS` was set before `from_env` removed it, so a failure
+/// to take the socket can be reported instead of looking like a plain non-activated start.
 #[must_use]
-pub fn take_activation(fd: &mut listenfd::ListenFd) -> Option<std::os::unix::net::UnixListener> {
+pub fn take_activation(fd: &mut listenfd::ListenFd, requested: bool) -> Activation {
     // The argument is an index into the passed descriptors, and systemd passes the
     // listening socket as the first one.
     match fd.take_unix_listener(0) {
-        Ok(listener) => listener,
-        Err(err) => {
-            if std::env::var_os("LISTEN_FDS").is_some() {
-                warn!(error = %err, "socket activation was requested but the first descriptor is not a unix listener");
-            }
-            None
-        }
+        Ok(Some(listener)) => Activation {
+            listener: Some(listener),
+            error: None,
+        },
+        Ok(None) if requested => Activation {
+            listener: None,
+            error: Some(io::Error::other("no listening socket was passed")),
+        },
+        Ok(None) => Activation::default(),
+        Err(err) if requested => Activation {
+            listener: None,
+            error: Some(err),
+        },
+        Err(_) => Activation::default(),
     }
 }
 
@@ -50,11 +70,14 @@ pub fn take_activation(fd: &mut listenfd::ListenFd) -> Option<std::os::unix::net
 pub async fn serve(
     options: ServeOptions,
     socket: Option<std::path::PathBuf>,
-    activated: Option<std::os::unix::net::UnixListener>,
+    activation: Activation,
 ) -> Result<(), DaemonError> {
     let paths = Paths::resolve(socket, options.data_dir)?;
     paths.prepare()?;
     logging::init(&paths.log_dir)?;
+    if let Some(err) = &activation.error {
+        warn!(error = %err, "socket activation was announced but no unix listener was taken");
+    }
 
     let Some(instance) = SingleInstance::acquire(&paths.lock)? else {
         info!("another simmrd is already running; exiting");
@@ -66,7 +89,7 @@ pub async fn serve(
 
     // Under socket activation systemd already listens on the socket, so it is live by
     // design and must not be checked or removed.
-    if activated.is_none() {
+    if activation.listener.is_none() {
         clear_stale_socket(&paths.socket).await?;
     }
 
@@ -79,12 +102,14 @@ pub async fn serve(
         build: identity::build_id(),
     };
 
-    let (listener, own_socket) = bind_listener(&paths.socket, activated)?;
+    let (listener, own_socket) = bind_listener(&paths.socket, activation.listener)?;
     info!(socket = %paths.socket.display(), "simmrd listening");
 
     let shutdown = Shutdown::new();
     install_signals(&shutdown)?;
-    spawn_reaper(Arc::new(ChildReaper::new()), &shutdown)?;
+    // The engine gets its own handle to register the children it spawns.
+    let reaper = Arc::new(ChildReaper::new());
+    crate::reaper::watch(Arc::clone(&reaper), shutdown.subscribe())?;
     spawn_watchdog(&shutdown);
     // Tell systemd as soon as the stop starts, not after the drain.
     let mut stopping = shutdown.subscribe();
@@ -99,7 +124,8 @@ pub async fn serve(
         Arc::new(HeadlessRouter),
         identity,
         Limits::default(),
-    );
+    )
+    .with_reaper(reaper);
     notify::ready();
     let result = server.run(shutdown.clone()).await;
     if own_socket {
@@ -229,30 +255,6 @@ fn install_signals(shutdown: &Shutdown) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Reaps orphaned descendants whenever a child changes state.
-///
-/// The engine registers the pids it spawns through [`ChildReaper::track`]; everything else
-/// that reparents to the daemon (because it is a subreaper) is reaped here.
-fn spawn_reaper(reaper: Arc<ChildReaper>, shutdown: &Shutdown) -> Result<(), DaemonError> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut child = signal(SignalKind::child())?;
-    let mut stop = shutdown.subscribe();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = child.recv() => {
-                    let reaped = reaper.reap();
-                    if reaped > 0 {
-                        tracing::debug!(reaped, "reaped orphaned descendants");
-                    }
-                }
-                _ = shutdown::wait(&mut stop) => break,
-            }
-        }
-    });
-    Ok(())
-}
-
 /// Pings systemd's watchdog while it is enabled.
 fn spawn_watchdog(shutdown: &Shutdown) {
     let Some(interval) = notify::watchdog_interval() else {
@@ -272,10 +274,49 @@ fn spawn_watchdog(shutdown: &Shutdown) {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]
     fn an_empty_descriptor_set_has_no_activated_socket() {
-        assert!(take_activation(&mut listenfd::ListenFd::empty()).is_none());
+        let activation = take_activation(&mut listenfd::ListenFd::empty(), false);
+        assert!(activation.listener.is_none());
+        assert!(activation.error.is_none());
+    }
+
+    #[test]
+    fn an_announced_socket_that_is_missing_is_reported() {
+        let activation = take_activation(&mut listenfd::ListenFd::empty(), true);
+        assert!(activation.listener.is_none());
+        assert!(activation.error.is_some(), "the caller can log it");
+    }
+
+    /// Helper process: confines itself, then exits 42 only if both settings took.
+    #[test]
+    fn confine_helper() {
+        if std::env::var_os("SIMMR_TEST_CONFINE").is_none() {
+            return;
+        }
+        confine_process().expect("the process can be confined");
+        let subreaper = rustix::process::child_subreaper().expect("readable");
+        let dumpable = rustix::process::dumpable_behavior().expect("readable");
+        let confined =
+            subreaper.is_some() && dumpable == rustix::process::DumpableBehavior::NotDumpable;
+        std::process::exit(if confined { 42 } else { 1 });
+    }
+
+    #[test]
+    fn the_process_is_confined() {
+        let status = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "daemon::tests::confine_helper", "--quiet"])
+            .env("SIMMR_TEST_CONFINE", "1")
+            .status()
+            .expect("the helper runs");
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "the helper is a non-dumpable subreaper"
+        );
     }
 }

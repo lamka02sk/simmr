@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Client, TestServer, hello};
+use common::{Client, HandshakeRejected, TestServer, hello};
 use simmr_proto::{
     ChatId, ClientMsg, ClientPresence, ClientRole, CommandId, Compact, EndReason, ErrorCode,
     ErrorDetail, ProtoVersion, Reply, Request, RequestId, Resume, ServerMsg, SidebarDelta,
@@ -108,7 +108,13 @@ async fn descendant_helper() {
     )
     .await;
     std::process::exit(match result {
-        Err(err) if err.to_string().contains("Unauthorized") => 42,
+        Err(err)
+            if err
+                .downcast_ref::<common::HandshakeRejected>()
+                .is_some_and(|rejected| rejected.0 == ErrorCode::Unauthorized) =>
+        {
+            42
+        }
         _ => 1,
     });
 }
@@ -356,7 +362,11 @@ impl TopicSource for MidCallSource {
         self.inner.snapshot(topic, resume)
     }
 
-    fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Vec<Delta>, SourceError> {
+    fn deltas(
+        &self,
+        topic: &Topic,
+        event: &SourceEvent,
+    ) -> Result<std::sync::Arc<[Delta]>, SourceError> {
         self.inner.deltas(topic, event)
     }
 
@@ -572,7 +582,15 @@ async fn connections_are_capped() {
     let third = tokio::time::timeout(Duration::from_secs(2), Client::connect(&server.socket))
         .await
         .expect("the third connection is refused, not left hanging");
-    assert!(third.is_err(), "the third connection is over the cap");
+    let Err(third) = third else {
+        panic!("the third connection is over the cap");
+    };
+    assert!(
+        third
+            .downcast_ref::<HandshakeRejected>()
+            .is_some_and(|rejected| rejected.0 == ErrorCode::Busy),
+        "the refusal is a typed Busy: {third}"
+    );
 
     drop(first);
     // The slot is freed when the finished task is reaped; retry briefly.
