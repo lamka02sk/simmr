@@ -12,6 +12,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+On Debian or Ubuntu, building the UI crates needs `pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev` installed.
+
 ## Conventions
 
 - Crates live in `crates/` and are named `simmr-*`. Shared dependency versions go in `[workspace.dependencies]` in the root `Cargo.toml`.
