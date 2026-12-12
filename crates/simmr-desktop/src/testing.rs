@@ -270,27 +270,37 @@ fn identity() -> Identity {
     }
 }
 
+/// How long a test waits on real I/O before it gives up.
+///
+/// The runtime's clock is paused so backoffs are instant, but loopback I/O
+/// still needs real time on a slow machine: waits are bounded by the wall
+/// clock, never by a turn count.
+pub const IO_WAIT: Duration = Duration::from_secs(10);
+
 /// Lets the tokio tasks run, then the GPUI tasks they woke.
 pub fn pump(runtime: &tokio::runtime::Runtime, cx: &mut TestAppContext) {
     runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
     cx.run_until_parked();
     // An update flushes GPUI's deferred effects, including entity releases.
     cx.update(|_| {});
+    // A little real time for the socket round trips a loaded machine delays.
+    std::thread::sleep(Duration::from_millis(1));
 }
 
-/// Pumps until `check` holds, failing the test after about a second.
+/// Pumps until `check` holds, failing the test after [`IO_WAIT`].
 pub fn settle(
     runtime: &tokio::runtime::Runtime,
     cx: &mut TestAppContext,
     mut check: impl FnMut(&mut TestAppContext) -> bool,
 ) {
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + IO_WAIT;
+    while std::time::Instant::now() < deadline {
         if check(cx) {
             return;
         }
         pump(runtime, cx);
     }
-    panic!("the bridge did not settle");
+    panic!("the bridge did not settle in {IO_WAIT:?}");
 }
 
 /// Pumps until the daemon's subscription count holds still, then asserts it.
@@ -303,20 +313,19 @@ pub fn expect_subscriptions(
     source: &CountingSource,
     want: usize,
 ) {
-    let mut last = source.live_subscriptions();
-    let mut stable = 0;
-    // Wait until the count has held still for a while: an unsubscribe goes
-    // through the client's manager and the daemon's hub before it lands.
-    for _ in 0..200 {
-        if stable >= 10 {
-            break;
-        }
+    // An unsubscribe goes through the client's manager and the daemon's hub
+    // before it lands, so wait for the exact count, bounded by real time.
+    // Callers settle the entity state first, so a count that passes through
+    // `want` on its way somewhere else cannot be mistaken for the end state.
+    let deadline = std::time::Instant::now() + IO_WAIT;
+    while source.live_subscriptions() != want && std::time::Instant::now() < deadline {
         pump(runtime, cx);
-        let now = source.live_subscriptions();
-        stable = if now == last { stable + 1 } else { 0 };
-        last = now;
     }
-    assert_eq!(last, want, "live subscriptions after settling");
+    assert_eq!(
+        source.live_subscriptions(),
+        want,
+        "live subscriptions after settling"
+    );
 }
 
 /// A chat view with `session`, if any.

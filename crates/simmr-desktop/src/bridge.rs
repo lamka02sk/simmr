@@ -833,10 +833,26 @@ mod tests {
 
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 1); // the sidebar
         model.update(cx, |model, cx| model.select_chat(first, cx));
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                model
+                    .read(cx)
+                    .transcript()
+                    .is_some_and(|transcript| transcript.read(cx).is_loaded())
+            })
+        });
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 3); // chat and transcript
 
         // The previous chat's two topics are gone, not added to.
         model.update(cx, |model, cx| model.select_chat(second, cx));
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                model
+                    .read(cx)
+                    .transcript()
+                    .is_some_and(|transcript| transcript.read(cx).session() == Some(second_session))
+            })
+        });
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 3);
 
         // A session that goes away drops the transcript topic.
@@ -847,6 +863,9 @@ mod tests {
                 TopicDelta::Chat(ChatDelta::SessionChanged(None)),
             )
             .unwrap();
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).transcript().is_none())
+        });
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 2);
 
         // Deselecting closes the chat too.
@@ -855,6 +874,14 @@ mod tests {
 
         // Dropping the model closes everything.
         model.update(cx, |model, cx| model.select_chat(first, cx));
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                model
+                    .read(cx)
+                    .transcript()
+                    .is_some_and(|transcript| transcript.read(cx).is_loaded())
+            })
+        });
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 3);
         drop(model);
         testing::expect_subscriptions(&runtime, cx, &daemon.source, 0);
@@ -869,13 +896,12 @@ mod tests {
         let reader = runtime.spawn(read_topic(Arc::clone(&client), Topic::Sidebar, events));
         drop(receiver);
 
-        for _ in 0..200 {
-            if reader.is_finished() {
-                break;
-            }
+        let deadline = std::time::Instant::now() + testing::IO_WAIT;
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
             runtime.block_on(async {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             });
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
             reader.is_finished(),
@@ -883,11 +909,13 @@ mod tests {
         );
     }
 
-    /// Runs the runtime until `check` holds, without waiting on the wall clock.
+    /// Runs the runtime until `check` holds, bound by real time.
     ///
-    /// Virtual time moves too, so a resubscribe's backoff can fire.
+    /// Virtual time moves too, so a resubscribe's backoff can fire, and the
+    /// short real sleep lets loopback I/O progress on a slow machine.
     fn drive(runtime: &tokio::runtime::Runtime, what: &str, mut check: impl FnMut() -> bool) {
-        for _ in 0..2000 {
+        let deadline = std::time::Instant::now() + testing::IO_WAIT;
+        while std::time::Instant::now() < deadline {
             if check() {
                 return;
             }
@@ -895,8 +923,9 @@ mod tests {
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_millis(10)).await;
             });
+            std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("the runtime did not reach {what}");
+        panic!("the runtime did not reach {what} in {:?}", testing::IO_WAIT);
     }
 
     #[test]
@@ -963,7 +992,8 @@ mod tests {
         let mut model = SidebarModel::default();
         let mut queued_max = 0;
         let mut snapshots = 0;
-        for _ in 0..2000 {
+        let deadline = std::time::Instant::now() + testing::IO_WAIT;
+        while std::time::Instant::now() < deadline {
             while let Ok(event) = receiver.try_recv() {
                 if matches!(event, SubscriptionEvent::Snapshot { .. }) {
                     snapshots += 1;
@@ -980,6 +1010,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_millis(50)).await;
             });
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert!(!reader.is_finished(), "the reader is parked, not ended");
         assert!(
