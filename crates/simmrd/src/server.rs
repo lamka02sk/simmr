@@ -2,7 +2,9 @@
 //! turns source changes into per-subscription snapshots and deltas.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -99,15 +101,30 @@ impl Default for Limits {
     }
 }
 
-/// Decides what a request does. The engine implements it later; [`HeadlessRouter`] is what
-/// a daemon without one answers.
+/// The future a [`RequestRouter`] returns: the reply, or the error the client gets.
+pub type RouteFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProtoError>> + Send + 'a>>;
+
+/// Who sent a request, as far as a router needs to know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The connection's role, already checked against the request's access rules.
+    pub role: ClientRole,
+}
+
+/// Decides what a request does. [`HeadlessRouter`] is what a daemon without an engine
+/// answers; the engine's router hands chat requests to `simmr_engine::EngineHandle`.
+///
+/// Routing is asynchronous because a command may wait for the engine, which may wait for an
+/// agent's handshake. The request is passed by value: an answer can carry a secret, and the
+/// router's consumer takes it apart without a copy lingering in the server.
 pub trait RequestRouter: Send + Sync {
-    /// Returns the reply to `request`.
+    /// Returns the reply to `request`. Never called for [`Request::Shutdown`], which the
+    /// server handles itself.
     ///
     /// # Errors
     ///
     /// A [`ProtoError`] the client gets in its `Response`.
-    fn route(&self, request: &Request) -> Result<Reply, ProtoError>;
+    fn route(&self, request: Request, caller: Caller) -> RouteFuture<'_>;
 }
 
 /// The router of a daemon without an engine: it knows only the requests that need none.
@@ -115,14 +132,15 @@ pub trait RequestRouter: Send + Sync {
 pub struct HeadlessRouter;
 
 impl RequestRouter for HeadlessRouter {
-    fn route(&self, request: &Request) -> Result<Reply, ProtoError> {
-        match request {
+    fn route(&self, request: Request, _caller: Caller) -> RouteFuture<'_> {
+        let result = match request {
             Request::ClientPresence(_) => Ok(Reply::Done),
             _ => Err(ProtoError::new(
                 ErrorCode::Unsupported,
                 format!("{} is not served yet", request.kind()),
             )),
-        }
+        };
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -604,12 +622,16 @@ impl Connection<'_> {
             Ok(CommandStart::Running(guard)) => Some(guard),
             Err(error) => return self.respond(id, Err(error)).await,
         };
+        let kind = request.kind();
         let (result, restart) = if let Request::Shutdown(shutdown) = &request {
             (Ok(Reply::Done), Some(shutdown.restart))
         } else {
-            (self.context.router.route(&request), None)
+            let caller = Caller {
+                role: self.session.role,
+            };
+            (self.context.router.route(request, caller).await, None)
         };
-        debug!(request = request.kind(), "request");
+        debug!(request = kind, "request");
         if let Some(guard) = guard {
             guard.finish(&result);
         }
