@@ -100,7 +100,7 @@ struct Timings {
 }
 
 impl Timings {
-    /// The waits of the architecture: 10 s for an interrupted turn, 5 s per stopping
+    /// The waits in use: 10 s for an interrupted turn, 5 s per stopping
     /// step, 10 s for an answer.
     const STANDARD: Self = Self {
         interrupt_grace: Duration::from_secs(10),
@@ -2619,7 +2619,7 @@ while :; do sleep 1; done
     };
 
     #[test]
-    fn the_standard_waits_are_the_architectures() {
+    fn the_standard_waits_are_10_5_and_10_seconds() {
         assert_eq!(Timings::STANDARD.interrupt_grace, Duration::from_secs(10));
         assert_eq!(Timings::STANDARD.stop_step, Duration::from_secs(5));
         assert_eq!(Timings::STANDARD.answer, Duration::from_secs(10));
