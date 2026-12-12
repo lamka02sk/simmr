@@ -7,7 +7,7 @@
 //! on the same journal, and so the harness can read while the engine writes.
 //!
 //! Scenario tests wait for journal events, never for time: [`Harness::wait_for`] polls the
-//! journal until a condition holds, and fails with the journal's kinds after five seconds.
+//! journal until a condition holds, and fails with the journal's kinds after [`WAIT`].
 
 #![allow(
     dead_code,
@@ -20,19 +20,20 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use simmr_driver::fake::{Expect, ReplyKind, ScriptStep};
 use simmr_driver::{
-    AgentError, AgentProbe, AgentRequestId, AgentVersion, BlockBody, BoxFuture, Capabilities,
-    CostBasis, Driver, DriverError, DriverEvent, DriverResult, EnvVars, ExitInfo, FakeDriver,
-    FakeScript, HostEnv, InputId, ItemKey, Session, SessionChange, SessionSpec, ToolResult,
-    TurnCost, TurnEnd, VersionPolicy,
+    AgentError, AgentProbe, AgentReply, AgentRequestId, AgentVersion, BlockBody, BoxFuture,
+    Capabilities, CostBasis, Driver, DriverError, DriverEvent, DriverResult, EnvVars, ExitInfo,
+    FakeDriver, FakeScript, HostEnv, InputId, ItemKey, QueryReply, Session, SessionChange,
+    SessionControl, SessionQuery, SessionSpec, Shutdown, ToolResult, TurnCost, TurnEnd, TurnInput,
+    VersionPolicy,
 };
 use simmr_engine::{
     AgentSetup, ChangeSink, ChatCommand, Engine, EngineConfig, EngineError, EngineHandle,
-    EngineParts, LiveDelta, NoHooks, Origin, SystemClock,
+    EngineParts, LiveDelta, LiveView, NoHooks, Origin, PendingReply, SystemClock,
 };
 use simmr_proto::{
     AgentKind, Answer, AnswerItem, AnyId, ChatId, ChatView, CommandId, ConfigureSession,
@@ -46,8 +47,9 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-/// How long [`Harness::wait_for`] waits before it fails the test.
-pub const WAIT: Duration = Duration::from_secs(5);
+/// How long [`Harness::wait_for`] waits before it fails the test: generous, because CI
+/// machines are slow and a passing test never waits this long.
+pub const WAIT: Duration = Duration::from_secs(15);
 
 /// The model every test chat starts with.
 pub const MODEL: &str = "claude-test-model";
@@ -113,6 +115,15 @@ impl Script {
         self.steps.push(ScriptStep::Emit {
             emit: event,
             delay_ms: 0,
+        });
+        self
+    }
+
+    /// Emits an event `ms` milliseconds after the previous step.
+    pub fn emit_after(mut self, ms: u64, event: DriverEvent) -> Self {
+        self.steps.push(ScriptStep::Emit {
+            emit: event,
+            delay_ms: ms,
         });
         self
     }
@@ -331,11 +342,38 @@ pub fn question() -> Question {
     }
 }
 
-/// A driver that hands each session start to the next fake in its list, and records the
+/// How one scripted session start goes.
+pub enum Plan {
+    /// The fake starts at once and replays its script.
+    Run(FakeScript),
+    /// As [`Plan::Run`], with a handshake that takes this long.
+    Slow(FakeScript, Duration),
+    /// The start fails with this error, and nothing runs.
+    Fails(DriverError),
+    /// The fake replays its script, but the session's event channel closes after this
+    /// many events, without `SessionEnded`, as when a driver's reader task dies.
+    ClosesAfter(FakeScript, usize),
+    /// The fake replays its script, and the session's `interrupt` call panics in the
+    /// session's actor.
+    PanicsOnInterrupt(FakeScript),
+}
+
+/// What [`SessionsDriver`] does at one start, prepared when the driver is built.
+enum Prepared {
+    Fake {
+        fake: FakeDriver,
+        delay: Option<Duration>,
+        close_after: Option<usize>,
+        panic_on_interrupt: bool,
+    },
+    Fail(DriverError),
+}
+
+/// A driver that hands each session start to the next plan in its list, and records the
 /// specs it was started with.
 #[derive(Clone)]
 pub struct SessionsDriver {
-    fakes: Arc<Mutex<VecDeque<FakeDriver>>>,
+    plans: Arc<Mutex<VecDeque<Prepared>>>,
     started: Arc<Mutex<Vec<FakeDriver>>>,
     specs: Arc<Mutex<Vec<SessionSpec>>>,
     probe: FakeDriver,
@@ -349,13 +387,50 @@ impl SessionsDriver {
 
     /// One fake per expected session start, in order, with these capabilities.
     pub fn with_caps(scripts: impl IntoIterator<Item = FakeScript>, caps: Capabilities) -> Self {
-        let fakes: VecDeque<FakeDriver> = scripts
+        Self::planned_with_caps(scripts.into_iter().map(Plan::Run), caps)
+    }
+
+    /// One plan per expected session start, in order, with the fake's full capabilities.
+    pub fn planned(plans: impl IntoIterator<Item = Plan>) -> Self {
+        Self::planned_with_caps(plans, FakeDriver::full_caps())
+    }
+
+    /// One plan per expected session start, in order, with these capabilities.
+    pub fn planned_with_caps(plans: impl IntoIterator<Item = Plan>, caps: Capabilities) -> Self {
+        let fake = |script: FakeScript| FakeDriver::new(script).with_caps(caps.clone());
+        let prepared: VecDeque<Prepared> = plans
             .into_iter()
-            .map(|script| FakeDriver::new(script).with_caps(caps.clone()))
+            .map(|plan| match plan {
+                Plan::Run(script) => Prepared::Fake {
+                    fake: fake(script),
+                    delay: None,
+                    close_after: None,
+                    panic_on_interrupt: false,
+                },
+                Plan::Slow(script, delay) => Prepared::Fake {
+                    fake: fake(script),
+                    delay: Some(delay),
+                    close_after: None,
+                    panic_on_interrupt: false,
+                },
+                Plan::Fails(error) => Prepared::Fail(error),
+                Plan::ClosesAfter(script, events) => Prepared::Fake {
+                    fake: fake(script),
+                    delay: None,
+                    close_after: Some(events),
+                    panic_on_interrupt: false,
+                },
+                Plan::PanicsOnInterrupt(script) => Prepared::Fake {
+                    fake: fake(script),
+                    delay: None,
+                    close_after: None,
+                    panic_on_interrupt: true,
+                },
+            })
             .collect();
         let probe = FakeDriver::new(FakeScript::default()).with_caps(caps);
         Self {
-            fakes: Arc::new(Mutex::new(fakes)),
+            plans: Arc::new(Mutex::new(prepared)),
             started: Arc::default(),
             specs: Arc::default(),
             probe,
@@ -375,9 +450,9 @@ impl SessionsDriver {
             fake.assert_finished();
         }
         assert!(
-            lock(&self.fakes).is_empty(),
+            lock(&self.plans).is_empty(),
             "{} scripted sessions were never started",
-            lock(&self.fakes).len()
+            lock(&self.plans).len()
         );
     }
 }
@@ -397,28 +472,132 @@ impl Driver for SessionsDriver {
 
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, DriverResult<Session>> {
         lock(&self.specs).push(spec.clone());
-        let next = lock(&self.fakes).pop_front();
+        let next = lock(&self.plans).pop_front();
         Box::pin(async move {
-            let Some(fake) = next else {
-                return Err(DriverError::Script {
-                    line: 0,
-                    message: "no scripted session is left to start".to_owned(),
-                });
+            let (fake, delay, close_after, panic_on_interrupt) = match next {
+                None => {
+                    return Err(DriverError::Script {
+                        line: 0,
+                        message: "no scripted session is left to start".to_owned(),
+                    });
+                }
+                Some(Prepared::Fail(error)) => return Err(error),
+                Some(Prepared::Fake {
+                    fake,
+                    delay,
+                    close_after,
+                    panic_on_interrupt,
+                }) => (fake, delay, close_after, panic_on_interrupt),
             };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             lock(&self.started).push(fake.clone());
-            fake.start(spec).await
+            let mut session = fake.start(spec).await?;
+            if let Some(events) = close_after {
+                session.events = close_after_events(session.events, events);
+            }
+            if panic_on_interrupt {
+                session.control = Box::new(PanicsOnInterrupt(session.control));
+            }
+            Ok(session)
         })
     }
 }
 
-/// Records what the engine published.
+/// Forwards the first `n` events, then closes the channel without `SessionEnded`.
+fn close_after_events(
+    mut from: tokio::sync::mpsc::Receiver<DriverEvent>,
+    n: usize,
+) -> tokio::sync::mpsc::Receiver<DriverEvent> {
+    let (tx, rx) = tokio::sync::mpsc::channel(Session::EVENT_CAPACITY);
+    tokio::spawn(async move {
+        for _ in 0..n {
+            let Some(event) = from.recv().await else {
+                return;
+            };
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// A session control whose `interrupt` panics; every other call goes to the fake.
+struct PanicsOnInterrupt(Box<dyn SessionControl>);
+
+impl SessionControl for PanicsOnInterrupt {
+    fn send(&mut self, input: TurnInput) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.send(input)
+    }
+
+    fn respond(
+        &mut self,
+        req: AgentRequestId,
+        reply: AgentReply,
+    ) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.respond(req, reply)
+    }
+
+    fn interrupt(&mut self) -> BoxFuture<'_, DriverResult<()>> {
+        panic!("a scripted panic in the session's actor")
+    }
+
+    fn configure(&mut self, change: SessionChange) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.configure(change)
+    }
+
+    fn compact(&mut self) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.compact()
+    }
+
+    fn query(&mut self, query: SessionQuery) -> BoxFuture<'_, DriverResult<QueryReply>> {
+        self.0.query(query)
+    }
+
+    fn shutdown(self: Box<Self>, how: Shutdown) -> BoxFuture<'static, DriverResult<ExitInfo>> {
+        self.0.shutdown(how)
+    }
+}
+
+/// One call the engine made on its sink, in the order it made them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Published {
+    /// A commit returned.
+    Committed(JournalPos, Vec<Change>),
+    /// A live delta.
+    Live(Box<LiveDelta>),
+}
+
+/// Records what the engine published, and checks that the live view already held every
+/// live delta when it was published.
 #[derive(Debug, Default)]
 pub struct RecordingSink {
     committed: Mutex<Vec<(JournalPos, Vec<Change>)>>,
     live: Mutex<Vec<LiveDelta>>,
+    order: Mutex<Vec<Published>>,
+    timed: Mutex<Vec<(std::time::Instant, LiveDelta)>>,
+    view: OnceLock<LiveView>,
+    stale: Mutex<Vec<LiveDelta>>,
 }
 
 impl RecordingSink {
+    /// Every call, committed and live, in order.
+    pub fn published(&self) -> Vec<Published> {
+        lock(&self.order).clone()
+    }
+
+    /// The live deltas with when each was published.
+    pub fn live_timed(&self) -> Vec<(std::time::Instant, LiveDelta)> {
+        lock(&self.timed).clone()
+    }
+
+    /// Live deltas published before the live view held them. Must stay empty.
+    pub fn stale(&self) -> Vec<LiveDelta> {
+        lock(&self.stale).clone()
+    }
+
     /// The commits announced, in order.
     pub fn committed(&self) -> Vec<(JournalPos, Vec<Change>)> {
         lock(&self.committed).clone()
@@ -441,9 +620,19 @@ impl RecordingSink {
 impl ChangeSink for RecordingSink {
     fn committed(&self, pos: JournalPos, changes: &[Change]) {
         lock(&self.committed).push((pos, changes.to_vec()));
+        lock(&self.order).push(Published::Committed(pos, changes.to_vec()));
     }
 
     fn live(&self, delta: LiveDelta) {
+        if self
+            .view
+            .get()
+            .is_some_and(|view| view.live_seq() < delta.live_seq)
+        {
+            lock(&self.stale).push(delta.clone());
+        }
+        lock(&self.order).push(Published::Live(Box::new(delta.clone())));
+        lock(&self.timed).push((std::time::Instant::now(), delta.clone()));
         lock(&self.live).push(delta);
     }
 }
@@ -494,6 +683,7 @@ impl Harness {
             hooks: Arc::new(NoHooks),
             clock: Arc::new(SystemClock),
         });
+        let _ = sink.view.set(handle.live().clone());
         let task = tokio::spawn(engine.run());
         handle.ready().await.expect("the engine recovers");
         Self {
@@ -517,6 +707,29 @@ impl Harness {
         self.dir
     }
 
+    /// Waits for the engine task to return after a shutdown someone else asked for, and
+    /// returns the journal's directory.
+    pub async fn join(mut self) -> TempDir {
+        if let Some(task) = self.task.take() {
+            task.await
+                .expect("the engine task ends")
+                .expect("the engine returns its store");
+        }
+        self.dir
+    }
+
+    /// Waits until the agent was asked to start `n` sessions.
+    pub async fn wait_for_starts(&self, n: usize) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self.driver.specs().len() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} session starts"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Ends the engine as a crash would: its task is aborted with whatever it was doing,
     /// and its session actors, which it owns, stop with it. Returns the journal's
     /// directory.
@@ -531,6 +744,22 @@ impl Harness {
     /// Runs a command from the desktop.
     pub async fn run(&self, command: ChatCommand) -> Result<Reply, EngineError> {
         self.handle.execute(command, Origin::Desktop).await
+    }
+
+    /// Queues a command from the desktop without waiting for its reply.
+    pub fn submit(&self, command: ChatCommand) -> PendingReply {
+        self.handle
+            .submit(command, Origin::Desktop)
+            .expect("the engine takes the command")
+    }
+
+    /// Archives `chat`.
+    pub async fn archive(&self, chat: ChatId) -> Result<Reply, EngineError> {
+        self.run(ChatCommand::Archive(simmr_proto::ArchiveChat {
+            command: CommandId::generate(),
+            chat,
+        }))
+        .await
     }
 
     /// Starts a chat with `text` and returns its id.

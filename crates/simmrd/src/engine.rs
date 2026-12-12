@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use simmr_engine::wiring::origin_for_role;
+use simmr_engine::wiring::origin_for;
 use simmr_engine::{ChangeSink, ChatCommand, EngineHandle, LiveDelta};
 use simmr_proto::{ErrorCode, JournalPos, ProtoError, Reply, Request};
 use simmr_store::Change;
@@ -32,32 +32,35 @@ impl EngineRouter {
 }
 
 impl RequestRouter for EngineRouter {
+    /// Queues an engine command before it returns, so commands keep the order they were
+    /// routed in; the future only waits for the reply.
     fn route(&self, request: Request, caller: Caller) -> RouteFuture<'_> {
-        Box::pin(async move {
-            let request = match ChatCommand::from_request(request) {
-                Ok(command) => {
-                    let Some(origin) = origin_for_role(caller.role) else {
-                        return Err(ProtoError::new(
-                            ErrorCode::Forbidden,
-                            "this client may not command chats",
-                        ));
-                    };
-                    return self
-                        .handle
-                        .execute(command, origin)
-                        .await
-                        .map_err(|err| err.to_proto());
-                }
-                Err(request) => request,
-            };
-            match request {
-                Request::ClientPresence(_) => Ok(Reply::Done),
-                other => Err(ProtoError::new(
-                    ErrorCode::Unsupported,
-                    format!("{} is not served yet", other.kind()),
-                )),
+        let request = match ChatCommand::from_request(request) {
+            Ok(command) => {
+                let Some(origin) = origin_for(caller.role, caller.device) else {
+                    return Box::pin(std::future::ready(Err(ProtoError::new(
+                        ErrorCode::Forbidden,
+                        "this client may not command chats",
+                    ))));
+                };
+                let pending = self.handle.submit(command, origin);
+                return Box::pin(async move {
+                    match pending {
+                        Ok(reply) => reply.await.map_err(|err| err.to_proto()),
+                        Err(err) => Err(err.to_proto()),
+                    }
+                });
             }
-        })
+            Err(request) => request,
+        };
+        let result = match request {
+            Request::ClientPresence(_) => Ok(Reply::Done),
+            other => Err(ProtoError::new(
+                ErrorCode::Unsupported,
+                format!("{} is not served yet", other.kind()),
+            )),
+        };
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -81,10 +84,8 @@ impl ChangeSink for SourceSink {
     }
 
     fn live(&self, delta: LiveDelta) {
-        // The hub still skips live deltas by position; see `simmr_engine::wiring` for the
-        // `live_seq` rule that replaces it.
         self.source
-            .publish_live(delta.topic, delta.delta, delta.as_of);
+            .publish_live(delta.topic, delta.delta, delta.as_of, delta.live_seq);
     }
 }
 
@@ -120,9 +121,7 @@ mod tests {
         let (engine, handle) = engine();
         let task = tokio::spawn(engine.run());
         let router = EngineRouter::new(handle.clone());
-        let desktop = Caller {
-            role: ClientRole::Desktop,
-        };
+        let desktop = Caller::new(ClientRole::Desktop);
 
         let error = router.route(compact(), desktop).await.unwrap_err();
         assert_eq!(
@@ -132,9 +131,7 @@ mod tests {
         );
         assert!(error.message.contains("Compact"));
 
-        let phone = Caller {
-            role: ClientRole::Phone,
-        };
+        let phone = Caller::new(ClientRole::Phone);
         let error = router.route(compact(), phone).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::Forbidden);
 
@@ -155,6 +152,21 @@ mod tests {
             router.route(compact(), desktop).await.unwrap_err().code,
             ErrorCode::ShuttingDown
         );
+    }
+
+    #[tokio::test]
+    async fn routing_queues_a_command_before_its_future_is_polled() {
+        let (_engine, handle) = engine();
+        let router = EngineRouter::new(handle);
+        let desktop = Caller::new(ClientRole::Desktop);
+        // None of these futures is polled; each call has already taken a place in the
+        // engine's queue, so the next one finds it full.
+        let unpolled: Vec<_> = (0..simmr_engine::INPUT_CAPACITY)
+            .map(|_| router.route(compact(), desktop))
+            .collect();
+        let error = router.route(compact(), desktop).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+        drop(unpolled);
     }
 
     #[test]

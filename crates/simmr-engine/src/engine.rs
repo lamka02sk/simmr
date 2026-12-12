@@ -1,23 +1,34 @@
 //! The engine task, its handle, and what it is built from.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use simmr_driver::{Driver, EnvVars, HostEnv, McpServerSpec, ThinkingDisplay, VersionPolicy};
 use simmr_proto::{ChatId, Reply, SessionId, Timestamp};
 use simmr_store::Store;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::command::{ChatCommand, Origin};
 use crate::error::EngineError;
-use crate::live::{ChangeSink, LiveView};
+use crate::live::{ChangeSink, LiveView, LiveWriter};
 
 /// How many inputs may wait for the engine task: commands, driver events, call results.
 ///
-/// When it is full, session actors wait before forwarding the next event, which stops
-/// them reading their agent: the same backpressure as a full driver event channel.
+/// When it is full, [`EngineHandle::submit`] refuses a command with [`EngineError::Busy`]
+/// rather than wait, and session actors wait before forwarding the next event, which stops
+/// them reading their agent: the same backpressure as a full driver event channel. The
+/// loop never waits on an actor, so an actor waiting here cannot block the loop.
 pub const INPUT_CAPACITY: usize = 1024;
+
+/// How often at most the engine publishes streaming text of one item: about 30 times a
+/// second. Consecutive text and thinking deltas of an item are merged until then
+/// ([`events`](crate::events)).
+pub const TEXT_DELTA_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Settings of the engine that are not in the journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +220,34 @@ pub(crate) enum Input {
 ///   (in memory only: after a restart the item is voided, so the id is never needed again);
 /// - the "allow always" rules ([`RuleSet`](crate::permission::RuleSet));
 /// - the agents' probes and the cached [`AgentsView`](simmr_proto::AgentsView), in the
-///   [`LiveView`].
+///   [`LiveView`];
+/// - the commands taken and not answered yet, by command id, each with the reply senders
+///   waiting for it (`HashMap<CommandId, Vec<oneshot::Sender<..>>>`). A command whose id
+///   is already there is not decided again: its sender joins the list and gets the same
+///   reply ([`requests`](crate::requests), idempotence).
+///
+/// # Tasks and threads
+///
+/// - **The loop** ([`Engine::run`]) is one task. It decides, commits, publishes, and starts
+///   driver calls; it never awaits a driver or an actor.
+/// - **The store thread.** [`Store`] is synchronous, so a dedicated `std::thread` owns it.
+///   The loop sends it `(Commit, oneshot::Sender<Result<Appended, StoreError>>)` and
+///   awaits the answer; nothing else runs in the loop meanwhile, which keeps "one input,
+///   one commit" without blocking the runtime's worker. The thread hands the store back
+///   when its channel closes, and [`Engine::run`] returns it. [`EngineParts`] still takes
+///   the opened [`Store`].
+/// - **Session actors**, one task per live session, in a `JoinSet` the loop owns. An actor
+///   owns its [`SessionControl`](simmr_driver::SessionControl) and its driver event
+///   receiver; it runs the driver calls the loop sends it and forwards each event and each
+///   call result as an input. The loop sends to an actor over an unbounded channel and
+///   never awaits it. When an actor ends without having forwarded `SessionEnded` (it
+///   panicked, or its driver's event channel closed first), the loop learns it from the
+///   `JoinSet` (an `ActorGone { session }` input) and treats it as `SessionEnded` with an
+///   unknown exit ([`events`](crate::events)).
+/// - **Coalescing.** Text and thinking deltas of one item are merged and published at most
+///   once per [`TEXT_DELTA_INTERVAL`]; whatever is pending for a session is published
+///   before any commit that touches that session, so a delta never follows the item's
+///   completion.
 pub struct Engine {
     store: Store,
     agents: Vec<AgentSetup>,
@@ -221,7 +259,7 @@ pub struct Engine {
     #[expect(dead_code, reason = "read by the loop once it is filled in")]
     clock: Arc<dyn Clock>,
     #[expect(dead_code, reason = "read by the loop once it is filled in")]
-    live: LiveView,
+    live: LiveWriter,
     inputs: mpsc::Receiver<Input>,
     ready: watch::Sender<bool>,
 }
@@ -242,10 +280,10 @@ impl Engine {
     pub fn new(parts: EngineParts) -> (Self, EngineHandle) {
         let (input_tx, inputs) = mpsc::channel(INPUT_CAPACITY);
         let (ready, ready_rx) = watch::channel(false);
-        let live = LiveView::new();
+        let (view, live) = LiveView::with_writer();
         let handle = EngineHandle {
             inputs: input_tx,
-            live: live.clone(),
+            live: view,
             ready: ready_rx,
         };
         let engine = Self {
@@ -312,32 +350,52 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
-    /// Runs one command and returns its reply.
+    /// Queues one command now and returns a future of its reply.
     ///
-    /// The reply comes once the command's events are journaled and published, or at once
-    /// for a command that changes nothing. For a start or a message that needs a session
-    /// started or resumed, that is after the agent answered its handshake
-    /// ([`requests`](crate::requests)). Dropping the future does not cancel the command.
+    /// The command takes its place in the engine's order during this call, not when the
+    /// future is first polled: two commands submitted one after the other are decided in
+    /// that order whichever reply is awaited first. The reply comes once the command's
+    /// events are journaled and published, or at once for a command that changes nothing.
+    /// For a start or a message that needs a session started or resumed, that is after
+    /// the agent answered its handshake ([`requests`](crate::requests)). Dropping the
+    /// [`PendingReply`] does not cancel the command.
     ///
     /// # Errors
     ///
-    /// The [`EngineError`] of the command's row in [`requests`](crate::requests), or
+    /// [`EngineError::Busy`] when the input queue is full (nothing was queued), and
     /// [`EngineError::Stopped`] when the engine task is gone.
+    pub fn submit(
+        &self,
+        command: ChatCommand,
+        origin: Origin,
+    ) -> Result<PendingReply, EngineError> {
+        let (reply, answer) = oneshot::channel();
+        self.inputs
+            .try_send(Input::Command {
+                command,
+                origin,
+                reply,
+            })
+            .map_err(|err| match err {
+                TrySendError::Full(_) => EngineError::Busy,
+                TrySendError::Closed(_) => EngineError::Stopped,
+            })?;
+        Ok(PendingReply { answer })
+    }
+
+    /// Runs one command and returns its reply: [`EngineHandle::submit`], then its reply.
+    ///
+    /// # Errors
+    ///
+    /// The [`EngineError`] of the command's row in [`requests`](crate::requests),
+    /// [`EngineError::Busy`] when the input queue is full, or [`EngineError::Stopped`]
+    /// when the engine task is gone.
     pub async fn execute(
         &self,
         command: ChatCommand,
         origin: Origin,
     ) -> Result<Reply, EngineError> {
-        let (reply, answer) = oneshot::channel();
-        self.inputs
-            .send(Input::Command {
-                command,
-                origin,
-                reply,
-            })
-            .await
-            .map_err(|_| EngineError::Stopped)?;
-        answer.await.map_err(|_| EngineError::Stopped)?
+        self.submit(command, origin)?.await
     }
 
     /// Waits until recovery has finished, so the daemon can tell systemd it is ready.
@@ -387,6 +445,26 @@ impl EngineHandle {
     #[must_use]
     pub const fn live(&self) -> &LiveView {
         &self.live
+    }
+}
+
+/// The reply to a command [`EngineHandle::submit`] queued.
+///
+/// Resolves to the command's reply, or to [`EngineError::Stopped`] when the engine ended
+/// without answering. Dropping it does not cancel the command.
+#[derive(Debug)]
+#[must_use = "the command is queued either way; await this for its reply"]
+pub struct PendingReply {
+    answer: oneshot::Receiver<Result<Reply, EngineError>>,
+}
+
+impl Future for PendingReply {
+    type Output = Result<Reply, EngineError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.answer)
+            .poll(cx)
+            .map(|answer| answer.map_err(|_| EngineError::Stopped)?)
     }
 }
 
@@ -446,7 +524,7 @@ mod tests {
         task.await.unwrap().unwrap();
         let after = handle
             .execute(
-                ChatCommand::Archive(crate::command::ArchiveChat {
+                ChatCommand::Archive(simmr_proto::ArchiveChat {
                     command: CommandId::generate(),
                     chat: ChatId::generate(),
                 }),
@@ -454,6 +532,58 @@ mod tests {
             )
             .await;
         assert!(matches!(after, Err(EngineError::Stopped)));
+    }
+
+    fn rename(n: u128) -> ChatCommand {
+        ChatCommand::Rename(simmr_proto::RenameChat {
+            command: CommandId::from_uuid(uuid::Uuid::from_u128(n)),
+            chat: ChatId::from_uuid(uuid::Uuid::from_u128(n)),
+            title: format!("title {n}"),
+        })
+    }
+
+    fn queued_command(input: Input) -> CommandId {
+        match input {
+            Input::Command { command, .. } => command.command(),
+            _ => panic!("not a command"),
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_keep_the_order_they_were_submitted_in_not_the_order_they_are_awaited() {
+        let (mut engine, handle) = Engine::new(parts());
+        let first = handle.submit(rename(1), Origin::Desktop).unwrap();
+        let second = handle.submit(rename(2), Origin::Desktop).unwrap();
+        // Neither future was polled, and both commands are already queued, in order.
+        assert_eq!(
+            queued_command(engine.inputs.try_recv().unwrap()),
+            rename(1).command()
+        );
+        assert_eq!(
+            queued_command(engine.inputs.try_recv().unwrap()),
+            rename(2).command()
+        );
+        drop((first, second));
+
+        let (engine, handle) = Engine::new(parts());
+        let task = tokio::spawn(engine.run());
+        let first = handle.submit(rename(1), Origin::Desktop).unwrap();
+        let second = handle.submit(rename(2), Origin::Desktop).unwrap();
+        assert!(second.await.is_err());
+        assert!(first.await.is_err());
+        handle.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_refuses_a_command_instead_of_waiting() {
+        let (_engine, handle) = Engine::new(parts());
+        let mut pending = Vec::new();
+        for n in 0..INPUT_CAPACITY {
+            pending.push(handle.submit(rename(n as u128), Origin::Desktop).unwrap());
+        }
+        let refused = handle.submit(rename(9_999), Origin::Desktop);
+        assert!(matches!(refused, Err(EngineError::Busy)));
     }
 
     #[test]

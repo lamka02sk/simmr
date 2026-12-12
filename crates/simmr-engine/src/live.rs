@@ -8,8 +8,9 @@
 //!   hub reads the changed rows back and sends whole-row deltas, as it does today
 //!   (`simmrd`'s `StoreSource::publish`).
 //! - **Live.** Streaming text and thinking, items still streaming, a user message waiting
-//!   for its turn, and the Agents topic are never journaled. The engine first updates the
-//!   [`LiveView`], then calls [`ChangeSink::live`] with the delta.
+//!   for its turn, and the Agents topic are never journaled. The engine changes the
+//!   [`LiveView`] through its [`LiveWriter`], which returns the change's live number, and
+//!   then calls [`ChangeSink::live`] with the delta and that number.
 //!
 //! # Ordering between snapshots and live deltas
 //!
@@ -19,21 +20,33 @@
 //! own `as_of` and be dropped. Live deltas therefore carry their own counter, `live_seq`,
 //! which rises by one with every live delta. A snapshot reads the overlay and its
 //! `live_seq` under one lock ([`LiveView::transcript`]); the hub skips a live delta whose
-//! `live_seq` is at or below the snapshot's. [`wiring`](crate::wiring) lists the change
-//! this needs in `simmrd`'s hub.
+//! `live_seq` is at or below the snapshot's, and a committed change whose position is at or
+//! below its `as_of`. Both counters rise in the order the hub receives events, because the
+//! engine task is the only publisher of either.
+//!
+//! The view holds only what was published: the engine changes it at the moment it
+//! publishes the matching delta, never earlier. Coalesced text
+//! ([`events`](crate::events)) is therefore written to the view when the merged delta is
+//! published, not as each piece arrives.
 //!
 //! # Merging the overlay into a snapshot
 //!
 //! Every item has its index from the moment it starts streaming, and the completed item
 //! keeps it. The engine removes an item from the overlay only after the commit that holds
-//! it returned. A snapshot is therefore the store's items plus the overlay's items whose
-//! index the store does not have yet ([`merge_transcript`]): never neither, and when both,
-//! the store's complete one.
+//! it returned. A transcript snapshot reads the **store first** (its `as_of`) and **the
+//! overlay second** (its `live_seq`), and keeps the store's item where both have one
+//! ([`merge_transcript`]). An item is then in one or both, never neither. Reading the
+//! overlay first would be wrong: a text delta published between the two reads, for an item
+//! whose commit lands in between too, would show in the snapshot's store copy and again as
+//! a delta after it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use simmr_proto::{AgentsView, JournalPos, SessionRef, Topic, TopicDelta, TranscriptItem};
+use simmr_proto::{
+    AgentEntry, AgentsView, ItemBody, ItemIdx, JournalPos, SessionRef, ToolOutput, Topic,
+    TopicDelta, TranscriptItem,
+};
 use simmr_store::Change;
 
 /// Where the engine announces its changes. `simmrd` implements it on top of its topic
@@ -78,24 +91,34 @@ impl ChangeSink for NullSink {
 
 /// The engine's in-memory state that snapshots need and the store does not hold.
 ///
-/// Cloneable and cheap to read from any thread; only the engine task writes it. Readers
-/// never wait on the engine for long: the engine holds the lock only to copy values in.
+/// Cloneable and cheap to read from any thread; only the [`LiveWriter`] changes it. Readers
+/// never wait on the engine for long: the writer holds the lock only to copy values in.
 #[derive(Clone, Debug, Default)]
 pub struct LiveView {
     state: Arc<RwLock<LiveState>>,
 }
 
+/// The one handle that changes a [`LiveView`]. The engine holds it; tests of the hub use it
+/// to stand in for the engine.
+///
+/// Every change that clients must see returns its live number, the `live_seq` of the
+/// [`LiveDelta`] to publish for it next. Publish in the order the numbers were given.
+#[derive(Debug)]
+pub struct LiveWriter {
+    view: LiveView,
+}
+
 /// What a [`LiveView`] holds.
 #[derive(Debug)]
-pub(crate) struct LiveState {
+struct LiveState {
     /// The number of the last live delta published.
-    pub(crate) live_seq: u64,
+    live_seq: u64,
     /// Items not journaled yet, per session, by index: streaming assistant text and
     /// thinking, tool calls whose input has not arrived, and user messages waiting for the
     /// turn that takes them.
-    pub(crate) transcripts: BTreeMap<SessionRef, BTreeMap<simmr_proto::ItemIdx, TranscriptItem>>,
+    transcripts: BTreeMap<SessionRef, BTreeMap<ItemIdx, TranscriptItem>>,
     /// The Agents topic.
-    pub(crate) agents: AgentsView,
+    agents: AgentsView,
 }
 
 impl Default for LiveState {
@@ -133,6 +156,14 @@ impl LiveView {
         Self::default()
     }
 
+    /// An empty view and the writer that changes it.
+    #[must_use]
+    pub fn with_writer() -> (Self, LiveWriter) {
+        let view = Self::new();
+        let writer = LiveWriter { view: view.clone() };
+        (view, writer)
+    }
+
     /// The number of the last live delta published.
     #[must_use]
     pub fn live_seq(&self) -> u64 {
@@ -164,13 +195,6 @@ impl LiveView {
         }
     }
 
-    /// Changes the state. For the engine task only; keep the closure short and free of
-    /// I/O, because readers wait for it.
-    #[allow(dead_code, reason = "used by the engine loop once it is filled in")]
-    pub(crate) fn update<R>(&self, change: impl FnOnce(&mut LiveState) -> R) -> R {
-        change(&mut self.write())
-    }
-
     fn read(&self) -> RwLockReadGuard<'_, LiveState> {
         // The state is plain data written in short closures; a panic in one cannot leave
         // it in a shape later readers would misread, so a poisoned lock is still usable.
@@ -180,6 +204,90 @@ impl LiveView {
     fn write(&self) -> RwLockWriteGuard<'_, LiveState> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+impl LiveWriter {
+    /// The view this writer changes.
+    #[must_use]
+    pub const fn view(&self) -> &LiveView {
+        &self.view
+    }
+
+    /// Adds an item that is not journaled yet, or replaces it. Returns the live number of
+    /// the `ItemAppended` to publish.
+    pub fn upsert_item(&self, session: SessionRef, item: TranscriptItem) -> u64 {
+        let mut state = self.view.write();
+        state
+            .transcripts
+            .entry(session)
+            .or_default()
+            .insert(item.idx, item);
+        next(&mut state)
+    }
+
+    /// Appends text to a live item: to an assistant's text, a thinking item's text, or a
+    /// tool call's output. Returns the live number of the `TextDelta` or `ThinkingDelta` to
+    /// publish, or `None` when the session has no such live item (nothing changed).
+    pub fn append_text(&self, session: SessionRef, idx: ItemIdx, text: &str) -> Option<u64> {
+        let mut state = self.view.write();
+        let item = state.transcripts.get_mut(&session)?.get_mut(&idx)?;
+        match &mut item.body {
+            ItemBody::Assistant { text: so_far } => so_far.push_str(text),
+            ItemBody::Thinking { text: so_far } => {
+                so_far.get_or_insert_with(String::new).push_str(text)
+            }
+            ItemBody::ToolCall(call) => match &mut call.output {
+                Some(output) => output.text.push_str(text),
+                None => {
+                    call.output = Some(ToolOutput {
+                        text: text.to_owned(),
+                        truncated: false,
+                        full: None,
+                    });
+                }
+            },
+            ItemBody::User { .. }
+            | ItemBody::NeedsYou(_)
+            | ItemBody::Marker(_)
+            | ItemBody::Error { .. } => {
+                return None;
+            }
+        }
+        Some(next(&mut state))
+    }
+
+    /// Removes a live item once the commit that journals it has returned. Publishes
+    /// nothing: the committed item replaces it at the same index.
+    pub fn remove_item(&self, session: SessionRef, idx: ItemIdx) -> Option<TranscriptItem> {
+        let mut state = self.view.write();
+        let items = state.transcripts.get_mut(&session)?;
+        let removed = items.remove(&idx);
+        if items.is_empty() {
+            state.transcripts.remove(&session);
+        }
+        removed
+    }
+
+    /// Adds or replaces an agent's entry. Returns the live number of the `AgentUpserted`
+    /// to publish.
+    pub fn upsert_agent(&self, entry: AgentEntry) -> u64 {
+        let mut state = self.view.write();
+        let agents = &mut state.agents.agents;
+        match agents
+            .iter_mut()
+            .find(|e| e.host == entry.host && e.agent == entry.agent)
+        {
+            Some(existing) => *existing = entry,
+            None => agents.push(entry),
+        }
+        next(&mut state)
+    }
+}
+
+/// Takes the next live number.
+fn next(state: &mut LiveState) -> u64 {
+    state.live_seq += 1;
+    state.live_seq
 }
 
 /// The topic a live transcript delta of `session` names.
@@ -209,7 +317,7 @@ pub fn same_topic(published: &Topic, subscribed: &Topic) -> bool {
 /// [module documentation](self).
 #[must_use]
 pub fn merge_transcript(stored: Vec<TranscriptItem>, live: &LiveTranscript) -> Vec<TranscriptItem> {
-    let mut merged: BTreeMap<simmr_proto::ItemIdx, TranscriptItem> =
+    let mut merged: BTreeMap<ItemIdx, TranscriptItem> =
         stored.into_iter().map(|item| (item.idx, item)).collect();
     for item in &live.items {
         merged.entry(item.idx).or_insert_with(|| item.clone());
@@ -264,22 +372,37 @@ mod tests {
     }
 
     #[test]
-    fn a_read_returns_items_with_the_number_they_reflect() {
-        let view = LiveView::new();
+    fn every_published_change_takes_the_next_number_and_reads_see_it() {
+        let (view, writer) = LiveView::with_writer();
         let session = SessionRef::new(HostId::LOCAL, SessionId::from_uuid(Uuid::nil()));
-        view.update(|state| {
-            state.live_seq = 3;
-            state
-                .transcripts
-                .entry(session)
-                .or_default()
-                .insert(ItemIdx::new(4), item(4, ItemState::Streaming, "par"));
-        });
+        assert_eq!(
+            writer.upsert_item(session, item(4, ItemState::Streaming, "par")),
+            1
+        );
+        assert_eq!(
+            writer.append_text(session, ItemIdx::new(4), "tial"),
+            Some(2)
+        );
+        assert_eq!(
+            writer.append_text(session, ItemIdx::new(9), "x"),
+            None,
+            "no such item"
+        );
         let live = view.transcript(session);
-        assert_eq!(live.live_seq, 3);
+        assert_eq!(live.live_seq, 2);
         assert_eq!(live.items.len(), 1);
-        assert_eq!(view.live_seq(), 3);
-        assert!(view.agents().view.agents.is_empty());
+        assert!(matches!(&live.items[0].body, ItemBody::Assistant { text } if text == "partial"));
+
+        assert!(writer.remove_item(session, ItemIdx::new(4)).is_some());
+        assert_eq!(view.live_seq(), 2, "a removal publishes nothing");
+        assert!(view.transcript(session).items.is_empty());
+
+        let entry = crate::agents::probing(simmr_proto::AgentKind::ClaudeCode);
+        assert_eq!(writer.upsert_agent(entry.clone()), 3);
+        assert_eq!(writer.upsert_agent(entry), 4);
+        let agents = view.agents();
+        assert_eq!((agents.live_seq, agents.view.agents.len()), (4, 1));
+        assert!(std::ptr::eq(writer.view(), writer.view()));
     }
 
     #[test]

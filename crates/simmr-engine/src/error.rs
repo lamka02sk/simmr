@@ -32,9 +32,13 @@ pub enum EngineError {
         /// What closed it.
         state: StaleState,
     },
-    /// The command needs the chat to be idle and a turn is running, or a start is.
+    /// The command needs the chat to be idle and a turn is running, or a start is. Also
+    /// what archiving a chat whose session is starting or resuming gets.
     #[error("chat {0} is busy")]
     NotIdle(ChatId),
+    /// The engine's input queue is full. Nothing was queued; the client retries.
+    #[error("the daemon is busy")]
+    Busy,
     /// The agent does not support this permission mode, so the engine refuses it rather
     /// than run in a mode the user did not choose.
     #[error("the agent does not support the {mode:?} permission mode")]
@@ -81,6 +85,10 @@ pub enum EngineError {
         #[source]
         source: DriverError,
     },
+    /// The chat's working directory could not be prepared: it could not be created, or
+    /// it is a symbolic link. The message names neither the path nor the I/O detail.
+    #[error("the chat's directory could not be prepared")]
+    ChatDirectory(#[source] std::io::Error),
     /// The store failed. Nothing of the input was kept.
     #[error("the journal could not be written or read")]
     Store(#[from] StoreError),
@@ -139,21 +147,44 @@ impl EngineError {
                 _ => ErrorCode::Internal,
             },
             Self::ShuttingDown | Self::Stopped => ErrorCode::ShuttingDown,
-            Self::Store(_) => ErrorCode::Internal,
+            Self::Busy => ErrorCode::Busy,
+            Self::Store(_) | Self::ChatDirectory(_) => ErrorCode::Internal,
         }
     }
 
     /// The error as a client receives it.
     ///
-    /// Internal errors get a fresh incident id. The error and its source chain are logged
-    /// once here with that id, and the client sees only a generic message and the id, so
-    /// a store or driver detail never reaches a client.
+    /// Internal errors get a fresh incident id. The error is logged once here with that
+    /// id, and the client sees only a generic message and the id, so a store or driver
+    /// detail never reaches a client.
+    ///
+    /// What is logged: for a driver error, the engine's context and the driver error's
+    /// variant name ([`driver_error_kind`]), never its text, which may quote the agent; for
+    /// a directory error, the I/O error kind; for a store error, its source chain, which
+    /// names tables and SQLite codes but no payload.
     #[must_use]
     pub fn to_proto(&self) -> ProtoError {
         let code = self.code();
         if code == ErrorCode::Internal {
             let incident = uuid::Uuid::now_v7().to_string();
-            tracing::warn!(incident = %incident, error = %ErrorChain(self), "a command failed");
+            match self {
+                Self::Driver { context, source } => tracing::warn!(
+                    incident = %incident,
+                    context = *context,
+                    driver_error = driver_error_kind(source),
+                    "a command failed"
+                ),
+                Self::ChatDirectory(source) => tracing::warn!(
+                    incident = %incident,
+                    io_error = %source.kind(),
+                    "a command failed: the chat's directory could not be prepared"
+                ),
+                _ => tracing::warn!(
+                    incident = %incident,
+                    error = %ErrorChain(self),
+                    "a command failed"
+                ),
+            }
             return ProtoError {
                 incident: Some(incident),
                 ..ProtoError::new(code, "the daemon hit an internal error")
@@ -165,8 +196,32 @@ impl EngineError {
         };
         match self {
             Self::NotIdle(_) => error.with_retry(Retry::After { ms: 500 }),
+            Self::Busy => error.with_retry(Retry::After { ms: 100 }),
             _ => error,
         }
+    }
+}
+
+/// The name of a driver error's variant: all the engine logs of a driver error.
+///
+/// A driver error's text may carry what the agent said (a refusal, a protocol line), so
+/// the engine never formats one into a log line, a reply or the journal.
+#[must_use]
+pub const fn driver_error_kind(error: &DriverError) -> &'static str {
+    match error {
+        DriverError::NotImplemented { .. } => "not_implemented",
+        DriverError::Unavailable(_) => "unavailable",
+        DriverError::Unsupported(_) => "unsupported",
+        DriverError::UnknownRequest(_) => "unknown_request",
+        DriverError::ReplyMismatch(_) => "reply_mismatch",
+        DriverError::WrongState(_) => "wrong_state",
+        DriverError::SessionEnded => "session_ended",
+        DriverError::Protocol(_) => "protocol",
+        DriverError::StartFailed { .. } => "start_failed",
+        DriverError::Refused(_) => "refused",
+        DriverError::Io { .. } => "io",
+        DriverError::Script { .. } => "script",
+        _ => "other",
     }
 }
 
@@ -257,6 +312,34 @@ mod tests {
         let proto = error.to_proto();
         assert_eq!(proto.code, ErrorCode::Internal);
         assert!(proto.incident.is_some());
+        assert!(!proto.message.contains("/home"));
+    }
+
+    #[test]
+    fn a_driver_error_is_logged_by_its_variant_name_only() {
+        let error = DriverError::StartFailed {
+            reason: "the agent exited during its handshake",
+            stderr_tail: simmr_driver::AgentOutput::new("canary-in-stderr".to_owned()),
+        };
+        assert_eq!(driver_error_kind(&error), "start_failed");
+        assert_eq!(
+            driver_error_kind(&DriverError::Refused("canary".to_owned())),
+            "refused"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_says_when_to_retry() {
+        let proto = EngineError::Busy.to_proto();
+        assert_eq!(proto.code, ErrorCode::Busy);
+        assert_eq!(proto.retry, Retry::After { ms: 100 });
+    }
+
+    #[test]
+    fn a_directory_error_hides_its_path() {
+        let error = EngineError::ChatDirectory(std::io::Error::other("/home/someone/chats"));
+        let proto = error.to_proto();
+        assert_eq!(proto.code, ErrorCode::Internal);
         assert!(!proto.message.contains("/home"));
     }
 

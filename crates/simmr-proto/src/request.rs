@@ -29,6 +29,11 @@ pub enum Request {
     /// Answers a needs-you item. Replies [`Reply::Accepted`], or a conflict when it was
     /// already answered or voided.
     Answer(AnswerItem),
+    /// Gives a chat a new title. Replies [`Reply::Accepted`].
+    RenameChat(RenameChat),
+    /// Takes a chat out of the sidebar and ends its session for good. Replies
+    /// [`Reply::Accepted`].
+    ArchiveChat(ArchiveChat),
     /// Reads older transcript items. Replies [`Reply::Transcript`].
     ReadTranscript(TranscriptWindow),
     /// Reads part of a blob. Replies [`Reply::Blob`].
@@ -51,6 +56,8 @@ impl Request {
             Self::ConfigureSession(_) => "ConfigureSession",
             Self::Compact(_) => "Compact",
             Self::Answer(_) => "Answer",
+            Self::RenameChat(_) => "RenameChat",
+            Self::ArchiveChat(_) => "ArchiveChat",
             Self::ReadTranscript(_) => "ReadTranscript",
             Self::ReadBlob(_) => "ReadBlob",
             Self::ClientPresence(_) => "ClientPresence",
@@ -69,6 +76,8 @@ impl Request {
             Self::ConfigureSession(r) => Some(r.command),
             Self::Compact(r) => Some(r.command),
             Self::Answer(r) => Some(r.command),
+            Self::RenameChat(r) => Some(r.command),
+            Self::ArchiveChat(r) => Some(r.command),
             Self::ReadTranscript(_)
             | Self::ReadBlob(_)
             | Self::ClientPresence(_)
@@ -87,6 +96,8 @@ impl Request {
             | Self::Interrupt(_)
             | Self::ConfigureSession(_)
             | Self::Compact(_)
+            | Self::RenameChat(_)
+            | Self::ArchiveChat(_)
             | Self::Shutdown(_) => Access::roles(CONTROL),
             Self::Answer(item) if item.answer.carries_secret() => Access {
                 // `ctl` is for debugging and never handles passwords.
@@ -192,6 +203,27 @@ pub struct Compact {
     pub command: CommandId,
     /// Which session.
     pub target: Target,
+}
+
+/// Body of [`Request::RenameChat`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameChat {
+    /// Idempotency key.
+    pub command: CommandId,
+    /// The chat.
+    pub chat: ChatId,
+    /// The new title. The daemon removes control characters, collapses whitespace and
+    /// refuses a title that is empty after that.
+    pub title: String,
+}
+
+/// Body of [`Request::ArchiveChat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveChat {
+    /// Idempotency key.
+    pub command: CommandId,
+    /// The chat.
+    pub chat: ChatId,
 }
 
 /// Body of [`Request::ReadTranscript`]: a page of items before a point.
@@ -373,6 +405,28 @@ mod tests {
             assert!(!access.allows(role, &[Grant::AnswerPrompts]), "{role:?}");
         }
         assert!(access.allows(ClientRole::Desktop, &[]));
+    }
+
+    #[test]
+    fn only_control_clients_rename_or_archive() {
+        let chat = ChatId::from_uuid(Uuid::nil());
+        let command = CommandId::from_uuid(Uuid::from_u128(3));
+        for request in [
+            Request::RenameChat(RenameChat {
+                command,
+                chat,
+                title: "t".to_owned(),
+            }),
+            Request::ArchiveChat(ArchiveChat { command, chat }),
+        ] {
+            assert_eq!(request.command(), Some(command));
+            let access = request.access();
+            assert!(access.allows(ClientRole::Desktop, &[]));
+            assert!(access.allows(ClientRole::Ctl, &[]));
+            for role in [ClientRole::Phone, ClientRole::Mcp, ClientRole::Peer] {
+                assert!(!access.allows(role, &[Grant::AnswerPrompts]), "{role:?}");
+            }
+        }
     }
 
     #[test]

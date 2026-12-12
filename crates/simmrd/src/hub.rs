@@ -1,8 +1,11 @@
 //! One subscription's task: send the snapshot, then deltas, and end when it cannot keep up.
 //!
 //! The change stream is opened before the snapshot is read. A change that lands in between
-//! is queued, and then skipped by its position because the snapshot already holds it. After
-//! the snapshot, every change is forwarded in order.
+//! is queued, and then skipped because the snapshot already holds it: a committed change by
+//! its journal position, a live change by its live number
+//! ([`SourceEvent::is_in`](crate::source::SourceEvent::is_in)). Both counters only rise in
+//! the order the stream delivers events, so the rule holds for every event, not just those
+//! before the first delta. Every other change is forwarded in order.
 //!
 //! **What the ordering guarantee is.** The client gets exactly one snapshot at position P,
 //! then every change after P, in order, with `seq` increasing by one. Some deltas may repeat
@@ -49,7 +52,7 @@ pub async fn spawn(
         Ok(Err(err)) => return Err(report(sub, &err)),
         Err(_) => return Err(EndReason::Closed),
     };
-    let snapshot_pos = snapshot.as_of;
+    let seen = snapshot.mark();
     if let Err(err) = queue
         .send_snapshot(
             ServerMsg::Snapshot {
@@ -69,13 +72,12 @@ pub async fn spawn(
     }
 
     Ok(tokio::spawn(async move {
-        let mut started = false;
         let mut seq = 0u64;
         loop {
             match events.recv().await {
                 Ok(event) => {
                     // Changes already in the snapshot are skipped.
-                    if !started && event.as_of() <= snapshot_pos {
+                    if event.is_in(seen) {
                         continue;
                     }
                     let deltas = deltas_of(Arc::clone(&source), topic.clone(), event).await;
@@ -108,7 +110,6 @@ pub async fn spawn(
                                     return;
                                 }
                                 seq = next;
-                                started = true;
                             }
                         }
                         Err(err) => {

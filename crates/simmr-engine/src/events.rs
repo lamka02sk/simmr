@@ -52,7 +52,24 @@
 //! | `TurnEnded` | open items journaled, open needs-you voided, `session.usage_recorded`, `session.turn_ended` | – | `configure` for a waiting change; `send` for held inputs |
 //! | `Notice` | – | – | – |
 //! | `Error` | `session.item_completed` (error) | Agents entry for `NotSignedIn` | – |
-//! | `SessionEnded` | open turn ended failed, open needs-you voided (`SessionLost`), `session.lost` (or `session.suspended` / `session.ended` when the engine stopped it) | – | – |
+//! | `SessionEnded` | open turn ended failed, open needs-you voided (`SessionLost`), `session.lost`; nothing after the engine stopped the session itself | – | – |
+//!
+//! # Coalescing streaming text
+//!
+//! An agent can send a text delta per token. The engine merges consecutive `TextDelta`s
+//! (and `ThinkingDelta`s) of one item and publishes at most one delta per item every
+//! [`TEXT_DELTA_INTERVAL`](crate::TEXT_DELTA_INTERVAL) (33 ms). The first delta of a new
+//! block is published at once as `ItemAppended`, so the row appears without delay. Before
+//! any commit that touches a session (an item's completion, a needs-you item, a turn's
+//! end), the engine publishes whatever is pending for that session, so a delta never
+//! follows the commit that completes its item. The [`LiveView`](crate::LiveView) is
+//! changed when the merged delta is published, not when each piece arrives.
+//!
+//! # A session actor that goes away
+//!
+//! When a session's actor task ends without having forwarded `SessionEnded` (it panicked,
+//! or the driver's event channel closed first), the engine handles it as `SessionEnded`
+//! with an unknown exit (no code, no signal), by the row below.
 //!
 //! # Sequences worth spelling out
 //!
@@ -72,7 +89,7 @@
 //! arrives after the withdrawal gets `Conflict` and is never sent.
 //!
 //! **Process exit mid-turn.** `Error(ProcessExited)` → an error item naming how the process
-//! ended (never its stderr); `TurnEnded { Failed }` → usage with cost `Lost` when the agent
+//! ended (never its stderr; agent text in other errors is cut to 2 KiB); `TurnEnded { Failed }` → usage with cost `Lost` when the agent
 //! reported none, turn failed; `SessionEnded` → open items voided, `session.lost`. The next
 //! message resumes the session.
 //!
@@ -155,8 +172,10 @@ pub const TEXT_DELTA: EventRow = EventRow {
     live: &[LiveKind::ItemAppended, LiveKind::TextDelta],
     calls: &[],
     rule: "For a block not seen before, reserve the next item index and add a streaming \
-           assistant item to the overlay (ItemAppended); otherwise append to its text \
-           (TextDelta). A subagent's text (parent set) is shown like any other.",
+           assistant item to the overlay (ItemAppended, at once); otherwise merge into the \
+           item's pending text, published as one TextDelta at most every 33 ms and before \
+           any commit touching the session. A subagent's text (parent set) is shown like \
+           any other.",
 };
 
 /// `ThinkingDelta`.
@@ -165,8 +184,8 @@ pub const THINKING_DELTA: EventRow = EventRow {
     journal: &[],
     live: &[LiveKind::ItemAppended, LiveKind::ThinkingDelta],
     calls: &[],
-    rule: "As TextDelta, with a streaming thinking item and ThinkingDelta carrying the text \
-           and the token estimate.",
+    rule: "As TextDelta, merged and published the same way, with a streaming thinking item \
+           and ThinkingDelta carrying the text and the latest token estimate.",
 };
 
 /// `ToolOutputDelta`.
@@ -176,7 +195,9 @@ pub const TOOL_OUTPUT_DELTA: EventRow = EventRow {
     live: &[LiveKind::TextDelta],
     calls: &[],
     rule: "Append to the tool call's output in the overlay and send TextDelta on the tool \
-           call's index: on a tool-call item, TextDelta means output. Claude Code sends none.",
+           call's index (on a tool-call item, TextDelta means output), merged as for \
+           TextDelta. The overlay keeps at most 16 KiB of it, as the journal does. Claude \
+           Code sends none.",
 };
 
 /// `ItemCompleted`.
@@ -389,16 +410,16 @@ pub const SESSION_ENDED: EventRow = EventRow {
         EventKind::TurnEnded,
         EventKind::NeedsYouVoided,
         EventKind::SessionLost,
-        EventKind::SessionSuspended,
-        EventKind::SessionEnded,
     ],
     live: &[],
     calls: &[],
-    rule: "Close what is open: items as at TurnEnded, a turn still open as failed with cost \
-           Lost, needs-you items voided (SessionLost). Then the session's state: \
-           session.suspended when the engine shut it down for a daemon shutdown, \
-           session.ended when it was archived, session.lost otherwise. Drop the actor. The \
-           next message resumes a suspended or lost session.",
+    rule: "Only for a session that ended on its own: close what is open (items as at \
+           TurnEnded, a turn still open as failed with cost Lost, needs-you items voided \
+           with SessionLost) and journal session.lost. Drop the actor. The next message \
+           resumes the session. After the engine stopped the session itself (shutdown, \
+           archive) the journal already holds its end, and this event, like every later \
+           event of the session, is ignored. An actor that ends without this event is \
+           handled as this event with an unknown exit.",
 };
 
 /// Every row, in the order of [`DriverEvent`]'s variants.

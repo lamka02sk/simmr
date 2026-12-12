@@ -123,25 +123,56 @@ pub fn tool_output(result: &ToolResult) -> ToolOutput {
             full: None,
         };
     }
-    let mut end = TOOL_OUTPUT_INLINE;
-    while !result.text.is_char_boundary(end) {
-        end -= 1;
-    }
     ToolOutput {
-        text: result.text[..end].to_owned(),
+        text: cut(&result.text, TOOL_OUTPUT_INLINE).to_owned(),
         truncated: true,
         full: None,
     }
+}
+
+/// The most bytes of text the agent wrote that an error item keeps: the explanation in
+/// [`AgentError::Other`], [`AgentError::Server`] and [`AgentError::InvalidRequest`].
+pub const AGENT_TEXT_MAX: usize = 2 * 1024;
+
+/// The error item a failed start leaves when a message was waiting for it. Fixed text:
+/// the driver's error is logged by its variant name only.
+pub const START_FAILED: &str = "The agent could not be started.";
+
+/// The error item a refused resume leaves in the fresh session that replaces it.
+pub const RESUME_FAILED: &str =
+    "The earlier conversation could not be continued, so a new one was started.";
+
+/// The longest prefix of `text` that fits in `max` bytes and ends on a char boundary.
+fn cut(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// What the transcript's error item says about an agent error.
 ///
 /// For [`AgentError::ProcessExited`] it names how the process ended and leaves out the
 /// stderr tail: stderr is the agent's own and may print anything, so it is never
-/// journaled.
+/// journaled. Text the agent wrote ([`AgentError::Other`], [`AgentError::Server`],
+/// [`AgentError::InvalidRequest`]) is cut to [`AGENT_TEXT_MAX`] bytes before the message
+/// is built, so one error cannot fill the journal.
 #[must_use]
 pub fn safe_error_message(error: &AgentError) -> String {
-    error.to_string()
+    match error {
+        AgentError::Other { message, .. } => cut(message, AGENT_TEXT_MAX).to_owned(),
+        AgentError::Server(text) => {
+            AgentError::Server(cut(text, AGENT_TEXT_MAX).to_owned()).to_string()
+        }
+        AgentError::InvalidRequest(text) => {
+            AgentError::InvalidRequest(cut(text, AGENT_TEXT_MAX).to_owned()).to_string()
+        }
+        _ => error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +277,24 @@ mod tests {
         let message = safe_error_message(&error);
         assert!(message.contains("signal 9"));
         assert!(!message.contains("canary-stderr"));
+    }
+
+    #[test]
+    fn agent_text_in_an_error_is_cut_to_2_kib() {
+        let long = "ж".repeat(AGENT_TEXT_MAX);
+        for error in [
+            AgentError::Other {
+                message: long.clone(),
+                retryable: false,
+            },
+            AgentError::Server(long.clone()),
+            AgentError::InvalidRequest(long.clone()),
+        ] {
+            let message = safe_error_message(&error);
+            assert!(message.len() <= AGENT_TEXT_MAX + 40, "{}", message.len());
+            assert!(message.ends_with('ж'));
+        }
+        let short = AgentError::Server("busy".to_owned());
+        assert_eq!(safe_error_message(&short), "the provider failed: busy");
     }
 }

@@ -29,7 +29,11 @@
 //! 6. **Build and spawn the engine**: [`Engine::new`](crate::Engine::new) with the store,
 //!    the agents, the sink, an [`EngineConfig`](crate::EngineConfig) whose `chats_root` is
 //!    `<data dir>/chats` (created `0700`), [`NoHooks`](crate::NoHooks) and the
-//!    [`SystemClock`](crate::SystemClock); spawn [`Engine::run`](crate::Engine::run).
+//!    [`SystemClock`](crate::SystemClock); spawn [`Engine::run`](crate::Engine::run) and
+//!    keep its `JoinHandle`. `serve` selects on it next to the server: when the engine
+//!    task ends before a shutdown was asked for (it panicked, or recovery failed), the
+//!    daemon logs it, shuts the server down and exits with an error, so systemd restarts
+//!    it and recovery runs.
 //! 7. **Wait for [`EngineHandle::ready`](crate::EngineHandle::ready)**: recovery is done.
 //! 8. **Build the server** with the wrapped source and an `EngineRouter` holding the
 //!    handle, then `notify::ready()` and run it.
@@ -39,58 +43,59 @@
 //!
 //! # Requests
 //!
-//! `simmrd`'s `RequestRouter::route` is asynchronous and takes the request by value with
-//! the caller's role (changed with this crate). `EngineRouter` turns the role into an
-//! [`Origin`] with [`origin_for_role`], hands the requests the engine serves
-//! to [`EngineHandle::execute`](crate::EngineHandle::execute) through
-//! [`ChatCommand::from_request`](crate::ChatCommand::from_request), and serves the rest
+//! `simmrd`'s `RequestRouter::route` takes the request by value with the caller (its role
+//! and, once pairing exists, its device) and returns a future of the reply. The call
+//! itself orders the request: whatever the router must do in order happens before it
+//! returns the future, so two requests routed one after the other keep that order however
+//! their futures are polled. `EngineRouter` turns the caller into an [`Origin`] with
+//! [`origin_for`], and for the requests the engine serves calls
+//! [`EngineHandle::submit`](crate::EngineHandle::submit) (through
+//! [`ChatCommand::from_request`](crate::ChatCommand::from_request)) before it returns,
+//! then awaits the [`PendingReply`](crate::PendingReply) in the future. It serves the rest
 //! itself ([`requests`](crate::requests): `ReadTranscript`, `ReadBlob`,
 //! `ClientPresence`; `Shutdown` never reaches a router).
 //!
-//! Still to change in `simmrd`: a connection handles one request at a time, and a
-//! `StartChat` waits for the agent's handshake. Requests should run in their own tasks,
-//! at most 32 in flight per connection (`Busy` beyond), so one slow start does not hold
-//! the connection's other requests and pings.
+//! Left to the implementation: a connection handles one request at a time, and a
+//! `StartChat` waits for the agent's handshake. Requests will run in their own tasks, at
+//! most 32 in flight per connection (`Busy` beyond), so one slow start does not hold the
+//! connection's other requests and pings. Because `route` orders the request before its
+//! future runs, spawning the futures keeps the order.
 //!
 //! # Subscriptions
 //!
 //! The sink forwards [`ChangeSink::committed`](crate::ChangeSink::committed) to
-//! `StoreSource::publish`, and [`ChangeSink::live`](crate::ChangeSink::live) to a new
-//! `SourceEvent::Live` that carries the delta's `live_seq`. The hub then needs two
-//! changes:
+//! `StoreSource::publish`, and [`ChangeSink::live`](crate::ChangeSink::live) to
+//! `StoreSource::publish_live`, whose `SourceEvent::Live` carries the delta's `live_seq`.
+//! Built in `simmrd` with this crate:
 //!
-//! - **Snapshots carry the live number.** A transcript snapshot is the store's items merged
-//!   with [`LiveView::transcript`](crate::LiveView::transcript) by
-//!   [`merge_transcript`](crate::live::merge_transcript), and records that read's
-//!   `live_seq`. The Agents topic, which the store does not hold, is
-//!   [`LiveView::agents`](crate::LiveView::agents).
-//! - **Live deltas are skipped by their own number.** Before the first delta, skip a
-//!   committed change whose position is at or below the snapshot's `as_of` (as today) and
-//!   a live delta whose `live_seq` is at or below the snapshot's `live_seq`. Skipping live
-//!   deltas by position, as the hub does now, would drop text streamed right after a
-//!   snapshot.
+//! - **Snapshots carry the live number.** `StoreSource::with_live(reader, view)` takes the
+//!   engine's [`LiveView`](crate::LiveView). A transcript snapshot reads the store first,
+//!   then [`LiveView::transcript`](crate::LiveView::transcript), merges them with
+//!   [`merge_transcript`](crate::live::merge_transcript) (the store wins) and records that
+//!   read's `live_seq`; other topics record 0. The Agents topic, which the store does not
+//!   hold, is [`LiveView::agents`](crate::LiveView::agents).
+//! - **Each kind of event is skipped by its own counter.** The hub skips, for the whole
+//!   subscription, a committed change whose position is at or below the snapshot's
+//!   `as_of` and a live delta whose `live_seq` is at or below the snapshot's `live_seq`.
+//!   There is no "started" latch: a live delta that passed must not let an older
+//!   committed change through, nor the reverse.
+//! - **The engine's half**: it changes the view through its
+//!   [`LiveWriter`](crate::LiveWriter) before it calls the sink with the number it got,
+//!   and removes an item from the overlay only after the commit that holds it returned.
 //!
 //! # Processes and the child reaper
 //!
-//! Drivers spawn agent processes; the engine never does. The proposed injection point is
-//! a spawner the daemon hands to each driver when it builds it:
-//!
-//! ```text
-//! // simmr-driver
-//! pub trait Spawner: Send + Sync {
-//!     /// Spawns the command and keeps its pid registered until the child is waited on.
-//!     fn spawn(&self, command: tokio::process::Command) -> io::Result<SpawnedChild>;
-//! }
-//! // simmr-driver-claude
-//! ClaudeDriver::with_spawner(Arc<dyn Spawner>)
-//! // simmrd: implemented by Arc<ChildReaper> through spawn_tracked
-//! ```
-//!
-//! `ChildReaper::spawn_tracked` returns a child that borrows the reaper, which a driver's
-//! long-lived task cannot hold; the spawner needs an owning form (`TrackedChild` holding
-//! an `Arc<ChildReaper>`). The spawner is also where the daemon records the process in
-//! the `processes` table (pid, start time, process group, session label) for orphan
-//! reaping after a crash, and forgets it when the child is waited on.
+//! Drivers spawn agent processes; the engine never does. The daemon hands each driver a
+//! [`ProcessSpawner`](simmr_driver::ProcessSpawner) when it builds it, and the driver
+//! spawns every process through it, its version probe included. The spawner returns a
+//! [`SpawnedChild`](simmr_driver::SpawnedChild) that stays registered with the daemon's
+//! child reaper until it has been waited on, so the reaper never takes its exit status.
+//! What is left to build: `impl ProcessSpawner for Arc<ChildReaper>` with an owning
+//! registration (described on `simmrd`'s reaper), and
+//! `ClaudeDriver::with_spawner` (described on that driver). The spawner is also where the
+//! daemon will record the process in the `processes` table (pid, start time, process
+//! group, session label) for orphan reaping after a crash, and forget it when the child
+//! is waited on.
 //!
 //! # Stop
 //!
@@ -105,25 +110,30 @@
 //! 4. Drop the store (checkpoints the write-ahead log), write `meta.clean_shutdown`
 //!    (store API not built yet), remove the socket, exit.
 
-use simmr_proto::ClientRole;
+use simmr_proto::{ClientRole, DeviceId};
 
 use crate::command::Origin;
 
-/// The origin of a command sent on a connection with `role`, or `None` when that role may
-/// not command the engine.
+/// The origin of a command sent on a connection with `role` by `device`, or `None` when
+/// that caller may not command the engine.
 ///
-/// Phones are refused until pairing gives the connection a device id; agent-side roles
-/// never command the engine (the protocol's access rules refuse them first).
+/// A phone needs the device id pairing gives its connection; until pairing exists no
+/// connection has one, so phones are refused. Agent-side roles never command the engine
+/// (the protocol's access rules refuse them first).
 #[must_use]
-pub const fn origin_for_role(role: ClientRole) -> Option<Origin> {
-    match role {
-        ClientRole::Desktop => Some(Origin::Desktop),
-        ClientRole::Ctl => Some(Origin::Ctl),
-        ClientRole::Phone
-        | ClientRole::Mcp
-        | ClientRole::Askpass
-        | ClientRole::Peer
-        | ClientRole::Unknown => None,
+pub const fn origin_for(role: ClientRole, device: Option<DeviceId>) -> Option<Origin> {
+    match (role, device) {
+        (ClientRole::Desktop, _) => Some(Origin::Desktop),
+        (ClientRole::Ctl, _) => Some(Origin::Ctl),
+        (ClientRole::Phone, Some(device)) => Some(Origin::Phone(device)),
+        (
+            ClientRole::Phone
+            | ClientRole::Mcp
+            | ClientRole::Askpass
+            | ClientRole::Peer
+            | ClientRole::Unknown,
+            _,
+        ) => None,
     }
 }
 
@@ -133,15 +143,21 @@ mod tests {
 
     #[test]
     fn only_the_user_s_own_clients_command_the_engine() {
-        assert_eq!(origin_for_role(ClientRole::Desktop), Some(Origin::Desktop));
-        assert_eq!(origin_for_role(ClientRole::Ctl), Some(Origin::Ctl));
+        assert_eq!(origin_for(ClientRole::Desktop, None), Some(Origin::Desktop));
+        assert_eq!(origin_for(ClientRole::Ctl, None), Some(Origin::Ctl));
         for role in [
             ClientRole::Phone,
             ClientRole::Mcp,
             ClientRole::Askpass,
             ClientRole::Peer,
         ] {
-            assert_eq!(origin_for_role(role), None);
+            assert_eq!(origin_for(role, None), None);
         }
+        let device = DeviceId::from_uuid(uuid::Uuid::nil());
+        assert_eq!(
+            origin_for(ClientRole::Phone, Some(device)),
+            Some(Origin::Phone(device))
+        );
+        assert_eq!(origin_for(ClientRole::Mcp, Some(device)), None);
     }
 }

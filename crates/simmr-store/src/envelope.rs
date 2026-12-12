@@ -1,8 +1,8 @@
 //! The envelope every journal event is stored in, and what an append reports.
 
 use simmr_proto::{
-    ChatId, CommandId, EventId, HostId, ItemIdx, JournalPos, NeedsYouRef, Reply, SessionRef,
-    Timestamp,
+    AnyId, ChatId, CommandId, Delivery, EventId, HostId, ItemIdx, JournalPos, NeedsYouRef, Reply,
+    SessionRef, Timestamp,
 };
 
 use crate::actor::Actor;
@@ -53,9 +53,58 @@ pub struct AppliedCommand {
     pub command: CommandId,
     /// When it was applied; records older than a day are pruned.
     pub at: Timestamp,
-    /// The reply sent. Only [`Reply::Accepted`] and [`Reply::Created`] are recorded; they
-    /// hold positions and ids, never a secret.
-    pub reply: Reply,
+    /// The reply to record, which the store completes with the commit's first position.
+    pub reply: AppliedReply,
+}
+
+/// The reply of an applied command, as the engine knows it before the append.
+///
+/// `Accepted` and `Created` replies name the position of the command's first event, which
+/// the store assigns during the append. The `…AtFirstEvent` forms let the store fill it in
+/// inside the transaction, so the recorded reply and the events commit together.
+/// [`Appended::reply`] returns the completed reply. Only `Accepted` and `Created` replies
+/// are recorded; they hold positions and ids, never a secret.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppliedReply {
+    /// `Reply::Accepted` at the position of the commit's first event.
+    AcceptedAtFirstEvent(Delivery),
+    /// `Reply::Created` of this entity at the position of the commit's first event.
+    CreatedAtFirstEvent(AnyId),
+    /// A reply complete already, such as one naming the position of an earlier commit.
+    Fixed(Reply),
+}
+
+impl AppliedReply {
+    /// The complete reply, given the position of the commit's first event.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::UnrecordableReply`](crate::StoreError::UnrecordableReply) for an
+    /// `…AtFirstEvent` form in a commit without events, and for a fixed reply other than
+    /// `Accepted` or `Created`.
+    pub fn resolve(&self, first: Option<JournalPos>) -> Result<Reply, crate::StoreError> {
+        let missing = || {
+            crate::StoreError::UnrecordableReply("a reply at the first event of an empty commit")
+        };
+        match self {
+            Self::AcceptedAtFirstEvent(delivery) => Ok(Reply::Accepted {
+                pos: first.ok_or_else(missing)?,
+                delivery: *delivery,
+            }),
+            Self::CreatedAtFirstEvent(id) => Ok(Reply::Created {
+                id: *id,
+                pos: first.ok_or_else(missing)?,
+            }),
+            Self::Fixed(reply @ (Reply::Accepted { .. } | Reply::Created { .. })) => {
+                Ok(reply.clone())
+            }
+            Self::Fixed(Reply::Transcript(_)) => {
+                Err(crate::StoreError::UnrecordableReply("Transcript"))
+            }
+            Self::Fixed(Reply::Blob(_)) => Err(crate::StoreError::UnrecordableReply("Blob")),
+            Self::Fixed(Reply::Done) => Err(crate::StoreError::UnrecordableReply("Done")),
+        }
+    }
 }
 
 /// Everything the journal stores about an event apart from its payload.
@@ -138,7 +187,7 @@ pub struct Deltas {
 }
 
 /// The result of an append.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Appended {
     /// The position of each event of the commit, in order. A repeated event reports the
     /// position it was first appended at.
@@ -146,4 +195,7 @@ pub struct Appended {
     /// What changed in the projections, in the order it changed. Empty when every event
     /// was a repeat.
     pub changes: Vec<Change>,
+    /// The applied command's reply as recorded, completed with the commit's first
+    /// position; `None` when the commit carried no applied command.
+    pub reply: Option<Reply>,
 }

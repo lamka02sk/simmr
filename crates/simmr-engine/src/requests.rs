@@ -16,16 +16,12 @@
 //! | `ConfigureSession` | engine | `configure` per changed field, between turns | `chat.config_set` | `Accepted` |
 //! | `Compact` | engine | `start` (resume) when needed, then `compact` | nothing | `Accepted` |
 //! | `Answer` | engine | `respond` | `needs_you.answered` (+ `chat.config_set` for a plan approved into another mode) | `Accepted` |
-//! | `RenameChat`¹ | engine | none | `chat.renamed` | `Accepted` |
-//! | `ArchiveChat`¹ | engine | `shutdown(Graceful)` after the commit | `chat.archived`, `needs_you.voided`…, `session.turn_ended`, `session.ended` | `Accepted` |
+//! | `RenameChat` | engine | none | `chat.renamed` | `Accepted` |
+//! | `ArchiveChat` | engine | `shutdown(Graceful)` after the commit | `chat.archived`, `needs_you.voided`…, `session.usage_recorded`, `session.turn_ended`, `session.ended` | `Accepted` |
 //! | `ReadTranscript` | daemon | none | nothing | `Transcript` |
 //! | `ReadBlob` | daemon | none | nothing | `Blob` |
 //! | `ClientPresence` | daemon | none | nothing | `Done` |
 //! | `Shutdown` | daemon, then [`EngineHandle::shutdown`](crate::EngineHandle::shutdown) | `interrupt`, `shutdown` per session | see [`lifecycle`](crate::lifecycle) | `Done` |
-//!
-//! ¹ Not in the protocol yet: [`ChatCommand::Rename`] and [`ChatCommand::Archive`] exist on
-//! the engine's side, and `simmr-proto` needs `Request::RenameChat` and
-//! `Request::ArchiveChat` (both control-role only) to reach them from a client.
 //!
 //! # Errors every command shares
 //!
@@ -33,10 +29,17 @@
 //!
 //! | Case | Code |
 //! | --- | --- |
+//! | The engine's input queue is full ([`EngineHandle::submit`](crate::EngineHandle::submit)) | `Busy`, retry after 100 ms |
 //! | The engine is shutting down | `ShuttingDown` |
 //! | The command id was applied before (store record, 24 h) | none: the recorded reply is returned |
+//! | The command id is in flight (same id, still deciding) | none: the duplicate waits for the first one's reply |
 //! | The chat does not exist | `NotFound` |
-//! | The chat is archived (every command but rename) | `Conflict` |
+//! | The chat is archived (every command but rename and archive) | `Conflict` |
+//!
+//! **A refused command journals nothing.** The one place a refusal is preceded by a commit is
+//! an answer to an item whose session is gone: the engine first voids the item in a commit
+//! of its own (actor engine, no applied-command record), because the journal must say the
+//! item is closed whatever the answer; then the answer is refused with `Conflict`.
 //!
 //! # Idempotence
 //!
@@ -52,20 +55,27 @@
 //!    [`Store::applied_reply`](simmr_store::Store::applied_reply). A recorded reply is
 //!    returned as it is, without deciding again.
 //! 3. **Recording**: the commit that applies a command carries an
-//!    [`AppliedCommand`](simmr_store::AppliedCommand) with its reply, in the same
-//!    transaction as its events, so a command is either applied and recorded or neither.
+//!    [`AppliedCommand`](simmr_store::AppliedCommand) in the same transaction as its
+//!    events, so a command is either applied and recorded or neither. Its reply is an
+//!    [`AppliedReply`](simmr_store::AppliedReply): `AcceptedAtFirstEvent` or
+//!    `CreatedAtFirstEvent`, which the store completes with the position of the commit's
+//!    first event and returns in [`Appended::reply`](simmr_store::Appended::reply); that is
+//!    the reply the client gets.
+//! 4. **In flight**: the engine keeps the reply senders of every command it has taken and
+//!    not answered yet, by command id. A command whose id is in flight (a `StartChat`
+//!    waiting for the agent's handshake, retried by a client that lost its connection)
+//!    is not decided again: its reply sender joins the first one's, and both get the same
+//!    reply. This covers what the daemon's log does not once requests run in their own
+//!    tasks or a connection's task is aborted.
 //!
 //! A command that journals nothing (an interrupt with nothing running, a configuration
 //! that changes nothing, archiving an archived chat) records nothing: its retry decides
 //! again and, the state being the same, gives the same answer. Its reply's `pos` is the
 //! journal's last position, which a client's subscription has already reached.
 //!
-//! Gap in the store contract: `Reply::Accepted { pos }` and `Reply::Created { pos }` name
-//! the position of the command's first event, which the store assigns during the append,
-//! but [`AppliedCommand::reply`](simmr_store::AppliedCommand::reply) must be filled in before
-//! it. The proposed fix is a reply form the store completes with the first event's
-//! position inside the transaction; until then the engine predicts the position as one
-//! past the last one it committed, which holds for a single writer without compaction.
+//! Not covered: a command id reused for a *different* command after a restart gets the
+//! first command's recorded reply, because the store compares replies, not requests. A
+//! request fingerprint column (an additive migration) closes that later.
 
 use simmr_proto::{ErrorCode, Request};
 use simmr_store::EventKind;
@@ -75,7 +85,7 @@ use crate::command::ChatCommand;
 /// Who answers a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServedBy {
-    /// The engine, through [`EngineHandle::execute`](crate::EngineHandle::execute).
+    /// The engine, through [`EngineHandle::submit`](crate::EngineHandle::submit).
     Engine,
     /// The daemon itself: reads and daemon control, which need no engine state.
     Daemon,
@@ -164,11 +174,13 @@ pub const START_CHAT: RequestRow = RequestRow {
     served_by: ServedBy::Engine,
     action: "Validate the message and the config: host 0, the agent set up and usable, the \
              mode in its capabilities. Create the chat and session ids and the chat's \
-             directory. Start a session with a fresh native id. When the agent has answered \
+             directory (lifecycle::prepare_chat_dir, as before every start and resume). \
+             Start a session with a fresh native id. When the agent has answered \
              its handshake, commit the chat and the session together (the chat's title is \
-             the first line of the message, cut to 60 characters), reply, then send the \
-             message; the overlay shows it until the turn takes it. A start that fails \
-             journals nothing.",
+             the first line of the message, normalised and cut to 60 characters), reply, then \
+             send the message; the overlay shows it until the turn takes it. A start that \
+             fails journals nothing and replies with a fixed text; the agent's output is \
+             never put in a reply, a log or the journal.",
     calls: &[DriverCall::StartNew, DriverCall::Send],
     writes: &[
         EventKind::ChatCreated,
@@ -207,7 +219,7 @@ pub const SEND_MESSAGE: RequestRow = RequestRow {
              native id first and commit session.resumed with the message. With a resume the \
              agent refuses for another reason than availability: end the old session \
              (session.ended), start a new one (session.started, chat.session_attached) and \
-             add an error item saying the earlier conversation could not be continued. \
+             add an error item with the fixed text convert::RESUME_FAILED. \
              Messages sent while a start or resume is pending wait for it, in order.",
     calls: &[DriverCall::Resume, DriverCall::StartNew, DriverCall::Send],
     writes: &[
@@ -237,12 +249,18 @@ pub const SEND_MESSAGE: RequestRow = RequestRow {
 pub const INTERRUPT: RequestRow = RequestRow {
     request: "Interrupt",
     served_by: ServedBy::Engine,
-    action: "When a turn runs: commit an Interrupted marker item (actor: the user), reply, \
-             then interrupt. Inputs the engine holds for the turn's end are dropped from the \
-             overlay and journaled as user items of the interrupted turn. When nothing runs, \
-             journal nothing and reply at once. If the turn has not ended 10 s later the \
-             driver stops the process; the engine then sees SessionEnded and journals the \
-             session lost.",
+    action: "A turn runs when one is open, or when inputs were sent and no turn has taken \
+             them yet (the agent may not have started it). Then: commit an Interrupted marker \
+             item (actor: the user; in the open turn, or in the turn the inputs will start), \
+             reply, then interrupt; an agent stopped before its turn started may still start \
+             it and end it interrupted, which the events table records as usual. Inputs the \
+             engine holds for the turn's end (agents that reject input during a turn) are \
+             journaled as user items of the interrupted turn and not sent. When nothing \
+             runs, journal nothing and reply at once. If the turn has not ended 10 s later \
+             the driver stops the process; the engine then sees SessionEnded and journals \
+             the session lost. An interrupt racing the turn's end is harmless: the marker is \
+             journaled, the driver's interrupt finds no turn and does nothing, and the turn \
+             keeps the reason the agent gave.",
     calls: &[DriverCall::Interrupt],
     writes: &[EventKind::ItemCompleted],
     later: &[
@@ -338,7 +356,7 @@ pub const ANSWER: RequestRow = RequestRow {
             code: ErrorCode::Conflict,
         },
         ErrorCase {
-            when: "the item's session is no longer live; the item is voided in the same commit",
+            when: "the item's session is no longer live; the item is voided first, in a separate commit by the engine",
             code: ErrorCode::Conflict,
         },
         ErrorCase {
@@ -353,40 +371,49 @@ pub const ANSWER: RequestRow = RequestRow {
     ],
 };
 
-/// `RenameChat`, not in the protocol yet.
+/// `RenameChat`.
 pub const RENAME_CHAT: RequestRow = RequestRow {
     request: "RenameChat",
     served_by: ServedBy::Engine,
-    action: "Trim the title; commit chat.renamed when it differs. Allowed on archived chats.",
+    action: "Normalise the title (lifecycle::normalize_title: control and bidi characters \
+             removed, whitespace collapsed, at most 200 characters); commit chat.renamed when \
+             it differs. Allowed on archived chats.",
     calls: &[],
     writes: &[EventKind::ChatRenamed],
     later: &[],
     reply: "Accepted { pos: chat.renamed, or the last position when unchanged }",
     errors: &[ErrorCase {
-        when: "the title is empty after trimming",
+        when: "the title is empty once normalised",
         code: ErrorCode::BadRequest,
     }],
 };
 
-/// `ArchiveChat`, not in the protocol yet.
+/// `ArchiveChat`.
 pub const ARCHIVE_CHAT: RequestRow = RequestRow {
     request: "ArchiveChat",
     served_by: ServedBy::Engine,
-    action: "Commit chat.archived; with a live or resumable session also void its open \
-             items (SessionLost), end an open turn as interrupted, and commit session.ended. \
-             Drop the chat's rules and held inputs. Reply, then shut the session down \
-             gracefully; its later events are ignored. Archiving an archived chat journals \
-             nothing.",
+    action: "Commit chat.archived; with a session that is not ended, in the same commit: \
+             journal its open items (as at a turn's end), void its open needs-you items \
+             (SessionLost), end an open turn (usage with cost Lost, turn_ended Interrupted), \
+             and commit session.ended. Drop the chat's rules and held inputs. Reply, then \
+             shut a live session down gracefully; everything it sends after the commit, its \
+             SessionEnded included, is ignored. The chat's directory is kept. Archiving an \
+             archived chat journals nothing and replies Accepted.",
     calls: &[DriverCall::Shutdown],
     writes: &[
         EventKind::ChatArchived,
+        EventKind::ItemCompleted,
         EventKind::NeedsYouVoided,
+        EventKind::UsageRecorded,
         EventKind::TurnEnded,
         EventKind::SessionEnded,
     ],
     later: &[],
     reply: "Accepted { pos: chat.archived, or the last position when already archived }",
-    errors: &[],
+    errors: &[ErrorCase {
+        when: "the chat's session is starting or resuming; retry after 500 ms",
+        code: ErrorCode::Conflict,
+    }],
 };
 
 /// `ReadTranscript`.
@@ -476,6 +503,8 @@ pub const fn row_for_request(request: &Request) -> &'static RequestRow {
         Request::ConfigureSession(_) => &CONFIGURE_SESSION,
         Request::Compact(_) => &COMPACT,
         Request::Answer(_) => &ANSWER,
+        Request::RenameChat(_) => &RENAME_CHAT,
+        Request::ArchiveChat(_) => &ARCHIVE_CHAT,
         Request::ReadTranscript(_) => &READ_TRANSCRIPT,
         Request::ReadBlob(_) => &READ_BLOB,
         Request::ClientPresence(_) => &CLIENT_PRESENCE,
@@ -509,7 +538,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::command::{ArchiveChat, RenameChat};
+    use simmr_proto::{ArchiveChat, RenameChat};
 
     fn every_request() -> Vec<Request> {
         let command = CommandId::from_uuid(Uuid::nil());
@@ -551,6 +580,12 @@ mod tests {
                 item: NeedsYouRef::new(HostId::LOCAL, NeedsYouId::from_uuid(Uuid::nil())),
                 answer: Answer::Permission(PermissionDecision::AllowOnce),
             }),
+            Request::RenameChat(RenameChat {
+                command,
+                chat,
+                title: "t".to_owned(),
+            }),
+            Request::ArchiveChat(ArchiveChat { command, chat }),
             Request::ReadTranscript(TranscriptWindow {
                 session: SessionRef::new(HostId::LOCAL, SessionId::from_uuid(Uuid::nil())),
                 before: None,

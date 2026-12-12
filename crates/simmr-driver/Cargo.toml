@@ -15,8 +15,8 @@ serde.workspace = true
 serde_json.workspace = true
 simmr-proto.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time", "test-util"] }

@@ -44,3 +44,66 @@ fn scripts_are_built_step_by_step() {
         .build();
     assert_eq!(longer.len(), 5);
 }
+
+fn spec() -> simmr_driver::SessionSpec {
+    simmr_driver::SessionSpec {
+        env: simmr_driver::HostEnv {
+            binary: std::path::PathBuf::from("/usr/bin/fake-agent"),
+            vars: simmr_driver::EnvVars::new(),
+        },
+        cwd: nowhere(),
+        extra_dirs: Vec::new(),
+        native: simmr_driver::NativeStart::New {
+            id: simmr_driver::NativeSessionId::new("s1"),
+        },
+        model: None,
+        effort: None,
+        mode: simmr_proto::PermissionMode::AskFirst,
+        thinking: simmr_driver::ThinkingDisplay::Hidden,
+        system_append: String::new(),
+        mcp: Vec::new(),
+        extra_env: simmr_driver::EnvVars::new(),
+        labels: simmr_driver::SessionLabels::default(),
+    }
+}
+
+#[tokio::test]
+async fn start_plans_fail_close_and_panic_as_scripted() {
+    use simmr_driver::{Driver, DriverError, DriverEvent};
+
+    let driver = SessionsDriver::planned([
+        Plan::Fails(DriverError::Unsupported("starting")),
+        Plan::ClosesAfter(
+            Script::new().turn_started(&[1]).turn_started(&[2]).build(),
+            1,
+        ),
+        Plan::PanicsOnInterrupt(Script::new().build()),
+        Plan::Slow(Script::new().build(), std::time::Duration::from_millis(20)),
+    ]);
+    assert!(matches!(
+        driver.start(spec()).await,
+        Err(DriverError::Unsupported("starting"))
+    ));
+
+    let mut closing = driver.start(spec()).await.unwrap();
+    assert!(matches!(
+        closing.events.recv().await,
+        Some(DriverEvent::TurnStarted { .. })
+    ));
+    assert!(
+        closing.events.recv().await.is_none(),
+        "the channel closes without SessionEnded"
+    );
+
+    let mut panicking = driver.start(spec()).await.unwrap();
+    let panicked = tokio::spawn(async move {
+        let _ = panicking.control.interrupt().await;
+    })
+    .await;
+    assert!(panicked.unwrap_err().is_panic());
+
+    let before = std::time::Instant::now();
+    let _slow = driver.start(spec()).await.unwrap();
+    assert!(before.elapsed() >= std::time::Duration::from_millis(20));
+    assert_eq!(driver.specs().len(), 4);
+}

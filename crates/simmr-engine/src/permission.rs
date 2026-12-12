@@ -31,6 +31,17 @@
 //! | Plan | [`PlanDecision`](simmr_proto::PlanDecision) | [`AgentReply::Plan`], `then_mode` only when approving |
 //! | any | `Password` | refused: no item asks for one in this version, and the value is dropped at once |
 //!
+//! # Text the agent controls
+//!
+//! A request's subject (the command, the path, the tool), its title and its reason come
+//! from the agent, and the agent reads files and web pages anyone may have written. The
+//! engine journals them **raw**, as the agent sent them: a matcher compares the exact
+//! subject, and the user must be able to see exactly what was asked. Only chat titles are
+//! normalised ([`normalize_title`](crate::lifecycle::normalize_title)). Clients must
+//! therefore show control characters and bidirectional overrides and isolates in these
+//! fields visibly (as escapes or symbols), never apply them, so that `rm -rf ~` cannot be
+//! shown as something else.
+//!
 //! # "Allow always in this chat"
 //!
 //! The answer is journaled as it is: `needs_you.answered { by, answer: Permission(AllowAlways

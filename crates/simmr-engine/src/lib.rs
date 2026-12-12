@@ -88,16 +88,37 @@
 //! | --- | --- |
 //! | A command is invalid (unknown chat, stale answer, unsupported mode) | Nothing is journaled; the client gets the [`EngineError`]'s [`ProtoError`](simmr_proto::ProtoError). |
 //! | A store commit fails | Nothing of the input is kept, in the journal or in memory. A command gets [`ErrorCode::Internal`](simmr_proto::ErrorCode::Internal) with an incident id that is also logged; a driver event is logged with an incident and dropped, and the session is stopped and journaled lost on the next commit that works, because memory and journal may now disagree about it. |
-//! | A driver call fails | The engine journals what the user must know (an error item in the transcript) and keeps the session if the driver says it is usable. [`DriverError::SessionEnded`](simmr_driver::DriverError::SessionEnded) is treated like the session's end. |
+//! | A driver call fails | The engine journals what the user must know (an error item with fixed text) and keeps the session if the driver says it is usable. [`DriverError::SessionEnded`](simmr_driver::DriverError::SessionEnded) is treated like the session's end. The error is logged by its variant name only ([`driver_error_kind`]); what the agent wrote, its stderr above all, never reaches a log, a reply or the journal. |
+//! | A start or resume fails | Nothing is journaled for a start; the client gets a fixed-text error. A refused resume starts a fresh session and journals an error item with fixed text ([`RESUME_FAILED`]). |
+//! | A session actor panics, or the driver's event channel closes without `SessionEnded` | Treated as `SessionEnded` with an unknown exit: the open turn is journaled failed, open items are voided, the session is journaled lost. Other sessions and the loop go on. |
 //! | The agent process dies mid-turn | The driver reports `Error(ProcessExited)`, `TurnEnded { Failed }` and `SessionEnded`. The turn is journaled failed (cost lost), open items are voided, the session is journaled lost. The next message resumes it. |
 //! | The daemon crashes | On the next start, recovery journals open turns as interrupted, active sessions as lost and their open items as voided, adds a "daemon restarted" marker, and resumes nothing. The next message resumes the chat's session. |
-//! | The engine task panics | The daemon treats it as a crash: it stops, and recovery runs at the next start. Commands waiting on the handle get [`EngineError::Stopped`]. |
+//! | The engine task panics | The daemon treats it as a crash: `serve` sees the engine's task end and shuts down, and recovery runs at the next start. Commands waiting on the handle get [`EngineError::Stopped`]. |
 //!
 //! # What this version implements
 //!
 //! The types, tables and pure rules are complete and tested. The loop itself answers
 //! every command with [`EngineError::NotImplemented`]; the scenario tests in `tests/`
 //! that define its behaviour are ignored until it is filled in.
+//!
+//! # Not covered by this contract
+//!
+//! Left for later on purpose, each with the shape it is expected to take:
+//!
+//! - **Forks.** A fork needs a `NativeSessionAssigned` driver event to learn the agent's
+//!   new native id; until then a forked id stays in memory and is not journaled.
+//! - **The plan name** of the signed-in account. It becomes a field shown to the desktop
+//!   only, per connection role, and is never journaled.
+//! - **A queued item state** for a message waiting behind a running turn. Today the
+//!   overlay shows the message as a user item until the turn takes it.
+//! - **Running requests in their own tasks** beyond [`EngineHandle::submit`]. A cap on
+//!   commands in flight (32) belongs to that implementation.
+//! - **A command id reused for a different request after a restart.** It gets the first
+//!   command's recorded reply; a request fingerprint column, added by an additive
+//!   migration, will tell the two apart.
+//! - **Store gaps**: a `meta.clean_shutdown` flag so recovery can tell a crash from a clean
+//!   stop, a processes API for agents' child processes, and a visible `Starting` state
+//!   for a chat whose session is starting.
 
 #![warn(missing_docs)]
 
@@ -114,14 +135,15 @@ pub mod requests;
 pub mod state;
 pub mod wiring;
 
-pub use command::{ArchiveChat, ChatCommand, Origin, RenameChat};
+pub use command::{ChatCommand, Origin};
 pub use convert::{
-    TOOL_OUTPUT_INLINE, block_content, cost_of, limits_of, safe_error_message, tool_output,
-    turn_end_reason,
+    AGENT_TEXT_MAX, RESUME_FAILED, START_FAILED, TOOL_OUTPUT_INLINE, block_content, cost_of,
+    limits_of, safe_error_message, tool_output, turn_end_reason,
 };
 pub use engine::{
     AgentSetup, Clock, Engine, EngineConfig, EngineHandle, EngineParts, INPUT_CAPACITY, NoHooks,
-    SpecHooks, SystemClock,
+    PendingReply, SpecHooks, SystemClock, TEXT_DELTA_INTERVAL,
 };
-pub use error::{EngineError, StaleState};
-pub use live::{ChangeSink, LiveAgents, LiveDelta, LiveTranscript, LiveView, NullSink};
+pub use error::{EngineError, StaleState, driver_error_kind};
+pub use live::{ChangeSink, LiveAgents, LiveDelta, LiveTranscript, LiveView, LiveWriter, NullSink};
+pub use simmr_proto::{ArchiveChat, RenameChat};

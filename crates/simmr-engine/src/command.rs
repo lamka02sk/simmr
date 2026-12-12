@@ -1,16 +1,14 @@
 //! Commands the engine takes from clients, and who sent them.
 
 use simmr_proto::{
-    AnswerItem, Answerer, ChatId, CommandId, Compact, ConfigureSession, DeviceId, Interrupt,
-    Request, SendMessage, StartChat, Target,
+    AnswerItem, Answerer, ArchiveChat, ChatId, CommandId, Compact, ConfigureSession, DeviceId,
+    Interrupt, RenameChat, Request, SendMessage, StartChat, Target,
 };
 use simmr_store::{Actor, DeviceRef};
 
 /// A command for the engine: a client request that changes a chat or its session.
 ///
-/// Built from a [`Request`] with [`ChatCommand::from_request`]. [`ChatCommand::Rename`]
-/// and [`ChatCommand::Archive`] have no request in the protocol yet; see
-/// [`requests`](crate::requests).
+/// Built from a [`Request`] with [`ChatCommand::from_request`].
 ///
 /// May hold a secret, inside [`ChatCommand::Answer`]: it does not implement `Serialize`,
 /// and its `Debug` output is redacted by [`SecretString`](simmr_proto::SecretString).
@@ -35,26 +33,6 @@ pub enum ChatCommand {
     Archive(ArchiveChat),
 }
 
-/// Body of [`ChatCommand::Rename`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenameChat {
-    /// Idempotency key.
-    pub command: CommandId,
-    /// The chat.
-    pub chat: ChatId,
-    /// The new title; trimmed, and refused when empty.
-    pub title: String,
-}
-
-/// Body of [`ChatCommand::Archive`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArchiveChat {
-    /// Idempotency key.
-    pub command: CommandId,
-    /// The chat.
-    pub chat: ChatId,
-}
-
 impl ChatCommand {
     /// Takes the requests the engine serves; gives every other request back unchanged, for
     /// the daemon to serve ([`requests`](crate::requests) says which is which).
@@ -70,6 +48,8 @@ impl ChatCommand {
             Request::ConfigureSession(body) => Ok(Self::Configure(body)),
             Request::Compact(body) => Ok(Self::Compact(body)),
             Request::Answer(body) => Ok(Self::Answer(body)),
+            Request::RenameChat(body) => Ok(Self::Rename(body)),
+            Request::ArchiveChat(body) => Ok(Self::Archive(body)),
             other @ (Request::ReadTranscript(_)
             | Request::ReadBlob(_)
             | Request::ClientPresence(_)

@@ -703,3 +703,40 @@ fn capabilities_start_from_none() {
     caps.interrupt = true;
     assert_ne!(caps, Capabilities::none());
 }
+
+#[tokio::test]
+async fn an_interrupt_before_the_turn_starts_meets_the_expected_one() {
+    let script = FakeScript::from_steps([
+        ScriptStep::Expect(Expect::Send),
+        ScriptStep::Expect(Expect::Interrupt),
+        ScriptStep::Emit {
+            emit: DriverEvent::TurnStarted {
+                inputs: vec![script_id(1)],
+            },
+            delay_ms: 0,
+        },
+        ScriptStep::Emit {
+            emit: turn_ended(
+                vec![script_id(1)],
+                TurnEnd::Interrupted(InterruptCause::User),
+            ),
+            delay_ms: 0,
+        },
+    ]);
+    let fake = FakeDriver::new(script);
+    let mut session = fake.start(spec()).await.unwrap();
+    session.control.send(input(1)).await.unwrap();
+    session.control.interrupt().await.unwrap();
+    assert!(matches!(
+        next(&mut session.events).await,
+        DriverEvent::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        next(&mut session.events).await,
+        DriverEvent::TurnEnded {
+            reason: TurnEnd::Interrupted(InterruptCause::User),
+            ..
+        }
+    ));
+    fake.assert_finished();
+}

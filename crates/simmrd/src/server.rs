@@ -11,11 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use simmr_proto::{
-    BuildId, ClientMsg, ClientRole, CodecError, DaemonId, DaemonState, EndReason, ErrorCode,
-    ErrorDetail, FRAME_HEADER_LEN, Grant, LinkKind, Noise, Notice, PreambleError, PreambleScan,
-    ProtoError, ProtoVersion, Rejected, Reply, Request, RequestId, Resume, Retry, ServerMsg, SubId,
-    Timestamp, Topic, VersionRange, Welcome, check_major, decode_frame, encode_frame, negotiate,
-    preamble, scan_preamble,
+    BuildId, ClientMsg, ClientRole, CodecError, DaemonId, DaemonState, DeviceId, EndReason,
+    ErrorCode, ErrorDetail, FRAME_HEADER_LEN, Grant, LinkKind, Noise, Notice, PreambleError,
+    PreambleScan, ProtoError, ProtoVersion, Rejected, Reply, Request, RequestId, Resume, Retry,
+    ServerMsg, SubId, Timestamp, Topic, VersionRange, Welcome, check_major, decode_frame,
+    encode_frame, negotiate, preamble, scan_preamble,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{
@@ -105,10 +105,32 @@ impl Default for Limits {
 pub type RouteFuture<'a> = Pin<Box<dyn Future<Output = Result<Reply, ProtoError>> + Send + 'a>>;
 
 /// Who sent a request, as far as a router needs to know.
+///
+/// Built with [`Caller::new`]; fields may be added as connections learn more about their
+/// peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Caller {
     /// The connection's role, already checked against the request's access rules.
     pub role: ClientRole,
+    /// The paired device the connection belongs to. `None` until pairing exists, and for
+    /// local clients, which need none.
+    pub device: Option<DeviceId>,
+}
+
+impl Caller {
+    /// A caller with `role` and no device.
+    #[must_use]
+    pub const fn new(role: ClientRole) -> Self {
+        Self { role, device: None }
+    }
+
+    /// The same caller, from `device`.
+    #[must_use]
+    pub const fn with_device(mut self, device: DeviceId) -> Self {
+        self.device = Some(device);
+        self
+    }
 }
 
 /// Decides what a request does. [`HeadlessRouter`] is what a daemon without an engine
@@ -120,6 +142,11 @@ pub struct Caller {
 pub trait RequestRouter: Send + Sync {
     /// Returns the reply to `request`. Never called for [`Request::Shutdown`], which the
     /// server handles itself.
+    ///
+    /// The call orders the request, not the poll: whatever must happen in request order
+    /// (queueing a command for the engine) happens before `route` returns, so two requests
+    /// routed one after the other keep that order however their futures are polled, and
+    /// the server may run the futures in tasks of their own.
     ///
     /// # Errors
     ///
@@ -626,9 +653,7 @@ impl Connection<'_> {
         let (result, restart) = if let Request::Shutdown(shutdown) = &request {
             (Ok(Reply::Done), Some(shutdown.restart))
         } else {
-            let caller = Caller {
-                role: self.session.role,
-            };
+            let caller = Caller::new(self.session.role);
             (self.context.router.route(request, caller).await, None)
         };
         debug!(request = kind, "request");
