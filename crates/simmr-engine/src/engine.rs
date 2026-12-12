@@ -622,14 +622,21 @@ struct Running {
 /// instead of `UnknownItem`.
 const CLOSED_ITEMS_PER_CHAT: usize = 256;
 
+/// How many closed needs-you items are kept across every chat.
+const CLOSED_ITEMS_TOTAL: usize = 4096;
+
 /// The needs-you items that are closed, per chat, oldest first, with how each closed.
 ///
-/// Bounded: a chat that asks thousands of times keeps its newest items only, and an
-/// answer to a forgotten one is `UnknownItem` again, as after a restart.
+/// Bounded per chat and in total: a chat that asks thousands of times keeps its newest
+/// items only, many chats together keep the newest [`CLOSED_ITEMS_TOTAL`], and an answer
+/// to a forgotten one is `UnknownItem` again, as after a restart.
 #[derive(Default)]
 struct ClosedItems {
     per_chat: HashMap<ChatId, VecDeque<NeedsYouId>>,
     states: HashMap<NeedsYouId, StaleState>,
+    /// Every remembered item in the order it was remembered, for the total bound. Holds
+    /// ids already forgotten too, never more than [`CLOSED_ITEMS_TOTAL`] of them.
+    order: VecDeque<(ChatId, NeedsYouId)>,
 }
 
 impl ClosedItems {
@@ -644,6 +651,21 @@ impl ClosedItems {
                 self.states.remove(&old);
             }
         }
+        self.order.push_back((chat, item));
+        while self.order.len() > CLOSED_ITEMS_TOTAL {
+            let Some((old_chat, old)) = self.order.pop_front() else {
+                break;
+            };
+            if self.states.remove(&old).is_none() {
+                continue;
+            }
+            if let Some(queue) = self.per_chat.get_mut(&old_chat) {
+                queue.retain(|id| *id != old);
+                if queue.is_empty() {
+                    self.per_chat.remove(&old_chat);
+                }
+            }
+        }
     }
 
     fn state(&self, item: NeedsYouId) -> Option<StaleState> {
@@ -656,6 +678,12 @@ impl ClosedItems {
                 self.states.remove(&item);
             }
         }
+    }
+
+    /// How many items are remembered.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.states.len()
     }
 }
 
@@ -1703,10 +1731,14 @@ impl Running {
             self.probing.insert(agent);
             let inputs = self.inputs_tx.clone();
             // The probe runs off the loop: a slow agent binary must not hold every chat.
+            // It runs in a task of its own so that a probe that panics is still answered,
+            // as a failed probe; otherwise the agent would stay probing and the starts
+            // waiting for it would never be decided.
             tokio::spawn(async move {
-                let record = match driver.probe(&env).await {
-                    Ok(probe) => crate::agents::from_probe(agent, &probe, &policy),
-                    Err(err) => {
+                let probe = tokio::spawn(async move { driver.probe(&env).await });
+                let record = match probe.await {
+                    Ok(Ok(probe)) => crate::agents::from_probe(agent, &probe, &policy),
+                    Ok(Err(err)) => {
                         tracing::debug!(
                             agent = ?agent,
                             driver_error = crate::driver_error_kind(&err),
@@ -1714,9 +1746,27 @@ impl Running {
                         );
                         crate::agents::probe_failed(agent, &err)
                     }
+                    Err(_) => {
+                        tracing::warn!(agent = ?agent, "probing an agent did not finish");
+                        crate::agents::probe_failed(
+                            agent,
+                            &DriverError::WrongState("the probe did not finish"),
+                        )
+                    }
                 };
                 let _ = inputs.send(Input::AgentProbed { agent, record }).await;
             });
+        }
+        // With no agent to probe nothing answers the callers below: answer them now.
+        self.answer_refresh();
+    }
+
+    /// Answers the callers waiting for a refresh, once no probe runs.
+    fn answer_refresh(&mut self) {
+        if self.probing.is_empty() {
+            for done in self.refresh_waiters.drain(..) {
+                let _ = done.send(Ok(()));
+            }
         }
     }
 
@@ -1733,11 +1783,7 @@ impl Running {
         for (start, origin) in mine {
             self.begin_start(start, origin).await;
         }
-        if self.probing.is_empty() {
-            for done in self.refresh_waiters.drain(..) {
-                let _ = done.send(Ok(()));
-            }
-        }
+        self.answer_refresh();
     }
 
     fn publish_agent(&mut self, entry: AgentEntry) {
@@ -2388,7 +2434,6 @@ impl Running {
                     chat.archived = true;
                 }
                 self.rules.remove_chat(chat_id);
-                self.closed.forget_chat(chat_id);
                 if let Some(session_id) = session_id
                     && let Some(run) = self.sessions.get_mut(&session_id)
                 {
@@ -2399,6 +2444,9 @@ impl Running {
                 if let Some(session_id) = session_id {
                     self.apply_closed(session_id, closed);
                 }
+                // After the close above, which remembers the items it voided: an archived
+                // chat keeps none of them.
+                self.closed.forget_chat(chat_id);
                 self.finish(command, Ok(reply));
                 if stop && let Some(session_id) = session_id {
                     self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
@@ -3808,6 +3856,7 @@ impl Running {
                 }
                 run.turn = None;
                 if interrupted {
+                    // Journaled with the interrupted turn above: they are never sent.
                     run.held.clear();
                 }
             }
@@ -3816,9 +3865,7 @@ impl Running {
             }
             self.apply_closed(session_id, closed);
             self.apply_pending_config(session_id).await;
-            if !interrupted {
-                self.release_held(session_id);
-            }
+            self.release_held(session_id);
             if let Some(run) = self.sessions.get_mut(&session_id) {
                 prune_session(run);
             }
@@ -4243,12 +4290,7 @@ impl Running {
                         }
                     }
                     Ok(None) => {}
-                    Err(err) => {
-                        self.finish(first.command, Err(copy_error(&err)));
-                        for next in waiting {
-                            self.finish(next.command, Err(copy_error(&err)));
-                        }
-                    }
+                    Err(err) => self.fail_waiting(std::iter::once(first).chain(waiting), err),
                 }
             }
             StartKind::Fresh {
@@ -4364,13 +4406,24 @@ impl Running {
                     Ok(None) => {}
                     Err(err) => {
                         self.discard_start(session_id);
-                        self.finish(first.command, Err(copy_error(&err)));
-                        for next in waiting {
-                            self.finish(next.command, Err(copy_error(&err)));
-                        }
+                        self.fail_waiting(std::iter::once(first).chain(waiting), err);
                     }
                 }
             }
+        }
+    }
+
+    /// Answers every send in `waiting` with `error`: the first with the error itself, the
+    /// others with copies of it.
+    fn fail_waiting(&mut self, waiting: impl IntoIterator<Item = Waiting>, error: EngineError) {
+        let waiting: Vec<Waiting> = waiting.into_iter().collect();
+        let copies: Vec<EngineError> = waiting.iter().skip(1).map(|_| copy_error(&error)).collect();
+        let mut waiting = waiting.into_iter();
+        if let Some(first) = waiting.next() {
+            self.finish(first.command, Err(error));
+        }
+        for (next, copy) in waiting.zip(copies) {
+            self.finish(next.command, Err(copy));
         }
     }
 
@@ -4410,15 +4463,7 @@ impl Running {
                         context: "resuming the session",
                         source: err,
                     };
-                    let copies: Vec<EngineError> =
-                        (1..waiting.len()).map(|_| copy_error(&error)).collect();
-                    let mut waiting = waiting.into_iter();
-                    if let Some(first) = waiting.next() {
-                        self.finish(first.command, Err(error));
-                    }
-                    for (next, copy) in waiting.zip(copies) {
-                        self.finish(next.command, Err(copy));
-                    }
+                    self.fail_waiting(waiting, error);
                     if let Some(run) = self.sessions.get_mut(&session_id) {
                         run.liveness = Liveness::Lost;
                     }
@@ -4435,22 +4480,13 @@ impl Running {
                     None => return,
                 };
                 if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
-                    for next in waiting {
-                        self.finish(next.command, Err(EngineError::ChatDirectory(err_of(&err))));
-                    }
+                    self.fail_waiting(waiting, EngineError::ChatDirectory(err));
                     return;
                 }
+                // `resume_for_send` found this setup before the resume started, and the
+                // agents never change while the engine runs.
                 let Some(setup) = self.setup_for(config.agent) else {
-                    let error = EngineError::UnknownAgent(config.agent);
-                    let copies: Vec<EngineError> =
-                        (1..waiting.len()).map(|_| copy_error(&error)).collect();
-                    let mut waiting = waiting.into_iter();
-                    if let Some(first) = waiting.next() {
-                        self.finish(first.command, Err(error));
-                    }
-                    for (next, copy) in waiting.zip(copies) {
-                        self.finish(next.command, Err(copy));
-                    }
+                    self.fail_waiting(waiting, EngineError::UnknownAgent(config.agent));
                     return;
                 };
                 let new_session = SessionId::generate();
@@ -4491,15 +4527,7 @@ impl Running {
                     context: "starting the session",
                     source: err,
                 };
-                let copies: Vec<EngineError> =
-                    (1..waiting.len()).map(|_| copy_error(&error)).collect();
-                let mut waiting = waiting.into_iter();
-                if let Some(first) = waiting.next() {
-                    self.finish(first.command, Err(error));
-                }
-                for (next, copy) in waiting.zip(copies) {
-                    self.finish(next.command, Err(copy));
-                }
+                self.fail_waiting(waiting, error);
             }
         }
     }
@@ -4647,11 +4675,6 @@ impl Running {
         }
         let _ = done.send(());
     }
-}
-
-/// A fresh I/O error with the same kind, for a second waiter of one failed command.
-fn err_of(source: &std::io::Error) -> std::io::Error {
-    std::io::Error::from(source.kind())
 }
 
 /// Drops what a finished turn no longer needs: journaled inputs, and the key and tool maps
@@ -5109,6 +5132,72 @@ mod tests {
         }
         let refused = handle.submit(rename(9_999), Origin::Desktop);
         assert!(matches!(refused, Err(EngineError::Busy)));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_with_no_agents_is_answered() {
+        let (engine, handle) = Engine::new(parts());
+        let task = tokio::spawn(engine.run());
+        handle.ready().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle.refresh_agents())
+            .await
+            .expect("the refresh is answered")
+            .unwrap();
+        handle.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_chat_keeps_its_newest_closed_items_only() {
+        let mut closed = ClosedItems::default();
+        let chat = ChatId::generate();
+        let items: Vec<NeedsYouId> = (0..CLOSED_ITEMS_PER_CHAT + 10)
+            .map(|_| NeedsYouId::generate())
+            .collect();
+        for item in &items {
+            closed.remember(chat, *item, StaleState::Answered);
+        }
+        assert_eq!(closed.len(), CLOSED_ITEMS_PER_CHAT);
+        assert_eq!(closed.state(items[0]), None, "the oldest is forgotten");
+        assert_eq!(closed.state(items[9]), None);
+        assert_eq!(closed.state(items[10]), Some(StaleState::Answered));
+        assert_eq!(
+            closed.state(items[items.len() - 1]),
+            Some(StaleState::Answered)
+        );
+    }
+
+    #[test]
+    fn all_chats_together_keep_a_bounded_number_of_closed_items() {
+        let mut closed = ClosedItems::default();
+        let mut first = None;
+        let mut last = None;
+        // Few items per chat, so only the bound across chats applies.
+        for _ in 0..(CLOSED_ITEMS_TOTAL / 2 + 100) {
+            let chat = ChatId::generate();
+            for _ in 0..2 {
+                let item = NeedsYouId::generate();
+                closed.remember(chat, item, StaleState::Voided);
+                first.get_or_insert(item);
+                last = Some(item);
+            }
+        }
+        assert_eq!(closed.len(), CLOSED_ITEMS_TOTAL);
+        assert!(closed.order.len() <= CLOSED_ITEMS_TOTAL);
+        assert!(closed.per_chat.len() <= CLOSED_ITEMS_TOTAL / 2);
+        assert_eq!(
+            closed.state(first.unwrap()),
+            None,
+            "the oldest is forgotten"
+        );
+        assert_eq!(closed.state(last.unwrap()), Some(StaleState::Voided));
+
+        // Forgetting a chat forgets its items.
+        let chat = ChatId::generate();
+        let item = NeedsYouId::generate();
+        closed.remember(chat, item, StaleState::Answered);
+        closed.forget_chat(chat);
+        assert_eq!(closed.state(item), None);
     }
 
     #[test]

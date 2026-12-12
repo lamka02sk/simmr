@@ -261,15 +261,7 @@ pub async fn serve_with(
         Some(joined) => joined
             .map_err(|_| EngineError::Stopped)
             .and_then(|joined| joined),
-        None => {
-            if !shutdown.is_triggered() {
-                let _ = handle.shutdown().await;
-            }
-            engine_task
-                .await
-                .map_err(|_| EngineError::Stopped)
-                .and_then(|joined| joined)
-        }
+        None => finish_engine(&handle, engine_task).await,
     };
     if own_socket {
         let _ = std::fs::remove_file(&paths.socket);
@@ -292,7 +284,8 @@ pub async fn serve_with(
 ///
 /// The drain waits for connections and the engine for interrupted turns, and the service
 /// manager's stop timeout bounds both. When the drain finishes first, the engine's stop is
-/// dropped mid-way, so the caller still awaits the engine task.
+/// dropped mid-way, so the caller asks the engine again ([`finish_engine`]) and awaits its
+/// task.
 async fn stop_alongside<D, F>(
     drain: D,
     mut stopping: tokio::sync::watch::Receiver<bool>,
@@ -313,6 +306,22 @@ where
         () = &mut stop => drain.await,
         output = &mut drain => output,
     }
+}
+
+/// Asks the engine to stop and waits for its task to hand the store back.
+///
+/// It asks even when the shutdown signal already started a stop: that stop is dropped when
+/// the server's drain finishes first, possibly before its request reached the engine (the
+/// input queue may be full). An engine that is already stopping answers the second request
+/// while it stops, or drops it when it has stopped; either way its task returns.
+async fn finish_engine(
+    handle: &simmr_engine::EngineHandle,
+    task: tokio::task::JoinHandle<Result<Store, EngineError>>,
+) -> Result<Store, EngineError> {
+    let _ = handle.shutdown().await;
+    task.await
+        .map_err(|_| EngineError::Stopped)
+        .and_then(|joined| joined)
 }
 
 /// Creates the directory chats run in, refusing a symbolic link: a link planted there
@@ -474,6 +483,7 @@ fn spawn_watchdog(shutdown: &Shutdown) {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
 
@@ -505,6 +515,45 @@ mod tests {
         let _ = release_drain.send(());
         running.await.unwrap();
         assert_eq!(order.lock().unwrap().as_slice(), ["engine", "drain"]);
+    }
+
+    #[tokio::test]
+    async fn the_engine_stops_when_the_first_stop_was_dropped_before_it_was_queued() {
+        use simmr_engine::{ChatCommand, INPUT_CAPACITY, NullSink, Origin, RenameChat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, handle) = Engine::new(EngineParts {
+            store: Store::open_in_memory().unwrap(),
+            agents: Vec::new(),
+            sink: Arc::new(NullSink),
+            config: EngineConfig::new("laptop", dir.path().join("chats")),
+            hooks: Arc::new(NoHooks),
+            clock: Arc::new(SystemClock),
+        });
+        // A full input queue: a stop request has to wait for room.
+        let mut queued = Vec::new();
+        for n in 0..INPUT_CAPACITY {
+            let rename = ChatCommand::Rename(RenameChat {
+                command: simmr_proto::CommandId::generate(),
+                chat: simmr_proto::ChatId::generate(),
+                title: format!("chat {n}"),
+            });
+            queued.push(handle.submit(rename, Origin::Desktop).unwrap());
+        }
+        // The stop that the shutdown signal started, dropped while it waits, as when the
+        // server's drain finishes first.
+        let dropped = tokio::time::timeout(Duration::from_millis(50), handle.shutdown()).await;
+        assert!(
+            dropped.is_err(),
+            "the first stop was still waiting for room"
+        );
+
+        let task = tokio::spawn(engine.run());
+        let store = tokio::time::timeout(Duration::from_secs(5), finish_engine(&handle, task))
+            .await
+            .expect("the engine stops");
+        assert!(store.is_ok(), "the engine hands its store back");
+        drop(queued);
     }
 
     #[test]

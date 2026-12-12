@@ -350,6 +350,8 @@ pub enum Plan {
     Slow(FakeScript, Duration),
     /// The start fails with this error, and nothing runs.
     Fails(DriverError),
+    /// As [`Plan::Fails`], after a handshake that takes this long.
+    SlowFails(DriverError, Duration),
     /// The fake replays its script, but the session's event channel closes after this
     /// many events, without `SessionEnded`, as when a driver's reader task dies.
     ClosesAfter(FakeScript, usize),
@@ -368,7 +370,7 @@ enum Prepared {
         close_after: Option<usize>,
         panic_on_interrupt: bool,
     },
-    Fail(DriverError),
+    Fail(DriverError, Option<Duration>),
     /// The start panics inside the session's actor.
     Panic,
 }
@@ -381,6 +383,8 @@ pub struct SessionsDriver {
     started: Arc<Mutex<Vec<FakeDriver>>>,
     specs: Arc<Mutex<Vec<SessionSpec>>>,
     probe: FakeDriver,
+    probe_delay: Option<Duration>,
+    probe_panics: bool,
 }
 
 impl SessionsDriver {
@@ -417,7 +421,8 @@ impl SessionsDriver {
                     close_after: None,
                     panic_on_interrupt: false,
                 },
-                Plan::Fails(error) => Prepared::Fail(error),
+                Plan::Fails(error) => Prepared::Fail(error, None),
+                Plan::SlowFails(error, delay) => Prepared::Fail(error, Some(delay)),
                 Plan::ClosesAfter(script, events) => Prepared::Fake {
                     fake: fake(script),
                     delay: None,
@@ -439,7 +444,21 @@ impl SessionsDriver {
             started: Arc::default(),
             specs: Arc::default(),
             probe,
+            probe_delay: None,
+            probe_panics: false,
         }
+    }
+
+    /// The same driver, whose probe takes `delay` before it answers.
+    pub fn with_probe_delay(mut self, delay: Duration) -> Self {
+        self.probe_delay = Some(delay);
+        self
+    }
+
+    /// The same driver, whose probe panics.
+    pub fn with_panicking_probe(mut self) -> Self {
+        self.probe_panics = true;
+        self
     }
 
     /// The specs sessions were started with, in order.
@@ -472,7 +491,13 @@ impl Driver for SessionsDriver {
     }
 
     fn probe<'a>(&'a self, env: &'a HostEnv) -> BoxFuture<'a, DriverResult<AgentProbe>> {
-        self.probe.probe(env)
+        Box::pin(async move {
+            if let Some(delay) = self.probe_delay {
+                tokio::time::sleep(delay).await;
+            }
+            assert!(!self.probe_panics, "a scripted panic in the agent's probe");
+            self.probe.probe(env).await
+        })
     }
 
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, DriverResult<Session>> {
@@ -486,7 +511,12 @@ impl Driver for SessionsDriver {
                         message: "no scripted session is left to start".to_owned(),
                     });
                 }
-                Some(Prepared::Fail(error)) => return Err(error),
+                Some(Prepared::Fail(error, delay)) => {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    return Err(error);
+                }
                 Some(Prepared::Panic) => panic!("a scripted panic in the session's start"),
                 Some(Prepared::Fake {
                     fake,
@@ -586,6 +616,7 @@ pub struct RecordingSink {
     timed: Mutex<Vec<(std::time::Instant, LiveDelta)>>,
     view: OnceLock<LiveView>,
     stale: Mutex<Vec<LiveDelta>>,
+    stall_ms: std::sync::atomic::AtomicU64,
 }
 
 impl RecordingSink {
@@ -614,6 +645,14 @@ impl RecordingSink {
         lock(&self.live).clone()
     }
 
+    /// Makes the next commit's announcement block the engine's thread for `time`, as a
+    /// slow subscriber would: inputs queue up behind the command being committed. Only for
+    /// tests on a multi-threaded runtime, or nothing else runs meanwhile.
+    pub fn stall_next_commit(&self, time: Duration) {
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.stall_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The live deltas of one topic.
     pub fn live_on(&self, topic: &Topic) -> Vec<LiveDelta> {
         self.live()
@@ -625,6 +664,10 @@ impl RecordingSink {
 
 impl ChangeSink for RecordingSink {
     fn committed(&self, pos: JournalPos, changes: &[Change]) {
+        let stall = self.stall_ms.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(stall));
+        }
         lock(&self.committed).push((pos, changes.to_vec()));
         lock(&self.order).push(Published::Committed(pos, changes.to_vec()));
     }
