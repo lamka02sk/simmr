@@ -1,0 +1,18 @@
+# Simmr daemon, supervised by systemd's user manager.
+# Write both units with `simmrd ctl install-unit --dir ~/.config/systemd/user`,
+# then `systemctl --user enable --now simmrd.socket`.
+[Unit]
+Description=Simmr daemon
+Requires=simmrd.socket
+
+[Service]
+Type=notify
+ExecStart=@SIMMRD@ serve
+Restart=on-failure
+RestartSec=2
+WatchdogSec=60
+TimeoutStopSec=30
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
