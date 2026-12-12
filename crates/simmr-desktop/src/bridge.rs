@@ -483,7 +483,7 @@ impl DaemonModel {
     /// Sends `request` on the runtime and records its outcome.
     ///
     /// `on_reply` runs on an accepted reply, before the outcome is recorded.
-    fn send(
+    pub(crate) fn send(
         &mut self,
         command: CommandId,
         request: Request,

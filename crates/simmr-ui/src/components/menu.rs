@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, ThemeS
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, IntoElement, KeyDownEvent, Pixels, RenderOnce,
-    SharedString, Window, div, px,
+    SharedString, Window, div, px, relative,
 };
 
 use crate::components::support::{focus_visible, is_activation_key};
@@ -105,6 +105,7 @@ impl RenderOnce for Menu {
 pub struct MenuItem {
     id: ElementId,
     label: SharedString,
+    description: Option<SharedString>,
     shortcut: Option<SharedString>,
     icon: Option<AnyElement>,
     checked: bool,
@@ -120,6 +121,7 @@ impl MenuItem {
         Self {
             id: id.into(),
             label: label.into(),
+            description: None,
             shortcut: None,
             icon: None,
             checked: false,
@@ -128,6 +130,13 @@ impl MenuItem {
             on_click: None,
             on_hover: None,
         }
+    }
+
+    /// A second, quieter line under the label, for an entry that needs a word
+    /// of explanation.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
     }
 
     /// The keyboard shortcut printed at the right edge.
@@ -181,6 +190,7 @@ impl RenderOnce for MenuItem {
         let palette = crate::theme::palette(cx);
         let disabled = self.disabled;
         let checked = self.checked;
+        let described = self.description.is_some();
         let focus = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -195,7 +205,8 @@ impl RenderOnce for MenuItem {
             .id(self.id)
             .flex()
             .items_center()
-            .h(px(30.))
+            .min_h(px(30.))
+            .when(described, |item| item.py_1p5())
             .gap_2()
             .rounded(tokens::RADIUS.control)
             .px_2()
@@ -217,10 +228,25 @@ impl RenderOnce for MenuItem {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(self.label),
+                    .flex()
+                    .flex_col()
+                    .line_height(relative(1.35))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.label.clone()),
+                    )
+                    .when_some(self.description, |column, description| {
+                        column.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.muted)
+                                .child(description),
+                        )
+                    }),
             )
+            .aria_label(self.label)
             .when_some(self.shortcut, |item, shortcut| {
                 item.child(
                     div()

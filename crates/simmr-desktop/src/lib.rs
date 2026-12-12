@@ -10,7 +10,8 @@
 //!   the connection banner and the route between [`AppRoute::NewChat`] and
 //!   [`AppRoute::Chat`].
 //! - [`MainSurface`] is the slot the main area draws through. [`Placeholder`]
-//!   fills it until the chat view and chat box arrive.
+//!   fills it until the chat view arrives: [`NewChatScreen`] for a new chat,
+//!   the transcript with the [`ChatBox`] under it for an open one.
 //! - The client runs on a tokio runtime the app builds in `main` and hands in,
 //!   so GPUI code never awaits socket I/O.
 
@@ -28,16 +29,20 @@ use simmr_ui::Appearance;
 
 pub mod args;
 pub mod bridge;
+pub mod chat_box;
 pub mod models;
+pub mod new_chat;
 pub mod shell;
 #[cfg(test)]
 pub(crate) mod testing;
 
 pub use args::{Args, ArgsError, Invocation, USAGE, default_socket};
 pub use bridge::{CommandOutcome, ConnectionState, DaemonHandle, DaemonModel, UI_EVENTS};
+pub use chat_box::ChatBox;
 pub use models::{
     ChatModel, SidebarModel, TRANSCRIPT_TAIL, TopicModel, TranscriptModel, TranscriptRow,
 };
+pub use new_chat::NewChatScreen;
 pub use shell::{AppRoute, MainContext, MainSurface, Placeholder, Shell};
 
 /// The window's title.

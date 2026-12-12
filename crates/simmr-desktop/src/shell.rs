@@ -1,9 +1,9 @@
 //! The window's shell: the sidebar frame, the main header and the route.
 //!
 //! The main area is drawn through [`MainSurface`]. [`Placeholder`] is what it
-//! shows now: the greeting for a new chat and the raw transcript rows for a
-//! chat. The chat view, the chat box and Tofu replace it without touching the
-//! shell or the bridge.
+//! shows now: the New chat screen, and the raw transcript rows with the chat
+//! box under them for a chat. The chat view and Tofu replace it without
+//! touching the shell or the bridge.
 
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -18,7 +18,9 @@ use simmr_ui::{Appearance, FONT_BODY, FONT_DISPLAY, FONT_MONO, palette, set_appe
 
 use crate::args::serve_command;
 use crate::bridge::{ConnectionState, DaemonModel};
+use crate::chat_box::ChatBox;
 use crate::models::{ChatModel, TranscriptModel, TranscriptRow};
+use crate::new_chat::NewChatScreen;
 
 /// Opens the new-chat surface; bound to Ctrl N.
 #[derive(Clone, Copy, Debug, Default, PartialEq, gpui_kit::Action)]
@@ -67,62 +69,35 @@ pub trait MainSurface: 'static {
     fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement;
 }
 
-/// The main area before the chat view and chat box arrive.
+/// The main area before the chat view arrives: the New chat screen, and the
+/// transcript with the chat box under it for a chat.
 ///
-/// A new chat shows the greeting text from the boards, without Tofu's drawing,
-/// and a slot where the chat box goes. A chat shows its transcript as plain
-/// rows of kind and text, so the data path is visible end to end.
-#[derive(Default)]
-pub struct Placeholder;
+/// A chat shows its transcript as plain rows of kind and text, so the data
+/// path is visible end to end. The chat view replaces that half and embeds the
+/// same chat box in its composer slot.
+pub struct Placeholder {
+    new_chat: NewChatScreen,
+    chat_box: Entity<ChatBox>,
+}
 
-impl MainSurface for Placeholder {
-    fn render(&self, context: &MainContext, _window: &mut Window, cx: &mut App) -> AnyElement {
-        match context.route {
-            AppRoute::NewChat => new_chat(cx),
-            AppRoute::Chat(_) => transcript(context, cx),
+impl Placeholder {
+    /// Builds the surface around one chat box, shared by both routes.
+    pub fn new(daemon: Entity<DaemonModel>, window: &mut Window, cx: &mut App) -> Self {
+        let chat_box = ChatBox::new(daemon, window, cx);
+        Self {
+            new_chat: NewChatScreen::new(chat_box.clone()),
+            chat_box,
         }
     }
 }
 
-/// The greeting of an empty chat, and the chat box slot.
-fn new_chat(cx: &mut App) -> AnyElement {
-    let palette = palette(cx);
-    v_flex()
-        .id("new-chat")
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_5()
-        .px_6()
-        .pb(px(96.))
-        .child(
-            div()
-                .id("new-chat-greeting")
-                .role(Role::Heading)
-                .test_support()
-                .aria_label("what do you need.")
-                .font_family(FONT_DISPLAY)
-                .font_weight(FontWeight::BOLD)
-                .text_size(tokens::TOFU_LINE.size)
-                .line_height(tokens::TOFU_LINE.line_height)
-                .text_center()
-                .child("what do you need."),
-        )
-        .child(
-            div()
-                .id("chat-box-slot")
-                .w_full()
-                .max_w(px(680.))
-                .h(px(120.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(tokens::RADIUS.chat)
-                .text_size(tokens::INTERFACE_TEXT.size)
-                .text_color(palette.muted)
-                .child("the chat box goes here"),
-        )
-        .into_any_element()
+impl MainSurface for Placeholder {
+    fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement {
+        match context.route {
+            AppRoute::NewChat => self.new_chat.render(context, window, cx),
+            AppRoute::Chat(_) => transcript(context, &self.chat_box, cx),
+        }
+    }
 }
 
 /// What a topic that ended says in the placeholder.
@@ -135,33 +110,59 @@ fn ended_line(reason: EndReason) -> &'static str {
     }
 }
 
-/// The selected session's items as plain text rows.
-fn transcript(context: &MainContext, cx: &mut App) -> AnyElement {
-    let Some(transcript) = &context.transcript else {
-        if let Some(reason) = context.chat.as_ref().and_then(|chat| chat.read(cx).ended()) {
-            return empty_line(ended_line(reason), cx);
+/// The selected session's items as plain text rows, with the chat box under
+/// them.
+fn transcript(context: &MainContext, chat_box: &Entity<ChatBox>, cx: &mut App) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(transcript_body(context, cx))
+        .child(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .justify_center()
+                .px_6()
+                .pb_4()
+                .child(chat_box.clone()),
+        )
+        .into_any_element()
+}
+
+/// The scrolling transcript itself.
+fn transcript_body(context: &MainContext, cx: &mut App) -> AnyElement {
+    let body = match &context.transcript {
+        Some(transcript) => {
+            let transcript = transcript.read(cx);
+            let mut rows = v_flex().max_w(px(680.)).mx_auto().py_3().px_6().gap_1();
+            if transcript.has_more_before() {
+                rows = rows.child(quiet_line("older items exist", cx));
+            }
+            if transcript.rows().is_empty() {
+                rows = rows.child(quiet_line("no items yet", cx));
+            }
+            if let Some(reason) = transcript.ended() {
+                rows = rows.child(quiet_line(ended_line(reason), cx));
+            }
+            rows.children(transcript.rows().iter().map(|row| item_row(row, cx)))
+                .into_any_element()
         }
-        return empty_line("waiting for the session…", cx);
+        None => {
+            let line = match context.chat.as_ref().and_then(|chat| chat.read(cx).ended()) {
+                Some(reason) => ended_line(reason),
+                None => "waiting for the session…",
+            };
+            empty_line(line, cx)
+        }
     };
-    let transcript = transcript.read(cx);
-    let mut rows = v_flex().max_w(px(680.)).mx_auto().py_3().px_6().gap_1();
-    if transcript.has_more_before() {
-        rows = rows.child(quiet_line("older items exist", cx));
-    }
-    if transcript.rows().is_empty() {
-        rows = rows.child(quiet_line("no items yet", cx));
-    }
-    if let Some(reason) = transcript.ended() {
-        rows = rows.child(quiet_line(ended_line(reason), cx));
-    }
-    rows = rows.children(transcript.rows().iter().map(|row| item_row(row, cx)));
     div()
         .id("transcript")
         .flex_1()
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .child(rows)
+        .child(body)
         .into_any_element()
 }
 
@@ -268,10 +269,11 @@ impl Shell {
         // The shortcuts are global to the shell, so it must hold focus from
         // the first frame, before any click.
         window.focus(&focus_handle, cx);
+        let main = Box::new(Placeholder::new(daemon.clone(), window, cx));
         Self {
             daemon,
             appearance,
-            main: Box::new(Placeholder),
+            main,
             focus_handle,
             _subscriptions: subscriptions,
         }
