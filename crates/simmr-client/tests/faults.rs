@@ -9,20 +9,24 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{
-    config, delta, expect_subscribe, next, read_client, serve_handshake, wait_state, write_server,
+    close, config, delta, expect_subscribe, next, read_client, serve_handshake, wait_state,
+    write_server,
 };
 use simmr_client::{
-    Client, ConnectError, ConnectionState, DisconnectReason, Outcome, RequestError,
-    SubscriptionEvent,
+    Client, ConnectError, ConnectionState, DisconnectReason, Outcome, ReconnectPolicy,
+    RequestError, SubscriptionEvent,
 };
 use simmr_proto::{
-    ClientMsg, ClientPresence, ClientRole, CommandId, Compact, Delivery, EndReason, JournalPos,
-    ProtoVersion, Reply, Request, ServerMsg, SidebarView, SubId, Target, Topic, TopicSnapshot,
+    ClientMsg, ClientPresence, ClientRole, CommandId, Compact, Delivery, EndReason, ErrorCode,
+    JournalPos, Notice, ProtoVersion, Rejected, Reply, Request, ServerMsg, SidebarView, SubId,
+    Target, Topic, TopicSnapshot, preamble,
 };
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 
@@ -118,7 +122,7 @@ async fn a_gap_starts_the_subscription_over_with_a_fresh_id() {
         events[2]
     );
     assert!(matches!(events[3], SubscriptionEvent::Delta { seq: 1, .. }));
-    client.close().await;
+    close(client).await;
 }
 
 #[tokio::test]
@@ -158,7 +162,7 @@ async fn a_lagging_subscription_is_subscribed_again() {
         ),
         "lagging is not the end: it resubscribes"
     );
-    client.close().await;
+    close(client).await;
 }
 
 #[tokio::test]
@@ -190,7 +194,7 @@ async fn a_terminal_end_reason_is_surfaced() {
         }
     );
     assert_eq!(sub.next().await, None);
-    client.close().await;
+    close(client).await;
 }
 
 #[tokio::test]
@@ -260,7 +264,7 @@ async fn a_cancelled_request_does_not_take_the_next_answer() {
         },
         "the second request got its own answer"
     );
-    client.close().await;
+    close(client).await;
 }
 
 #[tokio::test]
@@ -328,7 +332,7 @@ async fn a_command_retried_after_a_reconnect_keeps_its_id() {
     }
     assert_eq!(answer.unwrap(), Reply::Done);
     assert_eq!(server.await.unwrap(), compact.command);
-    client.close().await;
+    close(client).await;
 }
 
 #[tokio::test]
@@ -352,4 +356,303 @@ async fn a_stream_connection_ends_without_reconnecting() {
         },
         "a stream cannot be reopened, so it stops instead of retrying"
     );
+}
+
+#[tokio::test]
+async fn a_slow_consumer_is_resynced_and_the_old_subscription_ends() {
+    let (client_side, mut server_side) = duplex();
+    let server = tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        serve_handshake(&mut server_side, &mut buffer, ProtoVersion::CURRENT).await;
+        let first = expect_subscribe(&mut server_side, &mut buffer).await;
+        write_server(&mut server_side, &snapshot(first, 0)).await;
+        for seq in 1..=10 {
+            write_server(&mut server_side, &delta_frame(first, seq)).await;
+        }
+        // The answer comes after every delta was written, so the consumer's
+        // buffer has overflowed by the time the test reads.
+        let Some(ClientMsg::Request { id, .. }) = read_client(&mut server_side, &mut buffer).await
+        else {
+            panic!("the presence request");
+        };
+        write_server(
+            &mut server_side,
+            &ServerMsg::Response {
+                id,
+                result: Ok(Reply::Done),
+            },
+        )
+        .await;
+        // The lagging consumer ends the old subscription before starting a new one.
+        let Some(ClientMsg::Unsubscribe { sub }) = read_client(&mut server_side, &mut buffer).await
+        else {
+            panic!("the old subscription is ended");
+        };
+        assert_eq!(sub, first);
+        let second = expect_subscribe(&mut server_side, &mut buffer).await;
+        assert_ne!(first, second);
+        write_server(&mut server_side, &snapshot(second, 0)).await;
+        write_server(&mut server_side, &delta_frame(second, 1)).await;
+    });
+
+    let mut config = config(ClientRole::Desktop);
+    config.subscription_capacity = 2;
+    let client = Client::connect_stream(client_side, config).await.unwrap();
+    let mut sub = client.subscribe(Topic::Sidebar);
+    // Do not read while the deltas arrive; the request's answer is the gate
+    // that says they are all in the buffer already.
+    let presence = Request::ClientPresence(ClientPresence {
+        focused: true,
+        view: None,
+    });
+    assert_eq!(client.request(presence).await.unwrap(), Reply::Done);
+
+    // Nothing from before the resync reaches the consumer: the first event is
+    // the next snapshot, and the sequence is contiguous after it.
+    let first_event = next(&mut sub).await;
+    assert!(
+        matches!(first_event, SubscriptionEvent::Snapshot { seq: 0, .. }),
+        "{first_event:?}"
+    );
+    let event = next(&mut sub).await;
+    assert!(
+        matches!(event, SubscriptionEvent::Delta { seq: 1, .. }),
+        "{event:?}"
+    );
+    server.await.unwrap();
+    close(client).await;
+}
+
+#[tokio::test]
+async fn a_duplicate_delta_starts_the_subscription_over() {
+    let (client_side, mut server_side) = duplex();
+    let server = tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        serve_handshake(&mut server_side, &mut buffer, ProtoVersion::CURRENT).await;
+        let first = expect_subscribe(&mut server_side, &mut buffer).await;
+        write_server(&mut server_side, &snapshot(first, 0)).await;
+        write_server(&mut server_side, &delta_frame(first, 1)).await;
+        // The same seq twice: state was lost, so start over.
+        write_server(&mut server_side, &delta_frame(first, 1)).await;
+        let second = expect_subscribe(&mut server_side, &mut buffer).await;
+        assert_ne!(first, second);
+        write_server(&mut server_side, &snapshot(second, 0)).await;
+    });
+
+    let client = Client::connect_stream(client_side, config(ClientRole::Desktop))
+        .await
+        .unwrap();
+    let mut sub = client.subscribe(Topic::Sidebar);
+    assert!(matches!(
+        next(&mut sub).await,
+        SubscriptionEvent::Snapshot { seq: 0, .. }
+    ));
+    assert!(matches!(
+        next(&mut sub).await,
+        SubscriptionEvent::Delta { seq: 1, .. }
+    ));
+    assert!(
+        matches!(
+            next(&mut sub).await,
+            SubscriptionEvent::Snapshot { seq: 0, .. }
+        ),
+        "a duplicate is recovered with a snapshot"
+    );
+    server.await.unwrap();
+    close(client).await;
+}
+
+#[tokio::test]
+async fn a_shutdown_notice_is_the_disconnect_reason() {
+    let (client_side, mut server_side) = duplex();
+    tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        serve_handshake(&mut server_side, &mut buffer, ProtoVersion::CURRENT).await;
+        write_server(
+            &mut server_side,
+            &ServerMsg::Notice(Notice::ShuttingDown { restart: false }),
+        )
+        .await;
+    });
+    let client = Client::connect_stream(client_side, config(ClientRole::Desktop))
+        .await
+        .unwrap();
+    wait_state(&client, |state| {
+        matches!(
+            state,
+            ConnectionState::Disconnected {
+                reason: DisconnectReason::ShuttingDown { restart: false }
+            }
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refusal_on_reconnect_is_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut buffer = Vec::new();
+            if count == 1 {
+                serve_handshake(&mut stream, &mut buffer, ProtoVersion::CURRENT).await;
+            } else {
+                let mut pre = [0u8; simmr_proto::PREAMBLE_LEN];
+                stream.read_exact(&mut pre).await.unwrap();
+                stream
+                    .write_all(&preamble(ProtoVersion::CURRENT.major))
+                    .await
+                    .unwrap();
+                let _ = read_client(&mut stream, &mut buffer).await;
+                write_server(
+                    &mut stream,
+                    &ServerMsg::Rejected(Rejected {
+                        code: ErrorCode::Unauthorized,
+                        message: "not now".to_owned(),
+                        detail: None,
+                    }),
+                )
+                .await;
+            }
+            drop(stream);
+        }
+    });
+
+    let client = Client::connect(&path, config(ClientRole::Desktop))
+        .await
+        .unwrap();
+    wait_state(&client, |state| {
+        matches!(
+            state,
+            ConnectionState::Disconnected {
+                reason: DisconnectReason::Rejected(_)
+            }
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        2,
+        "a refusal is not retried"
+    );
+    assert!(matches!(
+        *client.state().borrow(),
+        ConnectionState::Disconnected { .. }
+    ));
+}
+
+#[tokio::test]
+async fn closing_during_a_reconnect_is_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (second_accepted, accepted) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = Vec::new();
+        serve_handshake(&mut stream, &mut buffer, ProtoVersion::CURRENT).await;
+        drop(stream);
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = second_accepted.send(());
+        // Hold the connection and never answer the handshake.
+        let _stream = stream;
+        std::future::pending::<()>().await;
+    });
+
+    let mut config = config(ClientRole::Desktop);
+    config.handshake_timeout = Duration::from_secs(10);
+    let client = Client::connect(&path, config).await.unwrap();
+    accepted.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), client.close())
+        .await
+        .expect("close is served while a reconnect is in flight");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_reconnect_schedule_doubles_and_is_seeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            if first {
+                first = false;
+                let mut buffer = Vec::new();
+                serve_handshake(&mut stream, &mut buffer, ProtoVersion::CURRENT).await;
+            }
+            drop(stream);
+        }
+    });
+
+    let mut policy = ReconnectPolicy::default();
+    policy.initial = Duration::from_millis(100);
+    policy.max = Duration::from_millis(400);
+    policy.jitter = 100;
+    policy.seed = Some(7);
+    let mut config = config(ClientRole::Desktop);
+    config.reconnect = policy;
+    let client = Client::connect(&path, config).await.unwrap();
+
+    let mut states = client.state();
+    let mut delays = Vec::new();
+    while delays.len() < 4 {
+        states.changed().await.unwrap();
+        if let ConnectionState::Reconnecting { delay, .. } = *states.borrow_and_update() {
+            delays.push(delay);
+        }
+    }
+    let seed = policy.seed.unwrap();
+    let expected: Vec<_> = (1..=4).map(|n| policy.delay(n, seed)).collect();
+    assert_eq!(delays, expected, "100, 200, 400, then the 400 cap");
+}
+
+#[tokio::test]
+async fn more_than_the_daemon_allows_in_flight_is_refused() {
+    let (client_side, mut server_side) = duplex();
+    tokio::spawn(async move {
+        let mut buffer = Vec::new();
+        serve_handshake(&mut server_side, &mut buffer, ProtoVersion::CURRENT).await;
+        // Read requests and never answer them: the client fills its limit.
+        while read_client(&mut server_side, &mut buffer).await.is_some() {}
+    });
+
+    let mut config = config(ClientRole::Desktop);
+    config.request_timeout = Duration::from_millis(300);
+    let client = Arc::new(Client::connect_stream(client_side, config).await.unwrap());
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..36 {
+        let client = Arc::clone(&client);
+        tasks.spawn(async move {
+            client
+                .request(Request::ClientPresence(ClientPresence {
+                    focused: true,
+                    view: None,
+                }))
+                .await
+        });
+    }
+    let mut busy = 0;
+    let mut timed_out = 0;
+    while let Some(result) = tasks.join_next().await {
+        match result.unwrap() {
+            Err(RequestError::Proto(err)) if err.code == ErrorCode::Busy => busy += 1,
+            Err(RequestError::Timeout) => timed_out += 1,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(busy, 4, "the daemon's limit of 32 is respected");
+    assert_eq!(timed_out, 32);
 }

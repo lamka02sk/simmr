@@ -23,6 +23,11 @@ use crate::subscription::{Subscription, SubscriptionEvent};
 /// therefore owns a small tokio runtime, connects on it, and forwards events
 /// to the UI through an async channel it awaits from its own tasks.
 ///
+/// `Client` is not `Clone`: wrap it in an `Arc` when several places need it.
+/// [`Client::request`] uses tokio's timer, so it must be awaited inside a
+/// tokio runtime context, not directly in a GPUI `cx.spawn` task: run it on
+/// the app's tokio runtime and pass the result back over a channel.
+///
 /// ```
 /// use simmr_client::{Client, ClientConfig, SubscriptionEvent};
 /// use simmr_proto::{ClientRole, Topic};
@@ -35,12 +40,16 @@ use crate::subscription::{Subscription, SubscriptionEvent};
 ///         SubscriptionEvent::Snapshot { body, .. } => { let _ = body; }
 ///         SubscriptionEvent::Delta { body, .. } => { let _ = body; }
 ///         SubscriptionEvent::Ended { reason } => { let _ = reason; break; }
+///         _ => {}
 ///     }
 /// }
 /// # Ok(())
 /// # }
 /// ```
 pub struct Client {
+    /// Commands to the manager. Unbounded on purpose: dropping a handle cannot
+    /// await, and each handle has only a handful of commands in flight at once,
+    /// so the queue is bounded by the callers, not by the daemon's reads.
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<ConnectionState>,
     welcome: watch::Receiver<Option<Arc<Welcome>>>,
@@ -119,7 +128,8 @@ impl Client {
     /// Each call gets a fresh request id. A mutating request carries its own
     /// [`CommandId`](simmr_proto::CommandId): make one for a new command, and
     /// reuse the same request after a reconnect, so the daemon applies it
-    /// once.
+    /// once. Must run inside a tokio runtime context, because the timeout uses
+    /// tokio's timer.
     ///
     /// # Errors
     ///
@@ -163,11 +173,7 @@ impl Client {
                 reason: simmr_proto::EndReason::Closed,
             });
         }
-        Subscription {
-            key,
-            events: receiver,
-            commands: self.commands.clone(),
-        }
+        Subscription::new(key, receiver, self.commands.downgrade())
     }
 
     /// Closes the connection and waits until its task has stopped.

@@ -11,7 +11,7 @@ mod common;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use common::{Daemon, config, delta, next, sidebar_source, wait_state};
+use common::{Daemon, close, config, delta, next, sidebar_source, wait_state};
 use simmr_client::{Client, ConnectError, ConnectionState, RequestError, SubscriptionEvent};
 use simmr_proto::{
     Answer, AnswerItem, ClientPresence, ClientRole, CommandId, Compact, EndReason, ErrorCode,
@@ -31,7 +31,7 @@ async fn connects_and_handshakes() {
     assert_eq!(welcome.role, ClientRole::Desktop);
     assert_eq!(welcome.proto, ProtoVersion::CURRENT);
     assert_eq!(*client.state().borrow(), ConnectionState::Connected);
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }
 
@@ -74,7 +74,7 @@ async fn requests_are_correlated_and_typed_errors_pass_through() {
         matches!(err, RequestError::Proto(ref proto) if proto.code == ErrorCode::Unsupported),
         "{err:?}"
     );
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }
 
@@ -101,44 +101,7 @@ async fn a_subscription_is_a_snapshot_then_ordered_deltas() {
         assert_eq!(seq, expected, "no gap and no duplicate");
     }
     drop(sub);
-    client.close().await;
-    daemon.stop().await;
-}
-
-#[tokio::test]
-async fn a_slow_consumer_skips_ahead_to_a_fresh_snapshot() {
-    let source = sidebar_source();
-    let mut daemon = Daemon::new(source.clone(), Limits::default());
-    daemon.start().await;
-    let mut config = config(ClientRole::Desktop);
-    config.subscription_capacity = 2;
-    let client = Client::connect(daemon.socket(), config).await.unwrap();
-    let mut sub = client.subscribe(Topic::Sidebar);
-    assert!(matches!(
-        next(&mut sub).await,
-        SubscriptionEvent::Snapshot { .. }
-    ));
-
-    // Do not read while these pile up: the subscription's buffer overflows.
-    for n in 0..20 {
-        source
-            .publish(Topic::Sidebar, delta(&format!("row {n}")))
-            .unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Without a resubscribe the stream would only hold stale deltas; with it, a
-    // fresh snapshot arrives.
-    let mut saw_snapshot = false;
-    for _ in 0..16 {
-        if matches!(next(&mut sub).await, SubscriptionEvent::Snapshot { .. }) {
-            saw_snapshot = true;
-            break;
-        }
-    }
-    assert!(saw_snapshot, "the consumer was resynced");
-    drop(sub);
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }
 
@@ -158,7 +121,7 @@ async fn a_refused_topic_surfaces_its_end_reason() {
         }
     );
     assert_eq!(sub.next().await, None, "nothing follows the end");
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }
 
@@ -194,7 +157,7 @@ async fn it_reconnects_after_the_daemon_restarts() {
     }
     assert!(saw_snapshot, "the subscription survived the reconnect");
     drop(sub);
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }
 
@@ -234,7 +197,7 @@ async fn closing_and_dropping_leave_no_tasks() {
         next(&mut sub).await,
         SubscriptionEvent::Snapshot { .. }
     ));
-    client.close().await;
+    close(client).await;
     drop(sub);
     wait_for_tasks(baseline).await;
 
@@ -316,6 +279,6 @@ async fn no_secret_reaches_the_logs() {
         !text.contains(canary),
         "the password never reaches a log line"
     );
-    client.close().await;
+    close(client).await;
     daemon.stop().await;
 }

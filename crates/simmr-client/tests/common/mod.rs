@@ -23,18 +23,18 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
 /// A reconnect policy for tests: quick retries, no jitter, no limit.
-pub const FAST: ReconnectPolicy = ReconnectPolicy {
-    enabled: true,
-    initial: Duration::from_millis(5),
-    max: Duration::from_millis(20),
-    jitter: 0,
-    attempts: None,
-};
+pub fn fast() -> ReconnectPolicy {
+    let mut policy = ReconnectPolicy::default();
+    policy.initial = Duration::from_millis(5);
+    policy.max = Duration::from_millis(20);
+    policy.jitter = 0;
+    policy
+}
 
 /// A client config for tests.
 pub fn config(role: ClientRole) -> ClientConfig {
     let mut config = ClientConfig::new(role);
-    config.reconnect = FAST;
+    config.reconnect = fast();
     config
 }
 
@@ -151,6 +151,14 @@ pub async fn next(sub: &mut Subscription) -> SubscriptionEvent {
         .await
         .expect("an event arrives")
         .expect("the subscription is still open")
+}
+
+/// Closes a client, failing the test instead of hanging if the connection task
+/// does not stop.
+pub async fn close(client: Client) {
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close returns");
 }
 
 /// A `Welcome` a hand-written server sends.

@@ -10,6 +10,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::config::ClientConfig;
 
 /// Why a connection could not be established.
+///
+/// `#[non_exhaustive]`: match it with a wildcard.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
     /// The socket could not be reached or the stream failed.

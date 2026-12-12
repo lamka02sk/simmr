@@ -1,6 +1,6 @@
 //! What a client says about itself, and how it behaves when the link drops.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use simmr_proto::{
     BuildId, ClientAuth, ClientRole, Feature, ProtoVersion, Sha256Digest, VersionRange,
@@ -64,10 +64,14 @@ impl ClientConfig {
 /// How long to wait between attempts to reach the daemon again.
 ///
 /// The delay doubles per attempt from [`initial`](Self::initial) up to
-/// [`max`](Self::max), with a random spread of [`jitter`](Self::jitter) per
-/// mille so many clients do not retry in lockstep. A connection made over a
-/// one-shot stream (see [`Client::connect_stream`](crate::Client::connect_stream))
-/// never reconnects, because there is nothing to connect to again.
+/// [`max`](Self::max), with a spread of [`jitter`](Self::jitter) per mille so
+/// many clients do not retry in lockstep. Start from
+/// [`ReconnectPolicy::default`] and change fields: the type is
+/// `#[non_exhaustive]`, so it has no struct literal outside this crate. A
+/// connection made over a one-shot stream (see
+/// [`Client::connect_stream`](crate::Client::connect_stream)) never
+/// reconnects, because there is nothing to connect to again.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     /// Whether to reconnect at all.
@@ -81,6 +85,9 @@ pub struct ReconnectPolicy {
     /// How many attempts to make before giving up; `None` keeps trying
     /// until the client is closed.
     pub attempts: Option<u32>,
+    /// A fixed base for the jitter, for tests that need a reproducible
+    /// schedule. `None` takes a new one from the clock for each delay.
+    pub seed: Option<u64>,
 }
 
 impl Default for ReconnectPolicy {
@@ -91,6 +98,7 @@ impl Default for ReconnectPolicy {
             max: Duration::from_secs(30),
             jitter: 200,
             attempts: None,
+            seed: None,
         }
     }
 }
@@ -118,6 +126,12 @@ impl ReconnectPolicy {
         let per_mille = u32::try_from(per_mille).unwrap_or(1000);
         (base.saturating_mul(per_mille) / 1000).clamp(Duration::from_millis(1), self.max)
     }
+
+    /// The seed to spread `attempt`'s delay with: the configured one, or a
+    /// fresh one from the clock.
+    pub(crate) fn jitter_seed(&self) -> u64 {
+        self.seed.unwrap_or_else(clock_seed)
+    }
 }
 
 /// A small, fast, deterministic mixer, used only to spread reconnect delays.
@@ -128,17 +142,23 @@ fn splitmix64(seed: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A varying number from the clock.
+fn clock_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() ^ u64::from(since.subsec_nanos()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn policy(jitter: u16) -> ReconnectPolicy {
         ReconnectPolicy {
-            enabled: true,
+            jitter,
             initial: Duration::from_millis(100),
             max: Duration::from_secs(10),
-            jitter,
-            attempts: None,
+            ..ReconnectPolicy::default()
         }
     }
 
@@ -182,5 +202,18 @@ mod tests {
         for seed in 0..64 {
             assert!(policy.delay(9, seed) <= Duration::from_millis(150));
         }
+    }
+
+    #[test]
+    fn a_configured_seed_makes_the_jitter_reproducible() {
+        let mut policy = policy(300);
+        policy.seed = Some(42);
+        let first: Vec<_> = (1..=4)
+            .map(|n| policy.delay(n, policy.jitter_seed()))
+            .collect();
+        let again: Vec<_> = (1..=4)
+            .map(|n| policy.delay(n, policy.jitter_seed()))
+            .collect();
+        assert_eq!(first, again);
     }
 }

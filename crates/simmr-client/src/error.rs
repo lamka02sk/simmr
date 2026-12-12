@@ -1,8 +1,12 @@
 //! What a request can fail with, and what the connection is doing.
 
-use simmr_proto::ProtoError;
+use simmr_proto::{ProtoError, Rejected};
 
 /// Why a request did not return a reply.
+///
+/// `#[non_exhaustive]`: match it with a wildcard, as new ways to fail may be
+/// added.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
     /// The daemon answered with a typed error. Its `retry` field says whether
@@ -43,7 +47,9 @@ pub enum Outcome {
 
 /// What the client's link to the daemon is doing.
 ///
-/// Read it from [`Client::state`](crate::Client::state).
+/// Read it from [`Client::state`](crate::Client::state). `#[non_exhaustive]`:
+/// match it with a wildcard.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     /// The connection is being made.
@@ -55,23 +61,31 @@ pub enum ConnectionState {
         /// Why it was lost.
         reason: DisconnectReason,
     },
-    /// The link is gone and the client is trying again.
+    /// The link is gone and another attempt is scheduled.
     Reconnecting {
         /// Which attempt is next, counting from 1.
         attempt: u32,
+        /// How long the client waits before it.
+        delay: std::time::Duration,
     },
 }
 
 /// Why a connection ended.
+///
+/// `#[non_exhaustive]`: match it with a wildcard.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisconnectReason {
-    /// The daemon closed the connection.
+    /// The client closed it, or the daemon closed the connection.
     Closed,
     /// The daemon said it is shutting down, and may start again.
     ShuttingDown {
         /// Whether it starts again after draining.
         restart: bool,
     },
+    /// The daemon refused the client during a reconnect, with the details it
+    /// gave. Retrying will not help.
+    Rejected(Rejected),
     /// The transport failed or the daemon spoke something unreadable. The
     /// text never holds frame contents.
     Failed(String),

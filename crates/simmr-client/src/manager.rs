@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use simmr_proto::{
-    ClientMsg, CodecError, EndReason, JournalPos, Noise, Notice, Reply, Request, RequestId,
-    ServerMsg, SubId, Topic, TopicDelta, TopicSnapshot, Welcome, decode_frame, encode_frame,
+    ClientMsg, CodecError, EndReason, ErrorCode, JournalPos, Noise, Notice, Rejected, Reply,
+    Request, RequestId, Retry, ServerMsg, SubId, Topic, TopicDelta, TopicSnapshot, Welcome,
+    decode_frame, encode_frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
@@ -22,6 +22,15 @@ use crate::config::ClientConfig;
 use crate::connect::{ConnectError, handshake};
 use crate::error::{ConnectionState, DisconnectReason, Outcome, RequestError};
 use crate::subscription::{SeqCheck, SubscriptionEvent};
+
+/// The most requests one connection may have in flight, matching the daemon's
+/// limit; beyond it a request is answered with a busy error instead of being
+/// queued.
+pub(crate) const MAX_PENDING: usize = 32;
+
+/// The most frames that may wait to be written to the socket. Beyond it the
+/// connection is treated as gone rather than growing memory.
+const WRITER_QUEUE: usize = 64;
 
 /// A byte stream that can carry a connection: the unix socket today, an SSH
 /// pipe later.
@@ -64,6 +73,9 @@ impl Endpoint {
         }
     }
 }
+
+/// What one connection attempt produced, and the endpoint to try again with.
+type AttemptOutcome = (Result<(Stream, Welcome, Vec<u8>), ConnectError>, Endpoint);
 
 /// Names one subscription for its whole life, across resubscribes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,8 +128,12 @@ pub(crate) struct Manager {
     state: watch::Sender<ConnectionState>,
     welcome: watch::Sender<Option<Arc<Welcome>>>,
     reader: Option<ReadHalf<Stream>>,
-    writer: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    writer: Option<mpsc::Sender<Vec<u8>>>,
     writer_task: Option<JoinHandle<()>>,
+    /// The connection attempt running in its own task, so commands are still
+    /// served while it waits.
+    attempt_result: Option<oneshot::Receiver<AttemptOutcome>>,
+    attempt_task: Option<JoinHandle<()>>,
     buffer: Vec<u8>,
     pending: HashMap<RequestId, oneshot::Sender<Result<Reply, RequestError>>>,
     subs: HashMap<SubscriptionKey, SubState>,
@@ -151,6 +167,8 @@ impl Manager {
             reader: None,
             writer: None,
             writer_task: None,
+            attempt_result: None,
+            attempt_task: None,
             buffer: Vec::new(),
             pending: HashMap::new(),
             subs: HashMap::new(),
@@ -163,29 +181,17 @@ impl Manager {
         }
     }
 
-    /// Builds the manager and performs the first connection.
+    /// Performs the first connection.
     ///
     /// # Errors
     ///
     /// [`ConnectError`] when the daemon cannot be reached or refuses.
     pub(crate) async fn open(&mut self) -> Result<(), ConnectError> {
-        let mut stream = self.endpoint.connect().await?;
-        let noise = self.endpoint.noise();
-        let (welcome, leftover) = tokio::time::timeout(
-            self.config.handshake_timeout,
-            handshake(&mut stream, &self.config, noise),
-        )
-        .await
-        .map_err(|_| ConnectError::Timeout)??;
-        let (read, write) = tokio::io::split(stream);
-        let (writer, frames) = mpsc::unbounded_channel();
-        self.writer_task = Some(tokio::spawn(write_loop(write, frames)));
-        self.reader = Some(read);
-        self.writer = Some(writer);
-        self.buffer = leftover;
-        self.shutting_down = None;
-        self.welcome.send_replace(Some(Arc::new(welcome)));
-        self.set_state(ConnectionState::Connected);
+        let endpoint = std::mem::replace(&mut self.endpoint, Endpoint::Stream(None));
+        let (result, endpoint) = connect_once(endpoint, &self.config).await;
+        self.endpoint = endpoint;
+        let (stream, welcome, leftover) = result?;
+        self.connected(stream, welcome, leftover);
         Ok(())
     }
 
@@ -194,6 +200,7 @@ impl Manager {
         loop {
             let deadline = self.next_deadline();
             let reading = self.reader.is_some();
+            let attempting = self.attempt_result.is_some();
             tokio::select! {
                 biased;
                 command = self.commands.recv() => match command {
@@ -209,7 +216,10 @@ impl Manager {
                     Ok(None) => self.lost(DisconnectReason::Closed),
                     Err(err) => self.lost(DisconnectReason::Failed(err.to_string())),
                 },
-                () = wait_until(deadline) => self.tick().await,
+                outcome = attempt_result(&mut self.attempt_result), if attempting => {
+                    self.attempt_finished(outcome);
+                }
+                () = wait_until(deadline) => self.tick(),
             }
             if self.stopped {
                 break;
@@ -226,6 +236,16 @@ impl Manager {
                     let _ = reply.send(Err(RequestError::Disconnected {
                         outcome: Outcome::NotSent,
                     }));
+                    return true;
+                }
+                if self.pending.len() >= MAX_PENDING {
+                    let _ = reply.send(Err(RequestError::Proto(
+                        simmr_proto::ProtoError::new(
+                            ErrorCode::Busy,
+                            format!("{MAX_PENDING} requests are already in flight"),
+                        )
+                        .with_retry(Retry::After { ms: 100 }),
+                    )));
                     return true;
                 }
                 debug!(request = request.kind(), id = id.get(), "sending a request");
@@ -265,13 +285,7 @@ impl Manager {
                 true
             }
             Command::Resubscribe { key } => {
-                if let Some(state) = self.subs.get_mut(&key) {
-                    state.sub = None;
-                    state.seq.reset();
-                    state.attempts = state.attempts.saturating_add(1);
-                    let delay = self.config.reconnect.delay(state.attempts, seed());
-                    state.retry_at = Some(Instant::now() + delay);
-                }
+                self.recover(key);
                 true
             }
             Command::Close { ack } => {
@@ -291,8 +305,11 @@ impl Manager {
         let mut frame = Vec::new();
         encode_frame(&msg, &mut frame).map_err(|_| RequestError::Unencodable)?;
         debug!(frame = msg.kind(), "sending");
-        writer.send(frame).map_err(|_| RequestError::Disconnected {
-            outcome: Outcome::NotSent,
+        writer.try_send(frame).map_err(|err| {
+            debug!(error = ?err, "the outbound queue is full or gone");
+            RequestError::Disconnected {
+                outcome: Outcome::NotSent,
+            }
         })
     }
 
@@ -335,10 +352,16 @@ impl Manager {
             debug!(sub = sub.get(), "ignoring a frame for a stale subscription");
             return;
         };
-        let accepted = self
-            .subs
-            .get_mut(&key)
-            .is_some_and(|state| state.seq.check_snapshot(seq));
+        let accepted = self.subs.get_mut(&key).is_some_and(|state| {
+            if state.seq.check_snapshot(seq) {
+                // A good snapshot means the subscription is healthy again.
+                state.attempts = 0;
+                state.retry_at = None;
+                true
+            } else {
+                false
+            }
+        });
         if accepted {
             if let Some(state) = self.subs.get(&key) {
                 let _ = state
@@ -391,7 +414,8 @@ impl Manager {
             .find_map(|(key, state)| (state.sub == Some(sub)).then_some(*key))
     }
 
-    /// Starts `key`'s subscription over with a fresh id after losing state.
+    /// Starts `key`'s subscription over with a fresh id after losing state,
+    /// and ends the old one on the daemon.
     fn recover(&mut self, key: SubscriptionKey) {
         let Some(state) = self.subs.get_mut(&key) else {
             return;
@@ -399,7 +423,10 @@ impl Manager {
         let old = state.sub.take();
         state.seq.reset();
         state.attempts = state.attempts.saturating_add(1);
-        let delay = self.config.reconnect.delay(state.attempts, seed());
+        let delay = self
+            .config
+            .reconnect
+            .delay(state.attempts, self.config.reconnect.jitter_seed());
         state.retry_at = Some(Instant::now() + delay);
         let attempts = state.attempts;
         debug!(attempts, "resubscribing after a broken subscription");
@@ -427,6 +454,15 @@ impl Manager {
             resume: None,
         }) {
             debug!(error = %err, "subscribing failed");
+            if let Some(state) = self.subs.get_mut(&key) {
+                state.sub = None;
+                state.attempts = state.attempts.saturating_add(1);
+                let delay = self
+                    .config
+                    .reconnect
+                    .delay(state.attempts, self.config.reconnect.jitter_seed());
+                state.retry_at = Some(Instant::now() + delay);
+            }
         }
     }
 
@@ -486,13 +522,20 @@ impl Manager {
             self.stopped = true;
             return;
         }
-        let delay = self.config.reconnect.delay(next, seed());
+        let delay = self
+            .config
+            .reconnect
+            .delay(next, self.config.reconnect.jitter_seed());
         debug!(attempt = next, delay = ?delay, "reconnecting");
         self.connection_retry = Some(Instant::now() + delay);
+        self.set_state(ConnectionState::Reconnecting {
+            attempt: next,
+            delay,
+        });
     }
 
     /// Runs whatever is due: pending resubscribes and the next connection attempt.
-    async fn tick(&mut self) {
+    fn tick(&mut self) {
         let now = Instant::now();
         let due: Vec<SubscriptionKey> = self
             .subs
@@ -506,26 +549,83 @@ impl Manager {
             }
             self.subscribe(key);
         }
-        if self.connection_retry.is_some_and(|at| at <= now) {
+        if self.connection_retry.is_some_and(|at| at <= now) && self.attempt_result.is_none() {
             self.connection_retry = None;
             self.attempt = self.attempt.saturating_add(1);
-            self.set_state(ConnectionState::Reconnecting {
-                attempt: self.attempt,
-            });
-            match self.open().await {
-                Ok(()) => {
-                    self.attempt = 0;
-                    self.resubscribe_all();
-                }
-                Err(err) => {
-                    debug!(error = %err, "reconnecting failed");
-                    self.set_state(ConnectionState::Disconnected {
-                        reason: DisconnectReason::Failed(err.to_string()),
-                    });
-                    self.schedule_retry();
-                }
-            }
+            self.start_attempt();
         }
+    }
+
+    /// Starts a connection attempt in its own task, so the loop keeps serving
+    /// commands while it runs.
+    fn start_attempt(&mut self) {
+        let endpoint = std::mem::replace(&mut self.endpoint, Endpoint::Stream(None));
+        let config = self.config.clone();
+        let (sender, result) = oneshot::channel();
+        self.attempt_result = Some(result);
+        self.attempt_task = Some(tokio::spawn(async move {
+            let outcome = connect_once(endpoint, &config).await;
+            let _ = sender.send(outcome);
+        }));
+    }
+
+    /// Applies a finished connection attempt.
+    fn attempt_finished(&mut self, outcome: Option<AttemptOutcome>) {
+        self.attempt_result = None;
+        self.attempt_task = None;
+        let Some((result, endpoint)) = outcome else {
+            self.set_state(ConnectionState::Disconnected {
+                reason: DisconnectReason::Failed("the connection attempt ended".to_owned()),
+            });
+            self.schedule_retry();
+            return;
+        };
+        self.endpoint = endpoint;
+        match result {
+            Ok((stream, welcome, leftover)) => self.connected(stream, welcome, leftover),
+            Err(err) => self.reconnect_failed(err),
+        }
+    }
+
+    /// Takes over a freshly handshaken connection.
+    fn connected(&mut self, stream: Stream, welcome: Welcome, leftover: Vec<u8>) {
+        let (read, write) = tokio::io::split(stream);
+        let (writer, frames) = mpsc::channel(WRITER_QUEUE);
+        self.writer_task = Some(tokio::spawn(write_loop(write, frames)));
+        self.reader = Some(read);
+        self.writer = Some(writer);
+        self.buffer = leftover;
+        self.shutting_down = None;
+        self.attempt = 0;
+        self.welcome.send_replace(Some(Arc::new(welcome)));
+        self.set_state(ConnectionState::Connected);
+        self.resubscribe_all();
+    }
+
+    /// Decides what a failed reconnect means: a refusal is final, anything
+    /// else is retried.
+    fn reconnect_failed(&mut self, err: ConnectError) {
+        debug!(error = %err, "reconnecting failed");
+        let rejected = match &err {
+            ConnectError::Rejected(rejected) => Some(rejected.clone()),
+            ConnectError::VersionMismatch { .. } => Some(Rejected {
+                code: ErrorCode::VersionMismatch,
+                message: err.to_string(),
+                detail: None,
+            }),
+            _ => None,
+        };
+        if let Some(rejected) = rejected {
+            self.set_state(ConnectionState::Disconnected {
+                reason: DisconnectReason::Rejected(rejected),
+            });
+            self.stopped = true;
+            return;
+        }
+        self.set_state(ConnectionState::Disconnected {
+            reason: DisconnectReason::Failed(err.to_string()),
+        });
+        self.schedule_retry();
     }
 
     /// The nearest deadline: a subscription retry or the connection retry.
@@ -541,12 +641,21 @@ impl Manager {
         self.state.send_replace(state);
     }
 
-    /// Ends the manager: stops the writer, fails what is left and closes the
+    /// Counts the waiting requests, for tests.
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Ends the manager: stops the tasks, fails what is left and closes the
     /// subscriptions.
     async fn finish(&mut self) {
         self.reader = None;
         self.writer = None;
         if let Some(task) = self.writer_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.attempt_task.take() {
             task.abort();
         }
         for (_, reply) in self.pending.drain() {
@@ -561,6 +670,35 @@ impl Manager {
         if let Some(ack) = self.close_ack.take() {
             let _ = ack.send(());
         }
+    }
+}
+
+/// Opens a connection and performs the handshake, all within the handshake
+/// timeout, returning the endpoint for a later attempt.
+async fn connect_once(mut endpoint: Endpoint, config: &ClientConfig) -> AttemptOutcome {
+    let deadline = Instant::now() + config.handshake_timeout;
+    let outcome = async {
+        let mut stream = tokio::time::timeout_at(deadline, endpoint.connect())
+            .await
+            .map_err(|_| ConnectError::Timeout)??;
+        let noise = endpoint.noise();
+        let (welcome, leftover) =
+            tokio::time::timeout_at(deadline, handshake(&mut stream, config, noise))
+                .await
+                .map_err(|_| ConnectError::Timeout)??;
+        Ok((stream, welcome, leftover))
+    }
+    .await;
+    (outcome, endpoint)
+}
+
+/// Waits on a running connection attempt; forever when there is none.
+async fn attempt_result(
+    slot: &mut Option<oneshot::Receiver<AttemptOutcome>>,
+) -> Option<AttemptOutcome> {
+    match slot {
+        Some(receiver) => receiver.await.ok(),
+        None => std::future::pending().await,
     }
 }
 
@@ -605,7 +743,7 @@ async fn read_frame(
 }
 
 /// Drains encoded frames into the socket.
-async fn write_loop(mut writer: WriteHalf<Stream>, mut frames: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write_loop(mut writer: WriteHalf<Stream>, mut frames: mpsc::Receiver<Vec<u8>>) {
     while let Some(frame) = frames.recv().await {
         if writer.write_all(&frame).await.is_err() {
             break;
@@ -622,9 +760,79 @@ async fn wait_until(deadline: Option<Instant>) {
     }
 }
 
-/// A varying number for the jitter, from the clock.
-fn seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() ^ u64::from(since.subsec_nanos()))
+#[cfg(test)]
+mod tests {
+    use simmr_proto::{ClientRole, SidebarView};
+
+    use super::*;
+
+    fn test_manager() -> Manager {
+        let (_commands, commands) = mpsc::unbounded_channel();
+        let (state, _) = watch::channel(ConnectionState::Connecting);
+        let (welcome, _) = watch::channel(None);
+        Manager::new(
+            Endpoint::Stream(None),
+            ClientConfig::new(ClientRole::Desktop),
+            commands,
+            state,
+            welcome,
+        )
+    }
+
+    #[test]
+    fn a_cancelled_request_leaves_the_pending_set() {
+        let mut manager = test_manager();
+        let (reply, _answer) = oneshot::channel();
+        manager.pending.insert(RequestId::new(5), reply);
+        assert_eq!(manager.pending_count(), 1);
+        assert!(manager.handle(Command::Cancel {
+            id: RequestId::new(5)
+        }));
+        assert_eq!(manager.pending_count(), 0, "the cancel released the slot");
+    }
+
+    #[test]
+    fn a_snapshot_resets_the_resubscribe_backoff() {
+        let mut manager = test_manager();
+        let (events, mut received) = broadcast::channel(4);
+        let key = SubscriptionKey(1);
+        manager.subs.insert(
+            key,
+            SubState {
+                topic: Topic::Sidebar,
+                sub: Some(SubId::new(1)),
+                seq: SeqCheck::default(),
+                events,
+                attempts: 5,
+                retry_at: Some(Instant::now()),
+            },
+        );
+        manager.on_snapshot(
+            SubId::new(1),
+            0,
+            JournalPos::new(0),
+            TopicSnapshot::Sidebar(SidebarView { chats: Vec::new() }),
+        );
+        let state = manager.subs.get(&key).expect("the subscription stays");
+        assert_eq!(state.attempts, 0, "a good snapshot resets the backoff");
+        assert!(state.retry_at.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(SubscriptionEvent::Snapshot { .. })
+        ));
+    }
+
+    #[test]
+    fn a_full_writer_queue_is_reported_not_awaited() {
+        let mut manager = test_manager();
+        let (writer, _frames) = mpsc::channel(1);
+        manager.writer = Some(writer);
+        assert!(manager.send(ClientMsg::Ping { nonce: 1 }).is_ok());
+        assert!(matches!(
+            manager.send(ClientMsg::Ping { nonce: 2 }),
+            Err(RequestError::Disconnected {
+                outcome: Outcome::NotSent
+            })
+        ));
+    }
 }

@@ -47,6 +47,10 @@
 //! - the UI never awaits socket I/O itself, and this crate never touches UI
 //!   state.
 //!
+//! [`Client`] is not `Clone`; share it by wrapping it in an `Arc`.
+//! [`Client::request`] waits with tokio's timer, so it must be awaited inside
+//! the runtime, never directly in a UI task such as GPUI's `cx.spawn`.
+//!
 //! # Subscriptions
 //!
 //! A subscription delivers one snapshot and then deltas, numbered by `seq`.
