@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Client, TestServer, hello};
+use common::{Client, HandshakeRejected, TestServer, hello};
 use simmr_proto::{
     ChatId, ClientMsg, ClientPresence, ClientRole, CommandId, Compact, EndReason, ErrorCode,
     ErrorDetail, ProtoVersion, Reply, Request, RequestId, Resume, ServerMsg, SidebarDelta,
@@ -95,7 +95,8 @@ async fn a_role_the_peer_process_may_not_claim_is_rejected() {
 }
 
 /// Helper process: when the environment names a socket, it claims the desktop role there,
-/// which a process inside the daemon's tree may not have. Exits 0 only if it is refused.
+/// which a process inside the daemon's tree may not have. Exits 42 only if it is refused as
+/// unauthorized, so the caller can tell a refusal from a helper that never ran.
 #[tokio::test]
 async fn descendant_helper() {
     let Ok(socket) = std::env::var("SIMMR_TEST_DESCENDANT_SOCKET") else {
@@ -106,7 +107,16 @@ async fn descendant_helper() {
         hello(ClientRole::Desktop, ProtoVersion::CURRENT),
     )
     .await;
-    std::process::exit(if result.is_err() { 0 } else { 1 });
+    std::process::exit(match result {
+        Err(err)
+            if err
+                .downcast_ref::<common::HandshakeRejected>()
+                .is_some_and(|rejected| rejected.0 == ErrorCode::Unauthorized) =>
+        {
+            42
+        }
+        _ => 1,
+    });
 }
 
 // The server runs on this runtime while the test waits for the child, so it needs a second
@@ -123,9 +133,10 @@ async fn a_descendant_process_may_not_claim_desktop() {
         .env("SIMMR_TEST_DESCENDANT_SOCKET", &server.socket)
         .status()
         .unwrap();
-    assert!(
-        status.success(),
-        "the descendant's desktop claim was refused"
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "the descendant's desktop claim was refused as unauthorized"
     );
     server.stop().await.unwrap();
 }
@@ -351,7 +362,11 @@ impl TopicSource for MidCallSource {
         self.inner.snapshot(topic, resume)
     }
 
-    fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Vec<Delta>, SourceError> {
+    fn deltas(
+        &self,
+        topic: &Topic,
+        event: &SourceEvent,
+    ) -> Result<std::sync::Arc<[Delta]>, SourceError> {
         self.inner.deltas(topic, event)
     }
 
@@ -514,7 +529,7 @@ async fn subscriptions_are_capped_per_connection() {
 }
 
 #[tokio::test]
-async fn a_snapshot_over_the_byte_budget_lags() {
+async fn a_snapshot_over_the_byte_budget_is_still_sent() {
     let source = Arc::new(MemorySource::new());
     source
         .set_view(
@@ -542,13 +557,12 @@ async fn a_snapshot_over_the_byte_budget_lags() {
         })
         .await
         .unwrap();
-    assert_eq!(
+    // The snapshot is larger than the whole budget, but an empty queue takes it: ending
+    // the subscription instead would make the client resubscribe forever.
+    assert!(matches!(
         client.next().await.unwrap(),
-        Some(ServerMsg::SubscriptionEnded {
-            sub: SubId::new(1),
-            reason: EndReason::Lagging
-        })
-    );
+        Some(ServerMsg::Snapshot { seq: 0, .. })
+    ));
     server.stop().await.unwrap();
 }
 
@@ -568,7 +582,15 @@ async fn connections_are_capped() {
     let third = tokio::time::timeout(Duration::from_secs(2), Client::connect(&server.socket))
         .await
         .expect("the third connection is refused, not left hanging");
-    assert!(third.is_err(), "the third connection is over the cap");
+    let Err(third) = third else {
+        panic!("the third connection is over the cap");
+    };
+    assert!(
+        third
+            .downcast_ref::<HandshakeRejected>()
+            .is_some_and(|rejected| rejected.0 == ErrorCode::Busy),
+        "the refusal is a typed Busy: {third}"
+    );
 
     drop(first);
     // The slot is freed when the finished task is reaped; retry briefly.

@@ -24,12 +24,14 @@ fn main() -> ExitCode {
         }
         _ => {
             // `listenfd` removes its variables from the environment, which edition 2024
-            // only allows before any thread exists: take the socket now, run later.
+            // only allows before any thread exists: take the socket now, run later. Whether
+            // one was announced must be read before `from_env` removes `LISTEN_FDS`.
             let activation = match &cli.command {
                 Command::Serve(_) => {
-                    simmrd::daemon::take_activation(&mut listenfd::ListenFd::from_env())
+                    let requested = std::env::var_os("LISTEN_FDS").is_some();
+                    simmrd::daemon::take_activation(&mut listenfd::ListenFd::from_env(), requested)
                 }
-                _ => None,
+                _ => simmrd::daemon::Activation::default(),
             };
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

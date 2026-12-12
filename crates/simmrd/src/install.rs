@@ -30,7 +30,10 @@ pub enum InstallError {
 /// binary's path cannot be quoted safely.
 pub fn install_units(dir: &Path) -> Result<(), InstallError> {
     let exe = std::env::current_exe().map_err(|_| InstallError::NoExe)?;
-    let exec = exec_start(&exe.to_string_lossy())?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| InstallError::BadExePath(exe.to_string_lossy().into_owned()))?;
+    let exec = exec_start(exe)?;
     std::fs::create_dir_all(dir)?;
     std::fs::write(
         dir.join("simmrd.service"),
@@ -75,6 +78,18 @@ mod tests {
         assert_eq!(
             exec_start("/home/me/a\"b/simmrd").unwrap(),
             "\"/home/me/a\\\"b/simmrd\""
+        );
+    }
+
+    #[test]
+    fn spaces_and_backslashes_are_quoted() {
+        assert_eq!(
+            exec_start("/home/me/my app/simmrd").unwrap(),
+            "\"/home/me/my app/simmrd\""
+        );
+        assert_eq!(
+            exec_start("/home/me/a\\b/simmrd").unwrap(),
+            "\"/home/me/a\\\\b/simmrd\""
         );
     }
 

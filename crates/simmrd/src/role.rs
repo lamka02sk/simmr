@@ -51,28 +51,69 @@ pub fn ancestry(peer_pid: u32, daemon_pid: u32) -> Ancestry {
     }
 }
 
+/// One process's parent and start time, as `/proc` reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcStat {
+    parent: u32,
+    start: u64,
+}
+
 fn walk(peer_pid: u32, daemon_pid: u32) -> Ancestry {
+    walk_with(proc_stat, peer_pid, daemon_pid)
+}
+
+/// The ancestry walk over a source of process facts, so a test can fake pid reuse.
+///
+/// A parent always starts at or before its child. If an ancestor exited during the walk and
+/// an unrelated process took its pid, that process started later than the child, and the walk
+/// refuses instead of calling the descendant outside the tree.
+fn walk_with(
+    mut stat: impl FnMut(u32) -> Option<ProcStat>,
+    peer_pid: u32,
+    daemon_pid: u32,
+) -> Ancestry {
     if peer_pid == daemon_pid {
         // A process is not its own descendant; tests run the client in the daemon's process.
         return Ancestry::Outside;
     }
-    let mut current = peer_pid;
+    let Some(mut current) = stat(peer_pid) else {
+        return Ancestry::Unknown;
+    };
+    let mut current_pid = peer_pid;
     for _ in 0..MAX_DEPTH {
-        let Some(parent) = parent_pid(current) else {
-            return Ancestry::Unknown;
-        };
+        let parent = current.parent;
         if parent == daemon_pid {
             return Ancestry::Descendant;
         }
         if parent == 0 {
             return Ancestry::Outside;
         }
-        if parent == current {
+        if parent == current_pid {
             return Ancestry::Unknown;
         }
-        current = parent;
+        let Some(parent_stat) = stat(parent) else {
+            return Ancestry::Unknown;
+        };
+        // The parent cannot have started after its child; if it did, the pid was reused.
+        if parent_stat.start > current.start {
+            return Ancestry::Unknown;
+        }
+        current_pid = parent;
+        current = parent_stat;
     }
     Ancestry::Unknown
+}
+
+/// The parent and start time of a process, from one read of `/proc/<pid>/stat`.
+fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    Some(ProcStat {
+        // Field 4 (parent) and field 22 (start time); the state is field 3, at index 0.
+        parent: fields.get(1)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
 }
 
 /// Why a role is refused, or `None` when it is allowed.
@@ -108,11 +149,6 @@ pub fn role_rejection(
     }
 }
 
-/// The parent of a process, from `/proc/<pid>/stat`.
-fn parent_pid(pid: u32) -> Option<u32> {
-    stat_field(pid, 4)?.try_into().ok()
-}
-
 /// The process's start time in clock ticks, `/proc/<pid>/stat` field 22, which identifies
 /// one process even when its pid is reused.
 fn start_time(pid: u32) -> Option<u64> {
@@ -132,11 +168,10 @@ fn stat_field(pid: u32, number: usize) -> Option<u64> {
         .ok()
 }
 
-/// The uid of the daemon itself, from the owner of its `/proc` entry.
+/// The uid of the daemon itself.
 #[must_use]
 pub fn process_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+    Some(rustix::process::geteuid().as_raw())
 }
 
 #[cfg(test)]
@@ -185,6 +220,36 @@ mod tests {
         assert_eq!(ancestry(0, me()), Ancestry::Unknown);
     }
 
+    /// A fake `/proc`: pid -> (parent, start time).
+    fn fake(entries: &[(u32, u32, u64)]) -> impl FnMut(u32) -> Option<ProcStat> {
+        let entries: Vec<_> = entries.to_vec();
+        move |pid| {
+            entries
+                .iter()
+                .find(|(candidate, _, _)| *candidate == pid)
+                .map(|(_, parent, start)| ProcStat {
+                    parent: *parent,
+                    start: *start,
+                })
+        }
+    }
+
+    #[test]
+    fn a_chain_is_a_descendant_and_a_reused_pid_is_unknown() {
+        // 100 (start 10) -> 200 (start 5) -> 300 (the daemon, start 1).
+        let real = [(100, 200, 10), (200, 300, 5), (300, 0, 1)];
+        assert_eq!(walk_with(fake(&real), 100, 300), Ancestry::Descendant);
+        // 200 exited and an unrelated process with start 20 took its pid.
+        let reused = [(100, 200, 10), (200, 300, 20), (300, 0, 1)];
+        assert_eq!(walk_with(fake(&reused), 100, 300), Ancestry::Unknown);
+    }
+
+    #[test]
+    fn a_parent_started_before_its_child_may_share_its_tick() {
+        let same_tick = [(100, 200, 10), (200, 300, 10), (300, 0, 1)];
+        assert_eq!(walk_with(fake(&same_tick), 100, 300), Ancestry::Descendant);
+    }
+
     #[test]
     fn a_descendant_may_not_claim_desktop() {
         assert!(
@@ -210,7 +275,7 @@ mod tests {
                     let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                         continue;
                     };
-                    if parent_pid(pid) == Some(parent) {
+                    if proc_stat(pid).is_some_and(|stat| stat.parent == parent) {
                         return pid;
                     }
                 }
