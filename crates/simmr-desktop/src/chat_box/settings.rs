@@ -5,14 +5,15 @@ use simmr_proto::{AgentKind, Effort, ModelId, PermissionMode, SessionConfig};
 
 use super::commands::SettingChange;
 
-/// The model a new chat starts with.
+/// The model a new chat starts with: none, which is the agent's own default.
 ///
 /// The agents topic carries each agent's real models and its default; the
-/// desktop does not subscribe to it yet, so this placeholder is sent as it is.
-pub const DEFAULT_MODEL: &str = "default";
+/// desktop does not subscribe to it yet, so the box leaves the choice to the
+/// agent until it can offer the list.
+pub const DEFAULT_MODEL: &str = "";
 
 /// What a new chat starts with: Claude Code, the placeholder model, high
-/// effort and ask-first permissions, as the boards show.
+/// effort and ask-first permissions, as the design shows.
 pub fn new_chat_defaults() -> SessionConfig {
     SessionConfig {
         agent: AgentKind::ClaudeCode,
@@ -74,9 +75,13 @@ impl SessionSettings {
         }
     }
 
-    /// The model's name in menus.
+    /// The model's name in menus; the empty id is the agent's default.
     pub fn model_name(&self) -> &str {
-        &self.model.0
+        if self.model.0.is_empty() {
+            "Default"
+        } else {
+            &self.model.0
+        }
     }
 
     /// The effort's name in menus.
@@ -109,7 +114,7 @@ pub struct EffortChoice {
     pub detail: &'static str,
 }
 
-/// Every effort level, weakest first, with the boards' copy.
+/// Every effort level, weakest first, with the design's copy.
 pub const EFFORTS: &[EffortChoice] = &[
     EffortChoice {
         effort: Effort::Minimal,
@@ -161,7 +166,7 @@ pub struct ModeChoice {
     pub detail: &'static str,
 }
 
-/// Every permission mode, most careful first, with the boards' copy.
+/// Every permission mode, most careful first, with the design's copy.
 pub const MODES: &[ModeChoice] = &[
     ModeChoice {
         mode: PermissionMode::AskFirst,
@@ -205,7 +210,7 @@ pub struct HostChoice {
 
 /// The hosts the environment menu lists.
 ///
-/// The daemon only serves the local host so far; the others are the boards'
+/// The daemon only serves the local host so far; the others are the design's
 /// entries, shown disabled until remote hosts exist.
 pub const HOSTS: &[HostChoice] = &[
     HostChoice {

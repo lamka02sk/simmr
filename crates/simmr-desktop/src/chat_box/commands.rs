@@ -113,7 +113,6 @@ impl DaemonModel {
 
 #[cfg(test)]
 mod tests {
-    use simmr_proto::HostId;
     use uuid::Uuid;
 
     use super::*;
@@ -169,17 +168,5 @@ mod tests {
                 mode: Some(PermissionMode::PlanOnly),
             }
         );
-    }
-
-    #[test]
-    fn a_local_chat_names_the_local_host() {
-        use simmr_proto::StartChat;
-        let start = StartChat {
-            command: command(),
-            host: HostId::LOCAL,
-            config: crate::chat_box::settings::new_chat_defaults(),
-            message: Message::text("hello"),
-        };
-        assert_eq!(start.host, HostId::LOCAL);
     }
 }

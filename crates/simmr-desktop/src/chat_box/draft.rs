@@ -44,9 +44,25 @@ impl Drafts {
         }
     }
 
+    /// Removes `chat`'s draft when it still holds `text`, as it does when a
+    /// sent message was accepted; returns whether it did.
+    pub fn clear_if(&mut self, chat: Option<ChatId>, text: &str) -> bool {
+        if self.get(chat) != text {
+            return false;
+        }
+        self.set(chat, "");
+        true
+    }
+
     /// Reads one chat's draft from the global store.
     pub fn read(cx: &App, chat: Option<ChatId>) -> String {
         cx.global::<Self>().get(chat).to_owned()
+    }
+
+    /// Removes one chat's draft from the global store when it still holds
+    /// `text`; returns whether it did.
+    pub fn clear_stored_if(cx: &mut App, chat: Option<ChatId>, text: &str) -> bool {
+        cx.global_mut::<Self>().clear_if(chat, text)
     }
 
     /// Writes one chat's draft to the global store.

@@ -109,6 +109,7 @@ pub struct MenuItem {
     shortcut: Option<SharedString>,
     icon: Option<AnyElement>,
     checked: bool,
+    highlighted: bool,
     disabled: bool,
     danger: bool,
     on_click: Option<crate::components::ClickHandler>,
@@ -125,6 +126,7 @@ impl MenuItem {
             shortcut: None,
             icon: None,
             checked: false,
+            highlighted: false,
             disabled: false,
             danger: false,
             on_click: None,
@@ -154,6 +156,12 @@ impl MenuItem {
     /// Shows a check mark and paints the item as the chosen one.
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+
+    /// Paints the item as the one the keyboard cursor is on.
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
         self
     }
 
@@ -191,6 +199,12 @@ impl RenderOnce for MenuItem {
         let disabled = self.disabled;
         let checked = self.checked;
         let described = self.description.is_some();
+        // The name says what the entry is and, for an explained one, what it
+        // means: a screen reader hears both lines.
+        let name: SharedString = match &self.description {
+            Some(description) => format!("{}: {description}", self.label).into(),
+            None => self.label.clone(),
+        };
         let focus = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -214,11 +228,13 @@ impl RenderOnce for MenuItem {
             .text_color(if self.danger {
                 palette.accent
             } else if disabled {
-                palette.muted
+                palette.faint
             } else {
                 palette.ink
             })
-            .when(checked, |item| item.bg(palette.selected))
+            .when(checked || self.highlighted, |item| {
+                item.bg(palette.selected)
+            })
             .when(!disabled, |item| {
                 item.hover(move |style| style.bg(palette.selected))
             })
@@ -241,12 +257,18 @@ impl RenderOnce for MenuItem {
                         column.child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(palette.muted)
+                                .text_color(if disabled {
+                                    palette.faint
+                                } else {
+                                    palette.muted
+                                })
                                 .child(description),
                         )
                     }),
             )
-            .aria_label(self.label)
+            .role(gpui_kit::Role::MenuItemRadio)
+            .aria_selected(checked)
+            .aria_label(name)
             .when_some(self.shortcut, |item, shortcut| {
                 item.child(
                     div()

@@ -47,6 +47,9 @@ impl Send {
 }
 
 /// Where the last send is in its life.
+///
+/// The chat it went to is part of the state: the box follows the daemon's
+/// selection, and a reply can arrive after the user moved on.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum SendState {
     /// Nothing is waiting: nothing was sent, or the last one was accepted.
@@ -56,22 +59,33 @@ pub enum SendState {
     Pending {
         /// The command's id.
         command: CommandId,
+        /// The chat it went to; None is the New chat box.
+        chat: Option<ChatId>,
         /// The text sent, kept to compare against the draft.
         text: String,
-        /// Whether a turn was running when it was sent.
-        queued: bool,
     },
     /// The daemon refused it; the text stayed in the box.
     Failed {
         /// The command's id, reused by a retry.
         command: CommandId,
+        /// The chat it went to; None is the New chat box.
+        chat: Option<ChatId>,
         /// The text sent.
         text: String,
-        /// Whether a turn was running when it was sent.
-        queued: bool,
         /// Why it failed.
         error: String,
     },
+}
+
+/// What an accepted send leaves behind, so the caller can clear what it stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceptedSend {
+    /// The chat the message went to; None is the New chat box.
+    pub chat: Option<ChatId>,
+    /// The text sent.
+    pub text: String,
+    /// Whether the box was showing that chat and cleared its draft.
+    pub cleared: bool,
 }
 
 /// Where the last compact is in its life.
@@ -100,6 +114,8 @@ pub struct ComposerModel {
     settings: SessionSettings,
     send: SendState,
     compact: CompactState,
+    /// The chat whose running turn a sent message joined, until it ends.
+    queued_chat: Option<ChatId>,
 }
 
 impl ComposerModel {
@@ -111,6 +127,7 @@ impl ComposerModel {
             settings: SessionSettings::default(),
             send: SendState::Idle,
             compact: CompactState::Idle,
+            queued_chat: None,
         }
     }
 
@@ -121,16 +138,20 @@ impl ComposerModel {
 
     /// Points the model at another chat with the draft that chat holds.
     ///
-    /// A command still waiting on the previous chat is forgotten: its outcome
-    /// belongs to that chat's box, and this one starts clean.
+    /// A send still waiting is kept: its reply names its chat, and an accepted
+    /// one clears that chat's stored draft even after the user moved on. The
+    /// settings of the chat being left are dropped with it, so the New chat
+    /// box always shows the defaults.
     pub fn follow(&mut self, chat: Option<ChatId>, draft: impl Into<String>) {
         if self.chat == chat {
             return;
         }
         self.chat = chat;
         self.draft = draft.into();
-        self.send = SendState::Idle;
         self.compact = CompactState::Idle;
+        if chat.is_none() {
+            self.settings = SessionSettings::default();
+        }
     }
 
     /// The text in the box.
@@ -173,18 +194,32 @@ impl ComposerModel {
         &self.send
     }
 
-    /// Whether the last send joined a running turn.
+    /// Whether a sent message waits behind the running turn of the open chat.
+    ///
+    /// It holds after the daemon accepts the message: what it waits for is the
+    /// turn, not the reply.
     pub fn queued(&self) -> bool {
-        matches!(
-            &self.send,
-            SendState::Pending { queued: true, .. } | SendState::Failed { queued: true, .. }
-        )
+        self.chat.is_some() && self.queued_chat == self.chat
+    }
+
+    /// The running turn of the open chat ended, so nothing is queued behind it.
+    pub fn turn_ended(&mut self) {
+        if self.queued_chat == self.chat {
+            self.queued_chat = None;
+        }
     }
 
     /// Why the last send failed, until another one replaces it.
+    ///
+    /// Only for the chat it went to: a failure in another chat is not shown
+    /// here.
     pub fn send_error(&self) -> Option<&str> {
         match &self.send {
-            SendState::Failed { error, .. } => Some(error),
+            SendState::Failed {
+                error,
+                chat: failed,
+                ..
+            } if *failed == self.chat => Some(error),
             _ => None,
         }
     }
@@ -207,10 +242,13 @@ impl ComposerModel {
             } if failed == &text => *command,
             _ => CommandId::generate(),
         };
+        if running && let Some(chat) = self.chat {
+            self.queued_chat = Some(chat);
+        }
         self.send = SendState::Pending {
             command,
+            chat: self.chat,
             text: text.clone(),
-            queued: running,
         };
         match self.chat {
             Some(chat) => Some(Send::Message {
@@ -229,41 +267,48 @@ impl ComposerModel {
 
     /// Records that `command` was accepted.
     ///
-    /// Clears the draft when it still holds the text sent, and returns
-    /// whether it did: text typed after sending is kept.
-    pub fn accepted(&mut self, command: CommandId) -> bool {
+    /// Returns the chat and text it carried. The draft is cleared only when
+    /// the box still shows that chat and holds exactly the text sent: text
+    /// typed after sending, or another chat's draft, is kept.
+    pub fn accepted(&mut self, command: CommandId) -> Option<AcceptedSend> {
         let SendState::Pending {
             command: pending,
+            chat,
             text,
-            ..
         } = &self.send
         else {
-            return false;
+            return None;
         };
         if *pending != command {
-            return false;
+            return None;
         }
-        let cleared = self.draft.trim_end() == text;
+        let chat = *chat;
+        let text = text.clone();
+        let cleared = self.chat == chat && self.draft.trim_end() == text;
         if cleared {
             self.draft.clear();
         }
         self.send = SendState::Idle;
-        cleared
+        Some(AcceptedSend {
+            chat,
+            text,
+            cleared,
+        })
     }
 
     /// Records that `command` failed, keeping the draft and the id for a retry.
     pub fn failed(&mut self, command: CommandId, error: impl Into<String>) {
         if let SendState::Pending {
             command: pending,
+            chat,
             text,
-            queued,
         } = &self.send
             && *pending == command
         {
             self.send = SendState::Failed {
                 command,
+                chat: *chat,
                 text: text.clone(),
-                queued: *queued,
                 error: error.into(),
             };
         }
@@ -323,6 +368,10 @@ mod tests {
         ChatId::from_uuid(Uuid::from_u128(9))
     }
 
+    fn other_chat() -> ChatId {
+        ChatId::from_uuid(Uuid::from_u128(10))
+    }
+
     fn command() -> CommandId {
         CommandId::from_uuid(Uuid::from_u128(4))
     }
@@ -373,7 +422,8 @@ mod tests {
         };
         assert_eq!(sent_command(&retry), sent_command(&sent));
 
-        assert!(model.accepted(sent_command(&retry)));
+        let accepted = model.accepted(sent_command(&retry)).expect("an accept");
+        assert!(accepted.cleared);
         assert_eq!(model.draft(), "");
         assert_eq!(model.send_state(), &SendState::Idle);
         assert_eq!(model.send_error(), None);
@@ -386,7 +436,8 @@ mod tests {
             panic!("a send");
         };
         model.set_draft("hello, more");
-        assert!(!model.accepted(sent_command(&sent)));
+        let accepted = model.accepted(sent_command(&sent)).expect("an accept");
+        assert!(!accepted.cleared);
         assert_eq!(model.draft(), "hello, more");
     }
 
@@ -394,7 +445,7 @@ mod tests {
     fn an_outcome_for_another_command_is_ignored() {
         let mut model = ComposerModel::new(Some(chat()), "hello");
         assert!(model.send(false).is_some());
-        assert!(!model.accepted(command()));
+        assert!(model.accepted(command()).is_none());
         assert!(matches!(model.send_state(), SendState::Pending { .. }));
         model.failed(command(), "not mine");
         assert_eq!(model.send_error(), None);
@@ -405,6 +456,17 @@ mod tests {
         let mut model = ComposerModel::new(Some(chat()), "hello");
         assert!(model.send(true).is_some());
         assert!(model.queued());
+        // The hint outlives the daemon's reply: the turn is what it waits for.
+        model.turn_ended();
+        assert!(!model.queued());
+    }
+
+    #[test]
+    fn a_queued_send_belongs_to_its_chat() {
+        let mut model = ComposerModel::new(Some(chat()), "hello");
+        assert!(model.send(true).is_some());
+        model.follow(Some(other_chat()), String::new());
+        assert!(!model.queued(), "another chat does not show it");
     }
 
     #[test]
@@ -452,17 +514,32 @@ mod tests {
     }
 
     #[test]
-    fn following_another_chat_swaps_the_draft_and_forgets_the_send() {
+    fn following_another_chat_swaps_the_draft_and_keeps_the_waiting_send() {
         let mut model = ComposerModel::new(Some(chat()), "hello");
-        assert!(model.send(false).is_some());
-        model.follow(None, "new chat draft");
-        assert_eq!(model.chat(), None);
-        assert_eq!(model.draft(), "new chat draft");
-        assert_eq!(model.send_state(), &SendState::Idle);
+        let Some(sent) = model.send(false) else {
+            panic!("a send");
+        };
+        model.follow(Some(other_chat()), "other draft");
+        assert_eq!(model.chat(), Some(other_chat()));
+        assert_eq!(model.draft(), "other draft");
+        assert!(matches!(model.send_state(), SendState::Pending { .. }));
+        // The reply still knows where the message went.
+        let accepted = model.accepted(sent_command(&sent)).expect("an accept");
+        assert_eq!(accepted.chat, Some(chat()));
+        assert!(!accepted.cleared, "another chat is showing");
         // The same chat keeps everything, as the route change re-reads it.
         model.set_draft("kept");
-        model.follow(None, "ignored");
+        model.follow(Some(other_chat()), "ignored");
         assert_eq!(model.draft(), "kept");
+    }
+
+    #[test]
+    fn a_new_chat_starts_from_the_defaults() {
+        let mut model = ComposerModel::new(Some(chat()), "");
+        model.apply_setting(&SettingChange::Effort(Effort::Low));
+        model.apply_setting(&SettingChange::Mode(PermissionMode::PlanOnly));
+        model.follow(None, String::new());
+        assert_eq!(model.settings(), &SessionSettings::default());
     }
 
     #[test]

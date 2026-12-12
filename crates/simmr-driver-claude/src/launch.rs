@@ -54,7 +54,11 @@ pub fn args(
     .into_iter()
     .map(OsString::from)
     .collect();
-    if let Some(model) = &spec.model {
+    // An empty model id means the agent's own default: the flag is left out
+    // rather than passing an empty value.
+    if let Some(model) = &spec.model
+        && !model.0.is_empty()
+    {
         push_pair(&mut args, "--model", &model.0);
     }
     push_pair(&mut args, "--permission-mode", mode_arg(spec.mode));
@@ -253,6 +257,14 @@ mod tests {
         let args = strings(&spec, None);
         assert_eq!(after(&args, "--resume"), Some("abc"));
         assert!(args.iter().any(|arg| arg == "--fork-session"));
+    }
+
+    #[test]
+    fn an_empty_model_leaves_the_choice_to_the_agent() {
+        let mut spec = spec();
+        spec.model = Some(simmr_proto::ModelId(String::new()));
+        let args = strings(&spec, None);
+        assert!(!args.iter().any(|arg| arg == "--model"));
     }
 
     #[test]

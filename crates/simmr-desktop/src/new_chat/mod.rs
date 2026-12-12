@@ -15,7 +15,7 @@ use simmr_ui::{FONT_DISPLAY, palette};
 use crate::chat_box::ChatBox;
 use crate::shell::{MainContext, MainSurface};
 
-/// The greeting's line, exactly as the boards write it.
+/// The greeting's line, exactly as the design writes it.
 const GREETING: &str = "what do you need.";
 
 /// The New chat screen: a place for Tofu, the greeting and the chat box.
@@ -41,17 +41,20 @@ impl NewChatScreen {
 impl MainSurface for NewChatScreen {
     fn render(&self, _context: &MainContext, _window: &mut Window, cx: &mut App) -> AnyElement {
         let palette = palette(cx);
+        // Anchored at the top: a growing draft then extends downwards instead
+        // of shifting the greeting and Tofu's place up.
         v_flex()
             .id("new-chat")
             .size_full()
             .items_center()
-            .justify_center()
+            .justify_start()
             .gap(px(20.))
             .px_6()
+            .pt(px(180.))
             .pb(px(96.))
             .child(
                 // Tofu's place: the drawing is a separate package. The slot
-                // keeps the boards' size so the greeting below does not move
+                // keeps the design's size so the greeting below does not move
                 // when the drawing arrives.
                 div().id("tofu-slot").w(px(104.)).h(px(104.)).flex_none(),
             )
@@ -74,6 +77,7 @@ impl MainSurface for NewChatScreen {
                     .w_full()
                     .flex()
                     .justify_center()
+                    .mt(px(8.))
                     .child(self.chat_box.clone()),
             )
             .into_any_element()

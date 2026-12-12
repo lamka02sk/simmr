@@ -13,17 +13,20 @@ pub fn context_percent(context: ContextUse) -> u32 {
     u32::try_from(percent.min(100)).unwrap_or(100)
 }
 
-/// A token count as the boards write it: `948`, `76k`, `1.5M`.
+/// A token count as the design write it: `948`, `76k`, `1.5M`.
 pub fn format_tokens(tokens: u64) -> String {
     if tokens < 1_000 {
         return tokens.to_string();
     }
-    let (unit, suffix): (u64, &str) = if tokens < 1_000_000 {
-        (1_000, "k")
+    // Rounded to one decimal, so 999_950 is 1M and never 1000k.
+    let scaled = |unit: u64| (u128::from(tokens) * 10 + u128::from(unit) / 2) / u128::from(unit);
+    let (tenths, suffix) = if scaled(1_000) >= 10_000 {
+        (scaled(1_000_000), "M")
+    } else if tokens < 1_000_000 {
+        (scaled(1_000), "k")
     } else {
-        (1_000_000, "M")
+        (scaled(1_000_000), "M")
     };
-    let tenths = (u128::from(tokens) * 10 + u128::from(unit) / 2) / u128::from(unit);
     let whole = tenths / 10;
     let fraction = tenths % 10;
     if fraction == 0 {
@@ -85,6 +88,7 @@ mod tests {
         assert_eq!(format_tokens(1_500), "1.5k");
         assert_eq!(format_tokens(76_000), "76k");
         assert_eq!(format_tokens(999_500), "999.5k");
+        assert_eq!(format_tokens(999_950), "1M");
         assert_eq!(format_tokens(2_400_000), "2.4M");
     }
 

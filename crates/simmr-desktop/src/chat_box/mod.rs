@@ -1,6 +1,6 @@
 //! The chat box: the composer the New chat and Chat routes show.
 //!
-//! It is a growing text area with the boards' row of controls under it: the
+//! It is a growing text area with the design's row of controls under it: the
 //! attach placeholder, the model, effort, permission and environment menus,
 //! the context meter with the chat's stats, and send. The first message of a
 //! new chat starts one; a message in an open chat goes to it. When a turn is
@@ -28,7 +28,7 @@
 //! ```
 //!
 //! The parent owns width and placement: the box fills its parent up to 680px,
-//! the chat column width of the boards. Drafts live in a global store keyed by
+//! the chat column width of the design. Drafts live in a global store keyed by
 //! chat, so a route change keeps what was typed.
 
 mod commands;
@@ -37,6 +37,7 @@ mod draft;
 mod settings;
 mod stats;
 
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::progress::ProgressCircle;
@@ -47,8 +48,10 @@ use gpui_kit::{
     KeyDownEvent, Render, Role, SharedString, Subscription, TestSupportExt as _, Window, div, px,
     relative,
 };
-use simmr_proto::{ChatId, ChatStats, CommandId, ContextUse, SessionState};
-use simmr_ui::components::{Button, Menu, MenuItem, MenuSection, MenuSeparator};
+use simmr_proto::{
+    ChatId, ChatStats, CommandId, ContextUse, Effort, ModelId, PermissionMode, SessionState,
+};
+use simmr_ui::components::{Menu, MenuItem, MenuSeparator};
 use simmr_ui::theme::tokens;
 use simmr_ui::{FONT_BODY, box_shadow, palette};
 
@@ -64,11 +67,23 @@ use settings::local_host;
 /// The tallest the text area grows before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
 
-/// The shortest it is: the boards' two rows.
+/// The shortest it is: the design's two rows.
 const MIN_INPUT_ROWS: usize = 2;
 
-/// The chat column width of the boards.
+/// The chat column width of the design.
 const BOX_WIDTH: f32 = 680.;
+
+/// The padding inside the chat box.
+const CARD_PADDING: f32 = 8.;
+
+/// The gap between the chat box's rows.
+const CARD_GAP: f32 = 6.;
+
+/// The height of the controls row under the text area.
+const CONTROLS_HEIGHT: f32 = 28.;
+
+/// The height of one line under the controls, error or queued.
+const FEEDBACK_LINE: f32 = 18.;
 
 /// The menus the box opens above the controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +126,7 @@ impl MenuKind {
         }
     }
 
-    /// The menu's width on the boards.
+    /// The menu's width in the design.
     fn width(self) -> f32 {
         match self {
             Self::Attach => 224.,
@@ -135,7 +150,7 @@ impl MenuKind {
         }
     }
 
-    /// Whether the trigger draws an outline; the board leaves it off for the
+    /// Whether the trigger draws an outline; the design leaves it off for the
     /// environment and the stats.
     fn bordered(self) -> bool {
         !matches!(self, Self::Environment | Self::Stats)
@@ -159,7 +174,7 @@ enum Press {
     Insert,
 }
 
-/// What pressing a key does, given what the boards bind.
+/// What pressing a key does, given what the design binds.
 fn press_of(shift: bool, secondary: bool) -> Press {
     if shift || secondary {
         Press::Insert
@@ -168,7 +183,7 @@ fn press_of(shift: bool, secondary: bool) -> Press {
     }
 }
 
-/// The text area's placeholder: the boards' words for each route.
+/// The text area's placeholder: the design's words for each route.
 fn placeholder_for(chat: Option<ChatId>) -> &'static str {
     match chat {
         None => "type it, or say it.",
@@ -187,9 +202,13 @@ pub struct ChatBox {
     /// The chat whose view last filled the settings, so a late snapshot still
     /// lands once.
     synced_settings: Option<ChatId>,
-    /// A settings change sent to the daemon and not answered yet; the chat's
-    /// view must not overwrite the shown value until it is.
-    configure: Option<CommandId>,
+    /// Settings changes sent to the daemon and not answered yet; the chat's
+    /// view must not overwrite the shown values until they are.
+    configure: Vec<CommandId>,
+    /// The entry the keyboard cursor is on in the open menu.
+    menu_index: usize,
+    /// Whether the text area has the focus, for its ring.
+    input_focused: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -219,7 +238,9 @@ impl ChatBox {
                 open_menu: None,
                 menu_focus: cx.focus_handle(),
                 synced_settings: None,
-                configure: None,
+                configure: Vec::new(),
+                menu_index: 0,
+                input_focused: false,
                 _subscriptions: Vec::new(),
             };
             this._subscriptions
@@ -230,6 +251,18 @@ impl ChatBox {
                     if let Some(chat_box) = weak.upgrade() {
                         chat_box.update(cx, |chat_box, cx| {
                             chat_box.sync_from_daemon(daemon, window, cx);
+                        });
+                    }
+                }));
+            // Focus leaving the open menu - Tab, a click elsewhere - closes
+            // it and comes back to the text area.
+            let weak = cx.entity().downgrade();
+            let menu_focus = this.menu_focus.clone();
+            this._subscriptions
+                .push(window.on_focus_out(&menu_focus, cx, move |_, window, cx| {
+                    if let Some(chat_box) = weak.upgrade() {
+                        chat_box.update(cx, |chat_box, cx| {
+                            chat_box.close_menu(window, cx);
                         });
                     }
                 }));
@@ -273,12 +306,14 @@ impl ChatBox {
                 self.send(cx);
             }
             InputEvent::Focus => {
+                self.input_focused = true;
                 // Focus moved back to the text area: a menu left open would
                 // cover what is typed next.
                 if self.open_menu.take().is_some() {
                     cx.notify();
                 }
             }
+            InputEvent::Blur => self.input_focused = false,
             _ => {}
         }
     }
@@ -338,11 +373,20 @@ impl ChatBox {
     }
 
     /// Opens `kind`, or closes it when it is the open one.
+    ///
+    /// The keyboard cursor starts on the current value when the menu has one,
+    /// else on the first entry, and the menu takes the focus.
     fn toggle_menu(&mut self, kind: MenuKind, window: &mut Window, cx: &mut Context<Self>) {
         if self.open_menu == Some(kind) {
             self.open_menu = None;
         } else {
             self.open_menu = Some(kind);
+            let entries = self.entries(kind, cx);
+            self.menu_index = entries
+                .iter()
+                .position(|entry| entry.checked && !entry.disabled)
+                .or_else(|| Self::selectable(&entries).first().copied())
+                .unwrap_or(0);
             window.focus(&self.menu_focus, cx);
         }
         cx.notify();
@@ -358,19 +402,33 @@ impl ChatBox {
     }
 
     /// Applies a menu choice: locally now, and to the chat if one is open.
+    ///
+    /// A change for an open chat is only shown once it went out: without a
+    /// daemon it is dropped, so the menus keep showing the chat's own
+    /// settings.
     fn choose(&mut self, change: SettingChange, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.apply_setting(&change);
-        if let Some(chat) = self.model.chat() {
-            let command = CommandId::generate();
-            self.configure = Some(command);
-            self.daemon.update(cx, |daemon, cx| {
-                daemon.configure_session(command, chat, change, cx);
-            });
+        match self.model.chat() {
+            Some(chat) => {
+                if self.daemon.read(cx).commands().is_none() {
+                    self.close_menu(window, cx);
+                    return;
+                }
+                let command = CommandId::generate();
+                self.configure.push(command);
+                self.model.apply_setting(&change);
+                self.daemon.update(cx, |daemon, cx| {
+                    daemon.configure_session(command, chat, change, cx);
+                });
+            }
+            None => self.model.apply_setting(&change),
         }
         self.close_menu(window, cx);
     }
 
     /// Requests a compact of the open chat.
+    ///
+    /// Without a daemon nothing can go out, so the request is answered here
+    /// with a calm error instead of staying pending.
     fn compact(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.model.chat() else {
             return;
@@ -378,8 +436,13 @@ impl ChatBox {
         let Some(compact) = self.model.compact() else {
             return;
         };
-        self.daemon
-            .update(cx, |daemon, cx| daemon.compact(compact.command, chat, cx));
+        if self.daemon.read(cx).commands().is_none() {
+            self.model
+                .compact_failed(compact.command, "the daemon is not connected");
+        } else {
+            self.daemon
+                .update(cx, |daemon, cx| daemon.compact(compact.command, chat, cx));
+        }
         cx.notify();
     }
 
@@ -394,11 +457,11 @@ impl ChatBox {
         // notification, and following it must not drop the waiting command.
         let settled = {
             let daemon = daemon.read(cx);
-            let wanted = [
+            let mut wanted = vec![
                 pending_command(self.model.send_state()),
                 pending_command_for_compact(self.model.compact_state()),
-                self.configure,
             ];
+            wanted.extend(self.configure.iter().copied().map(Some));
             daemon
                 .command_outcomes()
                 .iter()
@@ -415,23 +478,26 @@ impl ChatBox {
         for (command, result) in settled {
             match result {
                 Ok(()) => {
-                    if self.model.accepted(command) {
-                        Drafts::write(cx, self.model.chat(), "");
-                        self.composer
-                            .update(cx, |state, cx| state.set_value("", window, cx));
+                    if let Some(accepted) = self.model.accepted(command) {
+                        // The reply can arrive after the user moved to another
+                        // chat: clear the draft stored for the chat it went to
+                        // when it still holds the text sent.
+                        Drafts::clear_stored_if(cx, accepted.chat, &accepted.text);
+                        if accepted.cleared {
+                            self.composer
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                        }
                     }
                     self.model.compact_accepted(command);
-                    if self.configure == Some(command) {
-                        self.configure = None;
-                    }
+                    self.configure.retain(|id| *id != command);
                 }
                 Err(error) => {
                     self.model.failed(command, error.as_str());
                     self.model.compact_failed(command, error.as_str());
-                    if self.configure == Some(command) {
+                    if self.configure.contains(&command) {
                         // The change was refused: show the chat's own settings
                         // again on the next pass.
-                        self.configure = None;
+                        self.configure.retain(|id| *id != command);
                         self.synced_settings = None;
                     }
                 }
@@ -440,6 +506,9 @@ impl ChatBox {
         }
 
         let selected = daemon.read(cx).selected();
+        if !self.running(cx) {
+            self.model.turn_ended();
+        }
         if selected != self.model.chat() {
             let draft = Drafts::read(cx, selected);
             self.model.follow(selected, draft.clone());
@@ -455,7 +524,7 @@ impl ChatBox {
         // A chat's view carries the settings the menus show; a late snapshot
         // fills them once the chat is open.
         if let Some(chat) = selected
-            && self.configure.is_none()
+            && self.configure.is_empty()
             && self.synced_settings != Some(chat)
             && let Some(config) = daemon
                 .read(cx)
@@ -475,6 +544,7 @@ impl ChatBox {
         kind: MenuKind,
         icon: Option<IconName>,
         label: Option<SharedString>,
+        accessible: String,
         cx: &mut Context<Self>,
     ) -> KitButton {
         let palette = palette(cx);
@@ -486,6 +556,7 @@ impl ChatBox {
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .aria_expanded(open)
+            .accessibility_label(accessible)
             .when(open, |button| button.bg(palette.selected))
             .when(kind.bordered(), |button| {
                 button.border_1().border_color(palette.border)
@@ -503,6 +574,30 @@ impl ChatBox {
         }
     }
 
+    /// The text area, with the accent ring the design gives it while focused.
+    fn render_input(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = palette(cx);
+        div()
+            .rounded(tokens::RADIUS.field)
+            .border_2()
+            .border_color(if self.input_focused {
+                palette.accent
+            } else {
+                palette.panel
+            })
+            .child(
+                Textarea::new(&self.composer)
+                    .appearance(false)
+                    .bordered(false)
+                    .aria_label("Message Tofu")
+                    .text_size(tokens::CHAT_TEXT.size)
+                    .line_height(tokens::CHAT_TEXT.line_height)
+                    .px(px(6.))
+                    .py(px(4.)),
+            )
+            .into_any_element()
+    }
+
     /// The controls under the text area.
     fn render_controls(
         &self,
@@ -512,30 +607,49 @@ impl ChatBox {
     ) -> AnyElement {
         let palette = palette(cx);
         let settings = self.model.settings();
-        let percent = context.map(stats::context_percent).unwrap_or(0);
         let local = local_host();
+        let context_name = match context {
+            Some(context) => format!(
+                "Context {}% used. Chat stats",
+                stats::context_percent(context)
+            ),
+            None => "Context not reported yet. Chat stats".to_owned(),
+        };
         h_flex()
             .id("chat-box-controls")
             .flex_wrap()
             .items_center()
             .gap(px(6.))
-            .child(self.menu_trigger(MenuKind::Attach, Some(IconName::File), None, cx))
+            .child(self.menu_trigger(
+                MenuKind::Attach,
+                Some(IconName::File),
+                None,
+                "Attach".to_owned(),
+                cx,
+            ))
             .child(self.menu_trigger(
                 MenuKind::Model,
                 None,
                 Some(settings.model_name().to_owned().into()),
+                format!(
+                    "Model: {} through {}",
+                    settings.model_name(),
+                    settings.agent_name()
+                ),
                 cx,
             ))
             .child(self.menu_trigger(
                 MenuKind::Effort,
                 Some(IconName::ChartPie),
                 Some(settings.effort_name().into()),
+                format!("Effort: {}", settings.effort_name()),
                 cx,
             ))
             .child(self.menu_trigger(
                 MenuKind::Permissions,
                 None,
                 Some(settings.mode_name().into()),
+                format!("Permissions: {}", settings.mode_name()),
                 cx,
             ))
             .child(div().flex_1())
@@ -543,35 +657,49 @@ impl ChatBox {
                 MenuKind::Environment,
                 Some(IconName::Cpu),
                 Some(local.name.into()),
+                format!("Environment: {}", local.name),
                 cx,
             ))
-            .child(
-                KitButton::new(MenuKind::Stats.id())
+            .child({
+                let button = KitButton::new(MenuKind::Stats.id())
                     .ghost()
                     .h(tokens::CONTROL.control)
                     .w(tokens::CONTROL.control)
                     .rounded(tokens::RADIUS.control)
-                    .icon(
-                        ProgressCircle::new("chat-box-stats-ring")
-                            .value(percent as f32)
-                            .color(palette.ink),
-                    )
-                    .accessibility_label(format!("Context {percent}% used. Chat stats"))
+                    .accessibility_label(context_name)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_menu(MenuKind::Stats, window, cx);
-                    })),
-            )
-            .child(Button::icon("chat-box-dictate", IconName::Mic, "Dictate").disabled())
-            .child({
-                let mut send = Button::new("chat-box-send")
-                    .send()
-                    .icon_before(IconName::ArrowUp)
-                    .accessibility_label("Send");
-                if !can_send {
-                    send = send.disabled();
+                    }));
+                match context {
+                    Some(context) => button.icon(
+                        ProgressCircle::new("chat-box-stats-ring")
+                            .value(stats::context_percent(context) as f32)
+                            .color(palette.ink),
+                    ),
+                    // No numbers yet: a plain mark instead of an empty ring.
+                    None => button.icon(IconName::ChartPie),
                 }
-                send.on_click(cx.listener(|this, _, _, cx| this.send(cx)))
             })
+            .child(
+                KitButton::new("chat-box-dictate")
+                    .ghost()
+                    .h(px(28.))
+                    .w(px(28.))
+                    .icon(Icon::new(IconName::Mic).text_color(palette.off))
+                    .accessibility_label("Dictate")
+                    .disabled(true),
+            )
+            .child(
+                KitButton::new("chat-box-send")
+                    .primary()
+                    .h(px(32.))
+                    .w(px(32.))
+                    .rounded(tokens::RADIUS.field)
+                    .icon(IconName::ArrowUp)
+                    .accessibility_label("Send")
+                    .disabled(!can_send)
+                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+            )
             .into_any_element()
     }
 
@@ -584,6 +712,7 @@ impl ChatBox {
             .role(Role::Alert)
             .test_support()
             .aria_label(text.clone())
+            .h(px(FEEDBACK_LINE))
             .gap_2()
             .px(px(6.))
             .text_size(tokens::META.size)
@@ -598,6 +727,8 @@ impl ChatBox {
         let text = "queued; it joins the running turn.";
         h_flex()
             .id("chat-box-queued")
+            .h(px(FEEDBACK_LINE))
+            .test_support()
             .gap(px(6.))
             .px(px(6.))
             .text_size(tokens::META.size)
@@ -651,6 +782,12 @@ impl ChatBox {
             )
             .child(
                 div()
+                    .id("chat-box-stats-meter")
+                    .role(Role::Meter)
+                    .aria_label("Context used")
+                    .aria_numeric_value(f64::from(percent))
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(100.)
                     .mx(px(8.))
                     .mt(px(6.))
                     .h(px(6.))
@@ -719,12 +856,15 @@ impl ChatBox {
         };
         let this = cx.entity();
         let mut item = MenuItem::new("chat-box-compact", label)
-            .icon(Icon::new(IconName::ChevronsUpDown).xsmall());
+            .icon(Icon::new(IconName::ChevronsUpDown).xsmall())
+            .highlighted(self.menu_index == 0);
         if disabled {
             item = item.disabled();
         } else {
-            item = item.on_click(move |_, _, cx| {
-                this.update(cx, |chat_box, cx| chat_box.compact(cx));
+            item = item.on_click(move |_, window, cx| {
+                this.update(cx, |chat_box, cx| {
+                    chat_box.activate(MenuChoice::Compact, window, cx);
+                });
             });
         }
         menu = menu.child(item);
@@ -754,106 +894,213 @@ impl ChatBox {
         menu
     }
 
+    /// The entries of `kind`, as both the pointer and the keyboard see them.
+    fn entries(&self, kind: MenuKind, _cx: &App) -> Vec<MenuEntry> {
+        let settings = self.model.settings();
+        match kind {
+            MenuKind::Attach => ATTACH_ITEMS
+                .iter()
+                .enumerate()
+                .map(|(index, (icon, label))| MenuEntry {
+                    id: format!("chat-box-attach-{index}"),
+                    label: (*label).to_owned(),
+                    detail: None,
+                    icon: Some(icon.clone()),
+                    checked: false,
+                    disabled: true,
+                    choice: MenuChoice::Inert,
+                })
+                .collect(),
+            MenuKind::Model => vec![MenuEntry {
+                id: format!("chat-box-model-{}", entry_slug(settings.model_name())),
+                label: settings.model_name().to_owned(),
+                detail: None,
+                icon: None,
+                checked: true,
+                disabled: false,
+                choice: MenuChoice::Model(settings.model.clone()),
+            }],
+            MenuKind::Effort => EFFORTS
+                .iter()
+                .map(|choice| MenuEntry {
+                    id: format!("chat-box-effort-{}", entry_slug(choice.name)),
+                    label: choice.name.to_owned(),
+                    detail: Some(choice.detail),
+                    icon: None,
+                    checked: settings.effort == Some(choice.effort),
+                    disabled: false,
+                    choice: MenuChoice::Effort(choice.effort),
+                })
+                .collect(),
+            MenuKind::Permissions => MODES
+                .iter()
+                .map(|choice| MenuEntry {
+                    id: format!("chat-box-mode-{}", entry_slug(choice.name)),
+                    label: choice.name.to_owned(),
+                    detail: Some(choice.detail),
+                    icon: None,
+                    checked: settings.mode == choice.mode,
+                    disabled: false,
+                    choice: MenuChoice::Mode(choice.mode),
+                })
+                .collect(),
+            MenuKind::Environment => HOSTS
+                .iter()
+                .map(|host| MenuEntry {
+                    id: format!("chat-box-host-{}", entry_slug(host.name)),
+                    label: host.name.to_owned(),
+                    detail: Some(host.detail),
+                    icon: None,
+                    checked: host.local,
+                    disabled: !host.local,
+                    choice: MenuChoice::Host(host.name),
+                })
+                .collect(),
+            MenuKind::Stats => {
+                let (label, disabled) = match self.model.compact_state() {
+                    CompactState::Pending(_) => ("Compacting…", true),
+                    _ => ("Compact now", self.model.chat().is_none()),
+                };
+                vec![MenuEntry {
+                    id: "chat-box-compact".to_owned(),
+                    label: label.to_owned(),
+                    detail: None,
+                    icon: None,
+                    checked: false,
+                    disabled,
+                    choice: MenuChoice::Compact,
+                }]
+            }
+        }
+    }
+
+    /// The selectable entry indices of `entries`, in order.
+    fn selectable(entries: &[MenuEntry]) -> Vec<usize> {
+        (0..entries.len())
+            .filter(|index| !entries[*index].disabled)
+            .collect()
+    }
+
+    /// Moves the keyboard cursor `step` entries on, wrapping and skipping the
+    /// disabled ones.
+    fn step_selection(&mut self, entries: &[MenuEntry], step: isize) {
+        let selectable = Self::selectable(entries);
+        if selectable.is_empty() {
+            return;
+        }
+        let current = selectable
+            .iter()
+            .position(|index| *index == self.menu_index)
+            .unwrap_or(0) as isize;
+        let next = (current + step).rem_euclid(selectable.len() as isize) as usize;
+        self.menu_index = selectable[next];
+    }
+
+    /// Runs the entry the keyboard cursor is on.
+    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.open_menu else {
+            return;
+        };
+        let entries = self.entries(kind, cx);
+        let Some(entry) = entries.get(self.menu_index) else {
+            return;
+        };
+        if entry.disabled {
+            return;
+        }
+        let choice = entry.choice.clone();
+        self.activate(choice, window, cx);
+    }
+
+    /// Runs one menu entry.
+    fn activate(&mut self, choice: MenuChoice, window: &mut Window, cx: &mut Context<Self>) {
+        match choice {
+            MenuChoice::Inert => {}
+            MenuChoice::Model(model) => self.choose(SettingChange::Model(model), window, cx),
+            MenuChoice::Effort(effort) => self.choose(SettingChange::Effort(effort), window, cx),
+            MenuChoice::Mode(mode) => self.choose(SettingChange::Mode(mode), window, cx),
+            MenuChoice::Host(_) => self.close_menu(window, cx),
+            MenuChoice::Compact => self.compact(cx),
+        }
+    }
+
+    /// Keys while a menu is open: the menu keeps the focus, wraps at the ends,
+    /// skips disabled entries, and Tab gives the text area its focus back.
+    fn on_box_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        eprintln!("box key: {:?}", event.keystroke);
+        let Some(kind) = self.open_menu else {
+            return;
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                self.close_menu(window, cx);
+            }
+            "up" | "down" => {
+                cx.stop_propagation();
+                let entries = self.entries(kind, cx);
+                let step = if event.keystroke.key == "down" { 1 } else { -1 };
+                self.step_selection(&entries, step);
+                cx.notify();
+            }
+            "enter" | "space" => {
+                cx.stop_propagation();
+                self.activate_selected(window, cx);
+            }
+            "tab" => {
+                cx.stop_propagation();
+                self.close_menu(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// One menu entry as a row.
+    fn menu_item(&self, entry: &MenuEntry, index: usize, cx: &mut Context<Self>) -> MenuItem {
+        let mut item = MenuItem::new(entry.id.clone(), entry.label.clone())
+            .checked(entry.checked)
+            .highlighted(index == self.menu_index);
+        if let Some(detail) = entry.detail {
+            item = item.description(detail);
+        }
+        if let Some(icon) = &entry.icon {
+            item = item.icon(Icon::new(icon.clone()).xsmall());
+        }
+        if entry.disabled {
+            return item.disabled();
+        }
+        let choice = entry.choice.clone();
+        let this = cx.entity();
+        item.on_click(move |_, window, cx| {
+            this.update(cx, |chat_box, cx| {
+                chat_box.activate(choice.clone(), window, cx);
+            });
+        })
+    }
+
     /// The menu `kind`, with its entries.
     fn menu(&self, kind: MenuKind, cx: &mut Context<Self>) -> Menu {
-        let this = cx.entity();
-        let dismiss = this.clone();
-        let mut menu = Menu::new(format!("{}-menu", kind.id()))
-            .width(px(kind.width()))
-            .on_dismiss(move |window, cx| {
-                dismiss.update(cx, |chat_box, cx| chat_box.close_menu(window, cx));
-            });
-        match kind {
-            MenuKind::Attach => {
-                for (index, (icon, label)) in ATTACH_ITEMS.iter().enumerate() {
-                    menu = menu.child(
-                        MenuItem::new(format!("chat-box-attach-{index}"), *label)
-                            .icon(Icon::new(icon.clone()).xsmall())
-                            .disabled(),
-                    );
-                }
-            }
-            MenuKind::Model => {
-                let settings = self.model.settings();
-                menu = menu.child(MenuSection::new(settings.agent_name())).child(
-                    MenuItem::new(
-                        format!("chat-box-model-{}", settings.model_name()),
-                        settings.model_name().to_owned(),
-                    )
-                    .checked(true),
-                );
-            }
-            MenuKind::Effort => {
-                for choice in EFFORTS {
-                    let change = SettingChange::Effort(choice.effort);
-                    let checked = self.model.settings().effort == Some(choice.effort);
-                    menu = menu.child(
-                        MenuItem::new(
-                            format!("chat-box-effort-{}", choice.name.to_lowercase()),
-                            choice.name,
-                        )
-                        .description(choice.detail)
-                        .checked(checked)
-                        .on_click(choosing(this.clone(), change)),
-                    );
-                }
-            }
-            MenuKind::Permissions => {
-                for choice in MODES {
-                    let change = SettingChange::Mode(choice.mode);
-                    let checked = self.model.settings().mode == choice.mode;
-                    menu = menu.child(
-                        MenuItem::new(
-                            format!("chat-box-mode-{}", choice.name.to_lowercase()),
-                            choice.name,
-                        )
-                        .description(choice.detail)
-                        .checked(checked)
-                        .on_click(choosing(this.clone(), change)),
-                    );
-                }
-            }
-            MenuKind::Environment => {
-                for host in HOSTS {
-                    menu = menu.child(host_item(host, this.clone()));
-                }
-            }
-            MenuKind::Stats => menu = self.stats_menu(menu, cx),
+        let mut menu = Menu::new(format!("{}-menu", kind.id())).width(px(kind.width()));
+        if kind == MenuKind::Stats {
+            return self.stats_menu(menu, cx);
+        }
+        for (index, entry) in self.entries(kind, cx).iter().enumerate() {
+            menu = menu.child(self.menu_item(entry, index, cx));
         }
         menu
     }
 
-    /// The open menu, placed against the box.
-    fn render_menu(&self, kind: MenuKind, cx: &mut Context<Self>) -> AnyElement {
-        let this = cx.entity();
+    /// The open menu, placed above the controls row.
+    ///
+    /// It is a sibling of the bordered box, not a child, so it paints over the
+    /// box's edge; its bottom edge clears the controls row, and the lines under
+    /// them, so a tall menu never covers the trigger that opened it.
+    fn render_menu(&self, kind: MenuKind, feedback: usize, cx: &mut Context<Self>) -> AnyElement {
         let mut slot = div()
             .id(format!("{}-slot", kind.id()))
             .absolute()
-            .bottom(px(40.))
+            .bottom(px(menu_bottom(feedback)))
             .track_focus(&self.menu_focus)
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        cx.stop_propagation();
-                        this.update(cx, |chat_box, cx| chat_box.close_menu(window, cx));
-                    }
-                    "down" => {
-                        cx.stop_propagation();
-                        window.focus_next(cx);
-                    }
-                    "up" => {
-                        cx.stop_propagation();
-                        window.focus_prev(cx);
-                    }
-                    "tab" => {
-                        this.update(cx, |chat_box, cx| {
-                            chat_box.open_menu = None;
-                            cx.notify();
-                        });
-                    }
-                    _ => {}
-                }
-            })
             .child(self.menu(kind, cx));
         slot = match kind.offset() {
             MenuOffset::Left(left) => slot.left(px(left)),
@@ -870,31 +1117,54 @@ const ATTACH_ITEMS: &[(IconName, &str)] = &[
     (IconName::Frame, "Take a screenshot"),
 ];
 
-/// A click handler that applies `change` to the box.
-fn choosing(
-    this: Entity<ChatBox>,
-    change: SettingChange,
-) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
-    move |_, window, cx| {
-        this.update(cx, |chat_box, cx| {
-            chat_box.choose(change.clone(), window, cx);
-        });
-    }
+/// One entry of a chat box menu, shared by the pointer and the keyboard.
+struct MenuEntry {
+    /// Stable element id.
+    id: String,
+    /// The first line.
+    label: String,
+    /// The quieter second line.
+    detail: Option<&'static str>,
+    /// A small mark before the label.
+    icon: Option<IconName>,
+    /// Whether it is the current value.
+    checked: bool,
+    /// Whether it refuses presses.
+    disabled: bool,
+    /// What choosing it does.
+    choice: MenuChoice,
 }
 
-/// One host of the environment menu: the local one checks, the rest are
-/// inert until remote hosts exist.
-fn host_item(host: &settings::HostChoice, this: Entity<ChatBox>) -> MenuItem {
-    let item = MenuItem::new(format!("chat-box-host-{}", host.name), host.name)
-        .shortcut(host.detail)
-        .checked(host.local);
-    if host.local {
-        item.on_click(move |_, window, cx| {
-            this.update(cx, |chat_box, cx| chat_box.close_menu(window, cx));
-        })
-    } else {
-        item.disabled()
-    }
+/// What choosing a menu entry does.
+#[derive(Clone, Debug, PartialEq)]
+enum MenuChoice {
+    /// Nothing: the attach placeholder.
+    Inert,
+    /// Use this model.
+    Model(ModelId),
+    /// Use this reasoning effort.
+    Effort(Effort),
+    /// Use this permission mode.
+    Mode(PermissionMode),
+    /// Keep this host; only the local one is served.
+    Host(&'static str),
+    /// Compact the conversation.
+    Compact,
+}
+
+/// An entry id's part for a name: lowercase, words joined by dashes.
+fn entry_slug(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
+}
+
+/// The bottom offset of an open menu from the box's edge.
+///
+/// The card is padded by [`CARD_PADDING`], its rows are [`CARD_GAP`] apart,
+/// the controls are [`CONTROLS_HEIGHT`] tall, and each line under them is
+/// [`FEEDBACK_LINE`]: the menu sits a gap above the controls, however many
+/// lines follow them.
+fn menu_bottom(feedback: usize) -> f32 {
+    CARD_PADDING + CONTROLS_HEIGHT + CARD_GAP + feedback as f32 * (FEEDBACK_LINE + CARD_GAP)
 }
 
 /// The command a waiting send is about.
@@ -918,20 +1188,16 @@ impl Render for ChatBox {
         let palette = palette(cx);
         let context = self.chat_stats(cx).and_then(|stats| stats.context);
         let can_send = self.model.can_send();
-        let queued = matches!(
-            self.model.send_state(),
-            SendState::Pending { queued: true, .. }
-        );
+        let queued = self.model.queued();
         let error = self.model.send_error().map(str::to_owned);
-        div()
+        let feedback = usize::from(error.is_some()) + usize::from(queued);
+        let card = div()
             .id("chat-box")
-            .relative()
             .w_full()
-            .max_w(px(BOX_WIDTH))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .p(px(8.))
+            .gap(px(CARD_GAP))
+            .p(px(CARD_PADDING))
             .rounded(tokens::RADIUS.chat)
             .border_1()
             .border_color(palette.border)
@@ -939,22 +1205,23 @@ impl Render for ChatBox {
             .text_color(palette.ink)
             .font_family(FONT_BODY)
             .shadow(box_shadow(tokens::small_shadow(cx.theme().mode.is_dark())))
-            .child(
-                Textarea::new(&self.composer)
-                    .appearance(false)
-                    .bordered(false)
-                    .aria_label("Message")
-                    .text_size(tokens::CHAT_TEXT.size)
-                    .px(px(6.))
-                    .py(px(4.)),
-            )
+            .child(self.render_input(cx))
             .child(self.render_controls(context, can_send, cx))
             .when_some(error, |card, error| {
                 card.child(self.render_error(&error, cx))
             })
-            .when(queued, |card| card.child(self.render_queued(cx)))
-            .when_some(self.open_menu, |card, kind| {
-                card.child(self.render_menu(kind, cx))
+            .when(queued, |card| card.child(self.render_queued(cx)));
+        div()
+            .id("chat-box-root")
+            .relative()
+            .w_full()
+            .max_w(px(BOX_WIDTH))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::on_box_key))
+            .child(card)
+            .when_some(self.open_menu, |root, kind| {
+                root.child(self.render_menu(kind, feedback, cx))
             })
     }
 }
@@ -1335,6 +1602,193 @@ mod tests {
                 CompactState::Failed { .. }
             ));
         });
+    }
+
+    #[gpui_kit::test]
+    fn shift_enter_alone_sends_nothing(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, false);
+        let chat = ChatId::generate();
+        fixture
+            .model
+            .update(cx, |daemon, cx| daemon.select_chat(chat, cx));
+        let (window, chat_box) = open(cx, fixture.model.clone());
+        focus_input(&chat_box, window, cx);
+        cx.update_window(window, |_, window, cx| window.input("one line", cx))
+            .expect("the window renders");
+
+        // Its own update: the send must see the text as it was, not the batch's.
+        cx.update_window(window, |_, window, cx| window.press("shift-enter", cx))
+            .expect("the window renders");
+        cx.run_until_parked();
+
+        assert_eq!(draft(&chat_box, cx), "one line\n");
+        assert!(fixture.router.requests().is_empty(), "nothing was sent");
+        cx.update(|cx| {
+            assert_eq!(chat_box.read(cx).model().send_state(), &SendState::Idle);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_message_sent_during_a_turn_is_shown_as_queued(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, false);
+        let chat = ChatId::generate();
+        let session = testing::session();
+        let mut view = testing::chat_view(chat, Some(session));
+        let mut attached = view.session.expect("a session");
+        attached.state = SessionState::InTurn;
+        view.session = Some(attached);
+        fixture
+            .daemon
+            .source
+            .set_view(
+                simmr_proto::Topic::Chat(chat),
+                simmr_proto::TopicSnapshot::Chat(view),
+            )
+            .expect("the chat view is set");
+        fixture
+            .model
+            .update(cx, |daemon, cx| daemon.select_chat(chat, cx));
+        let (window, chat_box) = open(cx, fixture.model.clone());
+        testing::settle(&fixture.runtime, cx, |cx| {
+            cx.update(|cx| {
+                fixture
+                    .model
+                    .read(cx)
+                    .chat()
+                    .is_some_and(|chat| chat.read(cx).is_loaded())
+            })
+        });
+        focus_input(&chat_box, window, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.input("joins the turn", cx);
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+        testing::pump(&fixture.runtime, cx);
+
+        cx.update(|cx| assert!(chat_box.read(cx).model().queued()));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("chat-box-queued").is_some());
+        })
+        .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn the_new_chat_choices_reach_start_chat(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, false);
+        let (window, chat_box) = open(cx, fixture.model.clone());
+        for (trigger, entry) in [
+            ("chat-box-effort", "chat-box-effort-medium"),
+            ("chat-box-permissions", "chat-box-mode-plan-only"),
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(trigger, cx);
+            })
+            .expect("the window renders");
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(entry, cx);
+            })
+            .expect("the window renders");
+        }
+        testing::pump(&fixture.runtime, cx);
+
+        focus_input(&chat_box, window, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.input("hello", cx);
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+        testing::pump(&fixture.runtime, cx);
+
+        let requests = fixture.router.requests();
+        let Request::StartChat(start) = &requests[0] else {
+            panic!("expected a start, got {requests:?}");
+        };
+        assert_eq!(start.config.effort, Some(simmr_proto::Effort::Medium));
+        assert_eq!(start.config.mode, simmr_proto::PermissionMode::PlanOnly);
+    }
+
+    #[gpui_kit::test]
+    fn an_accepted_message_does_not_come_back_after_a_chat_switch(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, false);
+        let created = testing::created_chat();
+        let other = ChatId::generate();
+        fixture
+            .daemon
+            .source
+            .set_view(
+                simmr_proto::Topic::Chat(created),
+                simmr_proto::TopicSnapshot::Chat(testing::chat_view(created, None)),
+            )
+            .expect("the chat view is set");
+        let (window, chat_box) = open(cx, fixture.model.clone());
+        focus_input(&chat_box, window, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.input("hello", cx);
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+
+        // The user moves to another chat before the daemon answers.
+        fixture
+            .model
+            .update(cx, |daemon, cx| daemon.select_chat(other, cx));
+        cx.run_until_parked();
+        testing::settle(&fixture.runtime, cx, |cx| {
+            cx.update(|cx| fixture.model.read(cx).selected() == Some(created))
+        });
+
+        // Back on the New chat box, the sent text is gone.
+        fixture.model.update(cx, |daemon, cx| daemon.deselect(cx));
+        cx.run_until_parked();
+        assert_eq!(draft(&chat_box, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn arrows_wrap_in_the_menu_and_skip_disabled_entries(cx: &mut TestAppContext) {
+        let fixture = fixture(cx, false);
+        let chat = ChatId::generate();
+        fixture
+            .model
+            .update(cx, |daemon, cx| daemon.select_chat(chat, cx));
+        let (window, chat_box) = open(cx, fixture.model.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chat-box-effort", cx);
+        })
+        .expect("the window renders");
+
+        // High is the current effort: four steps down wrap past Max to Low.
+        cx.update_window(window, |_, window, cx| {
+            for _ in 0..4 {
+                window.press("down", cx);
+            }
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+        testing::pump(&fixture.runtime, cx);
+        let requests = fixture.router.requests();
+        assert!(
+            matches!(&requests[0], Request::ConfigureSession(config) if config.effort == Some(simmr_proto::Effort::Low)),
+            "{requests:?}"
+        );
+
+        // The other hosts are disabled: one step down wraps back to the local
+        // one, and Enter on it closes the menu.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("chat-box-environment", cx);
+        })
+        .expect("the window renders");
+        cx.update_window(window, |_, window, cx| {
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+        cx.update(|cx| assert!(chat_box.read(cx).open_menu().is_none()));
     }
 
     #[gpui_kit::test]
