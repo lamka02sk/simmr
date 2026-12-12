@@ -30,6 +30,8 @@
 //!   [`components::ListRow`], [`components::Menu`], [`components::MenuItem`],
 //!   [`components::PopoverSurface`], [`components::Switch`] and
 //!   [`components::Divider`].
+//! - [`tofu::Tofu`], [`tofu::TofuState`] and the persona prompt in
+//!   [`tofu::persona`].
 //!
 //! UI crates depend on `gpui-kit` only. Import the kit's own types from
 //! `gpui_kit` and never from `gpui` directly.
@@ -40,6 +42,7 @@ use gpui_kit::component::ThemeMode;
 pub mod components;
 pub mod fonts;
 pub mod theme;
+pub mod tofu;
 
 pub use components::{
     Button, ButtonKind, Card, Chip, ChipTone, Divider, ListRow, Menu, MenuItem, MenuSection,
@@ -47,6 +50,7 @@ pub use components::{
 };
 pub use fonts::{FONT_BODY, FONT_DISPLAY, FONT_MONO};
 pub use theme::{Appearance, Palette, box_shadow, install, palette, set_appearance, toggle};
+pub use tofu::{PERSONA_VERSION, PersonaOptions, Tofu, TofuState, persona_prompt};
 
 /// What can go wrong while starting the design system.
 #[derive(Debug, thiserror::Error)]
