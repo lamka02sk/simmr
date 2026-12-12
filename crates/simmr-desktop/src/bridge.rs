@@ -22,8 +22,8 @@ use simmr_client::{
     SubscriptionEvent,
 };
 use simmr_proto::{
-    AnyId, ChatId, ClientRole, CommandId, EndReason, HostId, Message, Reply, Request,
-    SessionConfig, SessionRef, StartChat, Topic,
+    AnyId, ArchiveChat, ChatId, ClientRole, CommandId, EndReason, HostId, Message, RenameChat,
+    Reply, Request, SessionConfig, SessionRef, StartChat, Topic,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -278,7 +278,7 @@ pub struct DaemonModel {
     transcript_session: Option<SessionRef>,
     selected: Option<ChatId>,
     commands: Option<DaemonHandle>,
-    command: Option<CommandOutcome>,
+    outcomes: Vec<CommandOutcome>,
     sidebar_task: Option<TopicTask>,
     chat_task: Option<TopicTask>,
     transcript_task: Option<TopicTask>,
@@ -320,7 +320,7 @@ impl DaemonModel {
             transcript_session: None,
             selected: None,
             commands: None,
-            command: None,
+            outcomes: Vec::new(),
             sidebar_task: None,
             chat_task: None,
             transcript_task: None,
@@ -372,9 +372,16 @@ impl DaemonModel {
         self.commands.as_ref()
     }
 
-    /// The last command's outcome, for a view that shows or retries it.
-    pub fn command(&self) -> Option<&CommandOutcome> {
-        self.command.as_ref()
+    /// The outcomes of the commands sent so far, oldest first.
+    ///
+    /// A retried command updates its entry instead of adding another.
+    pub fn command_outcomes(&self) -> &[CommandOutcome] {
+        &self.outcomes
+    }
+
+    /// The most recent command's outcome, for a view that shows or retries it.
+    pub fn last_command(&self) -> Option<&CommandOutcome> {
+        self.outcomes.last()
     }
 
     /// Opens `chat`: subscribes to its topic and drops the previous one.
@@ -410,7 +417,7 @@ impl DaemonModel {
     ///
     /// `command` is the caller's idempotency key: a retry after a failure sends
     /// the same request with the same id. The outcome is kept in
-    /// [`DaemonModel::command`].
+    /// [`DaemonModel::last_command`].
     pub fn start_chat(
         &mut self,
         command: CommandId,
@@ -418,24 +425,83 @@ impl DaemonModel {
         message: Message,
         cx: &mut Context<Self>,
     ) {
+        self.send(
+            command,
+            Request::StartChat(StartChat {
+                command,
+                host: HostId::LOCAL,
+                config,
+                message,
+            }),
+            cx,
+            |daemon, reply, cx| {
+                if let Reply::Created {
+                    id: AnyId::Chat(chat),
+                    ..
+                } = reply
+                {
+                    daemon.select_chat(*chat, cx);
+                }
+            },
+        );
+    }
+
+    /// Gives a chat a new title.
+    pub fn rename_chat(
+        &mut self,
+        command: CommandId,
+        chat: ChatId,
+        title: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.send(
+            command,
+            Request::RenameChat(RenameChat {
+                command,
+                chat,
+                title: title.into(),
+            }),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    /// Archives a chat, closing it when it is the open one.
+    pub fn archive_chat(&mut self, command: CommandId, chat: ChatId, cx: &mut Context<Self>) {
+        self.send(
+            command,
+            Request::ArchiveChat(ArchiveChat { command, chat }),
+            cx,
+            move |daemon, _, cx| {
+                if daemon.selected == Some(chat) {
+                    daemon.deselect(cx);
+                }
+            },
+        );
+    }
+
+    /// Sends `request` on the runtime and records its outcome.
+    ///
+    /// `on_reply` runs on an accepted reply, before the outcome is recorded.
+    fn send(
+        &mut self,
+        command: CommandId,
+        request: Request,
+        cx: &mut Context<Self>,
+        on_reply: impl FnOnce(&mut Self, &Reply, &mut Context<Self>) + 'static,
+    ) {
         let Some(commands) = self.commands.clone() else {
             return;
         };
-        let request = Request::StartChat(StartChat {
-            command,
-            host: HostId::LOCAL,
-            config,
-            message,
-        });
         let reply = commands.dispatch(request);
-        self.command = Some(CommandOutcome::Pending(command));
+        self.record(CommandOutcome::Pending(command));
         cx.notify();
         cx.spawn(async move |daemon, cx| {
             let Ok(result) = reply.await else {
                 return;
             };
             if let Err(error) = daemon.update(cx, |daemon, cx| {
-                daemon.finish_command(command, result, cx);
+                daemon.finish_command(command, result, cx, on_reply);
             }) {
                 tracing::debug!(%error, "the window closed before the reply arrived");
             }
@@ -452,30 +518,37 @@ impl DaemonModel {
         cx.notify();
     }
 
-    /// Records a command's reply and opens the chat it created.
+    /// Records a command's reply and runs the caller's follow-up.
     fn finish_command(
         &mut self,
         command: CommandId,
         result: Result<Reply, RequestError>,
         cx: &mut Context<Self>,
+        on_reply: impl FnOnce(&mut Self, &Reply, &mut Context<Self>),
     ) {
         match result {
             Ok(reply) => {
-                if let Reply::Created {
-                    id: AnyId::Chat(chat),
-                    ..
-                } = &reply
-                {
-                    self.select_chat(*chat, cx);
-                }
-                self.command = Some(CommandOutcome::Accepted { command, reply });
+                on_reply(self, &reply, cx);
+                self.record(CommandOutcome::Accepted { command, reply });
             }
             Err(error) => {
                 tracing::warn!(%error, "a command failed");
-                self.command = Some(CommandOutcome::Failed { command, error });
+                self.record(CommandOutcome::Failed { command, error });
             }
         }
         cx.notify();
+    }
+
+    /// Adds an outcome, replacing the entry of a command sent again.
+    fn record(&mut self, outcome: CommandOutcome) {
+        match self
+            .outcomes
+            .iter_mut()
+            .find(|existing| existing.command() == outcome.command())
+        {
+            Some(existing) => *existing = outcome,
+            None => self.outcomes.push(outcome),
+        }
     }
 
     /// Drops the chat, its transcript and their tasks.
@@ -1113,10 +1186,66 @@ mod tests {
             cx.update(|cx| model.read(cx).selected() == Some(created))
         });
         cx.update(|cx| {
-            let outcome = model.read(cx).command().expect("an outcome");
+            let outcome = model.read(cx).last_command().expect("an outcome");
             assert_eq!(outcome.command(), command);
             assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
         });
+    }
+
+    #[gpui_kit::test]
+    fn rename_and_archive_go_through_the_command_path(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon =
+            TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router.clone());
+        let chat = testing::created_chat();
+        daemon
+            .source
+            .set_view(
+                Topic::Chat(chat),
+                TopicSnapshot::Chat(testing::chat_view(chat, None)),
+            )
+            .unwrap();
+        let client = daemon.connect(&runtime);
+        let model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+
+        let rename = CommandId::generate();
+        model.update(cx, |model, cx| {
+            model.rename_chat(rename, chat, "a better title", cx)
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                matches!(model.read(cx).last_command(), Some(CommandOutcome::Accepted { command, .. }) if *command == rename)
+            })
+        });
+
+        // Archiving the open chat closes it once the daemon accepts.
+        model.update(cx, |model, cx| model.select_chat(chat, cx));
+        let archive = CommandId::generate();
+        model.update(cx, |model, cx| model.archive_chat(archive, chat, cx));
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).selected().is_none())
+        });
+
+        let requests = router.requests();
+        assert!(
+            matches!(&requests[0], Request::RenameChat(request) if request.command == rename && request.chat == chat && request.title == "a better title"),
+            "{requests:?}"
+        );
+        assert!(
+            matches!(&requests[1], Request::ArchiveChat(request) if request.command == archive && request.chat == chat),
+            "{requests:?}"
+        );
     }
 
     #[gpui_kit::test]
@@ -1154,7 +1283,7 @@ mod tests {
         testing::settle(&runtime, cx, |cx| {
             cx.update(|cx| {
                 matches!(
-                    model.read(cx).command(),
+                    model.read(cx).last_command(),
                     Some(CommandOutcome::Failed { .. })
                 )
             })
@@ -1177,5 +1306,12 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [command, command], "the retry reuses the command id");
+        cx.update(|cx| {
+            assert_eq!(
+                model.read(cx).command_outcomes().len(),
+                1,
+                "the retry updates its outcome instead of adding another"
+            )
+        });
     }
 }

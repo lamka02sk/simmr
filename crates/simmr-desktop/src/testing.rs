@@ -14,11 +14,13 @@ use gpui_kit::TestAppContext;
 use simmr_client::{Client, ClientConfig};
 use simmr_proto::{
     AgentKind, AnyId, BuildId, ChatActivity, ChatHeader, ChatId, ChatRow, ChatSession, ChatStats,
-    ChatView, ClientRole, DaemonId, ErrorCode, HostId, JournalPos, ModelId, PermissionMode,
-    ProtoError, Reply, Request, SessionConfig, SessionId, SessionRef, SessionState, Sha256Digest,
-    SidebarView, Timestamp, Topic, TopicDelta, TopicSnapshot, Usage,
+    ChatView, ClientRole, DaemonId, Delivery, ErrorCode, HostId, JournalPos, ModelId,
+    PermissionMode, ProtoError, Reply, Request, SessionConfig, SessionId, SessionRef, SessionState,
+    Sha256Digest, SidebarView, Timestamp, Topic, TopicDelta, TopicSnapshot, Usage,
 };
-use simmrd::server::{HeadlessRouter, Identity, Limits, RequestRouter, Server};
+use simmrd::server::{
+    Caller, HeadlessRouter, Identity, Limits, RequestRouter, RouteFuture, Server,
+};
 use simmrd::shutdown::Shutdown;
 use simmrd::source::{
     CHANGE_BUFFER, Delta, MemorySource, Snapshot, SourceError, SourceEvent, TopicSource,
@@ -122,12 +124,12 @@ impl RecordingRouter {
 }
 
 impl RequestRouter for RecordingRouter {
-    fn route(&self, request: &Request) -> Result<Reply, ProtoError> {
+    fn route(&self, request: Request, _caller: Caller) -> RouteFuture<'_> {
         self.requests
             .lock()
             .expect("the request log")
             .push(request.clone());
-        match request {
+        let result = match &request {
             Request::StartChat(_) if self.refuse_start.load(Ordering::SeqCst) => Err(
                 ProtoError::new(ErrorCode::Unsupported, "no agent is running"),
             ),
@@ -135,8 +137,13 @@ impl RequestRouter for RecordingRouter {
                 id: AnyId::Chat(created_chat()),
                 pos: JournalPos::new(1),
             }),
+            Request::RenameChat(_) | Request::ArchiveChat(_) => Ok(Reply::Accepted {
+                pos: JournalPos::new(1),
+                delivery: Delivery::Applied,
+            }),
             _ => Err(ProtoError::new(ErrorCode::Unsupported, "not served")),
-        }
+        };
+        Box::pin(std::future::ready(result))
     }
 }
 

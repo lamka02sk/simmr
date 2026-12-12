@@ -534,7 +534,7 @@ impl Shell {
     /// The failed command's line, until another command replaces it.
     fn render_command_status(&self, cx: &App) -> Option<AnyElement> {
         let daemon = self.daemon.read(cx);
-        let crate::bridge::CommandOutcome::Failed { error, .. } = daemon.command()? else {
+        let crate::bridge::CommandOutcome::Failed { error, .. } = daemon.last_command()? else {
             return None;
         };
         let palette = palette(cx);
@@ -922,7 +922,7 @@ mod tests {
         testing::settle(&runtime, cx, |cx| {
             cx.update(|cx| {
                 matches!(
-                    daemon_model.read(cx).command(),
+                    daemon_model.read(cx).last_command(),
                     Some(CommandOutcome::Failed { .. })
                 )
             })
