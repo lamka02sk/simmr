@@ -12,6 +12,7 @@ pub mod divider;
 pub mod list_row;
 pub mod menu;
 pub mod popover;
+pub(crate) mod support;
 pub mod switch;
 
 pub use button::{Button, ButtonKind};
@@ -27,6 +28,9 @@ pub use switch::Switch;
 pub(crate) type ClickHandler =
     std::rc::Rc<dyn Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App)>;
 
+/// A dismiss handler, for a menu or popover that closes itself.
+pub(crate) type DismissHandler = std::rc::Rc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)>;
+
 /// A hover handler: called with `true` on enter and `false` on leave.
 pub(crate) type HoverHandler =
     std::rc::Rc<dyn Fn(&bool, &mut gpui_kit::Window, &mut gpui_kit::App)>;
@@ -37,12 +41,14 @@ mod tests {
     use std::rc::Rc;
 
     use gpui_kit::TestAppContext;
-    use gpui_kit::component::ThemeMode;
+    use gpui_kit::component::{IconName, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyElement, AnyWindowHandle, IntoElement, Render, Window, WindowOptions, div, prelude::*,
+        px,
     };
 
+    use super::button::ButtonMetrics;
     use super::*;
 
     /// A view that rebuilds its element every frame, so tests can hover and
@@ -99,21 +105,23 @@ mod tests {
             .flex()
             .flex_col()
             .gap_3()
-            .child(Button::new("test-button").label("Send"))
+            .child(Button::new("test-button").label("Allow once"))
             .child(
                 Button::new("test-button-secondary")
                     .secondary()
-                    .label("Cancel"),
+                    .label("Commit"),
             )
             .child(Button::new("test-button-ghost").ghost().label("Skip"))
-            .child(Button::new("test-button-small").small().label("Retry"))
-            .child(Button::new("test-button-disabled").disabled().label("Off"))
             .child(
-                Button::new("test-icon-button")
-                    .icon(gpui_kit::component::IconName::Ellipsis)
-                    .ghost(),
+                Button::new("test-button-small")
+                    .secondary()
+                    .small()
+                    .label("Retry"),
             )
-            .child(Chip::new("test-chip-neutral", "Opus 5.5"))
+            .child(Button::new("test-button-disabled").disabled().label("Off"))
+            .child(Button::icon("test-icon-button", IconName::Ellipsis, "More"))
+            .child(Button::new("test-button-send").send().label("Send"))
+            .child(Chip::new("test-chip-neutral", "model one"))
             .child(
                 Chip::new("test-chip-accent", "Needs you")
                     .tone(ChipTone::Accent)
@@ -126,7 +134,7 @@ mod tests {
             .child(
                 Menu::new("test-menu")
                     .child(MenuSection::new("Models"))
-                    .child(MenuItem::new("test-menu-item", "Opus 5.5").shortcut("Ctrl K"))
+                    .child(MenuItem::new("test-menu-item", "model one").shortcut("Ctrl K"))
                     .child(MenuSeparator::new()),
             )
             .child(PopoverSurface::new("test-popover").child("A popover"))
@@ -147,6 +155,7 @@ mod tests {
                 "test-button-small",
                 "test-button-disabled",
                 "test-icon-button",
+                "test-button-send",
                 "test-chip-neutral",
                 "test-chip-accent",
                 "test-chip-status",
@@ -167,6 +176,117 @@ mod tests {
                 .expect("the window renders");
             }
         }
+    }
+
+    #[test]
+    fn button_metrics_match_the_boards() {
+        let primary = Button::new("b").metrics();
+        assert_eq!(
+            primary,
+            ButtonMetrics {
+                height: px(28.),
+                padding: px(12.),
+            }
+        );
+        let secondary = Button::new("b").secondary().metrics();
+        assert_eq!(
+            secondary,
+            ButtonMetrics {
+                height: px(26.),
+                padding: px(9.),
+            }
+        );
+        let small = Button::new("b").secondary().small().metrics();
+        assert_eq!(small.height, px(26.));
+        assert_eq!(small.padding, px(9.));
+        let send = Button::new("b").send().metrics();
+        assert_eq!(
+            send,
+            ButtonMetrics {
+                height: px(32.),
+                padding: px(12.),
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_chip_is_28_high_and_keyboard_activatable(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let counter = clicks.clone();
+        let window = open(cx, ThemeMode::Light, move || {
+            let counter = counter.clone();
+            Chip::new("focus-chip", "chip")
+                .on_click(move |_, _, _| counter.set(counter.get() + 1))
+                .into_any_element()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("focus-chip").bounds().size.height, px(28.));
+            window.render_frame(cx);
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "tab");
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("focus-chip").focused(), Some(true));
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_list_row_is_a_tab_stop_and_activates(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let counter = clicks.clone();
+        let window = open(cx, ThemeMode::Light, move || {
+            let counter = counter.clone();
+            ListRow::new("focus-row", "row")
+                .on_click(move |_, _, _| counter.set(counter.get() + 1))
+                .into_any_element()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("focus-row").bounds().size.height, px(24.));
+            window.render_frame(cx);
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "tab");
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("focus-row").focused(), Some(true));
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "space");
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_item_is_a_tab_stop_and_escape_dismisses(cx: &mut TestAppContext) {
+        let dismissals = Rc::new(Cell::new(0));
+        let counter = dismissals.clone();
+        let window = open(cx, ThemeMode::Light, move || {
+            let counter = counter.clone();
+            Menu::new("esc-menu")
+                .on_dismiss(move |_, _| counter.set(counter.get() + 1))
+                .child(MenuItem::new("esc-item", "item"))
+                .child(MenuItem::new("esc-item-2", "item two"))
+                .into_any_element()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "tab");
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("esc-item").focused(), Some(true));
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "down");
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("esc-item-2").focused(), Some(true));
+        })
+        .expect("the window renders");
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(dismissals.get(), 1);
     }
 
     #[gpui_kit::test]
@@ -212,7 +332,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_disabled_chip_refuses_clicks(cx: &mut TestAppContext) {
+    fn a_disabled_chip_refuses_clicks_and_tab(cx: &mut TestAppContext) {
         let clicks = Rc::new(Cell::new(0));
         let counter = clicks.clone();
         let window = open(cx, ThemeMode::Light, move || {

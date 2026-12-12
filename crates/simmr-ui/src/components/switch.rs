@@ -24,10 +24,16 @@ pub struct Switch {
 }
 
 impl Switch {
-    /// An unchecked switch.
+    /// An unchecked switch at the smallest size GPUI Kit offers.
+    ///
+    /// The boards draw 30x18 with a 14px thumb. GPUI Kit fixes its track and
+    /// thumb per size (28x16 with a 12px thumb at the small size, 36x20 with 16
+    /// at medium), and its public API does not take custom dimensions, so the
+    /// small size is the closest match.
     pub fn new(id: impl Into<ElementId>) -> Self {
+        use gpui_kit::component::Sizable as _;
         Self {
-            inner: KitSwitch::new(id),
+            inner: KitSwitch::new(id).small(),
         }
     }
 

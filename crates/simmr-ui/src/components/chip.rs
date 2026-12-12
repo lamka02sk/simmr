@@ -3,23 +3,26 @@
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClickEvent, ElementId, IntoElement, RenderOnce, SharedString, Window, div, px,
+    App, ClickEvent, ElementId, FontWeight, IntoElement, KeyDownEvent, RenderOnce, SharedString,
+    Window, div, px,
 };
 
+use crate::components::support::{focus_visible, is_activation_key};
 use crate::components::{ClickHandler, HoverHandler};
 use crate::theme::{Palette, tokens};
 
 /// What a chip is saying.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChipTone {
-    /// A plain value: a model, an effort, a count.
+    /// A plain value: a model, an effort, a count. The toolbar pill.
     #[default]
     Neutral,
     /// Something needs you. The only red on a screen.
     Accent,
-    /// Work is running.
+    /// Work is running. The text stays readable; only the dot is green.
     Running,
     /// Lines or items were added.
     Added,
@@ -28,17 +31,52 @@ pub enum ChipTone {
 }
 
 impl ChipTone {
-    fn colors(self, palette: Palette) -> (gpui_kit::Rgba, gpui_kit::Rgba, gpui_kit::Rgba) {
+    /// Background, border, text and dot colour for a tone.
+    fn colors(
+        self,
+        palette: Palette,
+        open: bool,
+    ) -> (
+        Option<gpui_kit::Rgba>,
+        gpui_kit::Rgba,
+        gpui_kit::Rgba,
+        gpui_kit::Rgba,
+    ) {
         match self {
-            ChipTone::Neutral => (palette.panel, palette.border, palette.ink),
-            ChipTone::Accent => (palette.tint, palette.tint_border, palette.accent),
+            ChipTone::Neutral => (
+                open.then_some(palette.selected),
+                palette.border,
+                palette.ink,
+                palette.muted,
+            ),
+            ChipTone::Accent => (
+                Some(if open {
+                    palette.selection
+                } else {
+                    palette.tint
+                }),
+                palette.tint_border,
+                palette.accent,
+                palette.accent,
+            ),
             ChipTone::Running => (
-                palette.running_track,
-                palette.running_track,
+                open.then_some(palette.selected),
+                palette.hairline,
+                palette.muted,
                 palette.running,
             ),
-            ChipTone::Added => (palette.added_line, palette.added_line, palette.added),
-            ChipTone::Muted => (palette.quiet, palette.hairline, palette.muted),
+            ChipTone::Added => (
+                Some(palette.added_line),
+                palette.added_line,
+                palette.added,
+                palette.added,
+            ),
+            ChipTone::Muted => (
+                open.then_some(palette.selected),
+                palette.hairline,
+                palette.muted,
+                palette.muted,
+            ),
         }
     }
 }
@@ -50,6 +88,7 @@ pub struct Chip {
     label: SharedString,
     tone: ChipTone,
     dot: bool,
+    open: bool,
     disabled: bool,
     on_click: Option<ClickHandler>,
     on_hover: Option<HoverHandler>,
@@ -63,6 +102,7 @@ impl Chip {
             label: label.into(),
             tone: ChipTone::Neutral,
             dot: false,
+            open: false,
             disabled: false,
             on_click: None,
             on_hover: None,
@@ -75,9 +115,15 @@ impl Chip {
         self
     }
 
-    /// Draws a status dot in the chip's text colour.
+    /// Draws a status dot in the tone's dot colour.
     pub fn dot(mut self) -> Self {
         self.dot = true;
+        self
+    }
+
+    /// Paints the chip as the control it opens, for a chip that owns a menu.
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = open;
         self
     }
 
@@ -87,7 +133,7 @@ impl Chip {
         self
     }
 
-    /// Runs on a press.
+    /// Runs on a press, or on Enter or Space while focused.
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -96,7 +142,7 @@ impl Chip {
         self
     }
 
-    /// Reports pointer enter and leave, for tests and analytics.
+    /// Reports pointer enter and leave.
     pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Rc::new(handler));
         self
@@ -104,40 +150,65 @@ impl Chip {
 }
 
 impl RenderOnce for Chip {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
-        let (background, border, foreground) = self.tone.colors(palette);
+        let (background, border, foreground, dot_color) = self.tone.colors(palette, self.open);
         let disabled = self.disabled;
-        let mut chip = div()
-            .id(self.id.clone())
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone()
+            .tab_index(0)
+            .tab_stop(!disabled);
+        let focus_visible = focus_visible(&focus, window);
+        let on_click = self.on_click.filter(|_| !disabled);
+        let activate = on_click.clone();
+
+        let chip = div()
+            .id(self.id)
             .flex()
             .items_center()
-            .h(tokens::CONTROL.small_button)
-            .gap_1p5()
-            .px_2()
-            .items_center()
+            .h(tokens::CONTROL.control)
+            .gap(px(5.))
+            .pl(px(8.))
+            .pr(px(5.))
             .rounded(tokens::RADIUS.control)
             .border_1()
             .border_color(border)
-            .bg(background)
             .text_size(px(12.))
-            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(foreground)
-            .child(self.label)
-            .when(self.dot, |chip| {
-                chip.child(div().size(px(6.)).flex_none().rounded_full().bg(foreground))
-            })
+            .when_some(background, |chip, background| chip.bg(background))
             .when(!disabled, |chip| {
                 chip.hover(move |style| style.bg(palette.selected))
                     .active(move |style| style.bg(palette.fill))
             })
-            .when(disabled, |chip| chip.opacity(0.5));
-        if let Some(on_hover) = self.on_hover {
-            chip = chip.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx));
+            .when(disabled, |chip| chip.opacity(0.5))
+            .when(focus_visible, |chip| chip.focus_ring_style(window, cx))
+            .child(self.label)
+            .when(self.dot, |chip| {
+                chip.child(div().size(px(6.)).flex_none().rounded_full().bg(dot_color))
+            })
+            .test_support()
+            .track_focus(&focus)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if let Some(on_click) = &activate
+                    && is_activation_key(event)
+                {
+                    cx.stop_propagation();
+                    on_click(&ClickEvent::default(), window, cx);
+                }
+            });
+        let chip = if let Some(on_hover) = self.on_hover {
+            chip.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
+        } else {
+            chip
+        };
+        match on_click {
+            Some(on_click) => chip
+                .on_click(move |event, window, cx| on_click(event, window, cx))
+                .into_any_element(),
+            None => chip.into_any_element(),
         }
-        if let Some(on_click) = self.on_click.filter(|_| !disabled) {
-            chip = chip.on_click(move |event, window, cx| on_click(event, window, cx));
-        }
-        chip.test_support()
     }
 }

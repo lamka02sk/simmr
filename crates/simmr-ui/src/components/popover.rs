@@ -21,7 +21,7 @@ use crate::theme::{box_shadow, tokens};
 /// use simmr_ui::components::PopoverSurface;
 ///
 /// Popover::new("model-picker")
-///     .trigger(Button::new("model").small().label("Opus 5.5"))
+///     .trigger(Button::new("model").small().label("model one"))
 ///     .content(|_, _, _| {
 ///         PopoverSurface::new("model-picker-panel")
 ///             .child("One model is wired in.")
@@ -66,7 +66,7 @@ impl RenderOnce for PopoverSurface {
             .id(self.id)
             .flex()
             .flex_col()
-            .p_3()
+            .p_1p5()
             .rounded(tokens::RADIUS.card)
             .border_1()
             .border_color(palette.border)

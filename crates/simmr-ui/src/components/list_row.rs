@@ -3,12 +3,14 @@
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, IntoElement, RenderOnce, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, IntoElement, KeyDownEvent, RenderOnce,
+    SharedString, Window, div, px,
 };
 
+use crate::components::support::{focus_visible, is_activation_key};
 use crate::components::{ClickHandler, HoverHandler};
 use crate::theme::{box_shadow, tokens};
 
@@ -23,6 +25,7 @@ pub struct ListRow {
     selected: bool,
     indented: bool,
     muted: bool,
+    chat_row: bool,
     on_click: Option<ClickHandler>,
     on_hover: Option<HoverHandler>,
 }
@@ -39,6 +42,7 @@ impl ListRow {
             selected: false,
             indented: false,
             muted: false,
+            chat_row: false,
             on_click: None,
             on_hover: None,
         }
@@ -80,7 +84,13 @@ impl ListRow {
         self
     }
 
-    /// Runs on a press.
+    /// The 26px height the chat list uses, rather than the 24px sidebar row.
+    pub fn chat_row(mut self) -> Self {
+        self.chat_row = true;
+        self
+    }
+
+    /// Runs on a press, or on Enter or Space while focused.
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -97,17 +107,30 @@ impl ListRow {
 }
 
 impl RenderOnce for ListRow {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = crate::theme::palette(cx);
         let dark = cx.theme().mode.is_dark();
         let selected = self.selected;
-        let mut row = div()
+        let focus = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone()
+            .tab_index(0)
+            .tab_stop(true);
+        let focus_visible = focus_visible(&focus, window);
+        let on_click = self.on_click;
+        let activate = on_click.clone();
+
+        let row = div()
             .id(self.id)
             .flex()
             .items_center()
-            .h(tokens::CONTROL.sidebar_row)
+            .h(if self.chat_row {
+                px(26.)
+            } else {
+                tokens::CONTROL.sidebar_row
+            })
             .gap_2()
-            .items_center()
             .rounded(tokens::RADIUS.control)
             .px_2()
             .text_size(px(13.))
@@ -116,14 +139,17 @@ impl RenderOnce for ListRow {
             } else {
                 palette.ink
             })
-            .when(self.indented, |row| row.ml(px(14.)))
             .when(selected, |row| {
-                row.bg(palette.panel)
+                row.font_weight(FontWeight::MEDIUM)
+                    .bg(palette.panel)
                     .shadow(box_shadow(tokens::small_raised_shadow(dark)))
             })
             .when(!selected, |row| {
                 row.hover(move |style| style.bg(palette.selected))
+                    .active(move |style| style.bg(palette.fill))
             })
+            .when(self.indented, |row| row.ml(px(14.)))
+            .when(focus_visible, |row| row.focus_ring_style(window, cx))
             .when_some(self.leading, |row, leading| row.child(leading))
             .child(
                 div()
@@ -137,13 +163,27 @@ impl RenderOnce for ListRow {
             .when_some(self.detail, |row, detail| {
                 row.child(div().flex_none().text_color(palette.muted).child(detail))
             })
-            .when_some(self.trailing, |row, trailing| row.child(trailing));
-        if let Some(on_hover) = self.on_hover {
-            row = row.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx));
+            .when_some(self.trailing, |row, trailing| row.child(trailing))
+            .test_support()
+            .track_focus(&focus)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if let Some(on_click) = &activate
+                    && is_activation_key(event)
+                {
+                    cx.stop_propagation();
+                    on_click(&ClickEvent::default(), window, cx);
+                }
+            });
+        let row = if let Some(on_hover) = self.on_hover {
+            row.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
+        } else {
+            row
+        };
+        match on_click {
+            Some(on_click) => row
+                .on_click(move |event, window, cx| on_click(event, window, cx))
+                .into_any_element(),
+            None => row.into_any_element(),
         }
-        if let Some(on_click) = self.on_click {
-            row = row.on_click(move |event, window, cx| on_click(event, window, cx));
-        }
-        row.test_support()
     }
 }

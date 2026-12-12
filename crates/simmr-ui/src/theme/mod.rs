@@ -177,7 +177,7 @@ mod tests {
             assert_eq!(theme.primary, palette.ink.into());
             assert_eq!(theme.primary_foreground, palette.on_ink.into());
             assert_eq!(theme.danger, palette.accent_fill.into());
-            assert_eq!(theme.success, palette.running.into());
+            assert_eq!(theme.success, palette.added.into());
             assert_eq!(palette.tofu_body, gpui_kit::rgb(0xfff8e7));
             assert_eq!(palette.tofu_shadow, gpui_kit::rgba(0x16201b29));
         });

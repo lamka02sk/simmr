@@ -54,19 +54,21 @@ impl Render for Gallery {
             .flex_wrap()
             .gap_2()
             .items_center()
-            .child(Button::new("btn-primary").label("Send"))
-            .child(Button::new("btn-secondary").secondary().label("Cancel"))
+            .child(Button::new("btn-primary").label("Allow once"))
+            .child(Button::new("btn-secondary").secondary().label("Commit"))
             .child(Button::new("btn-ghost").ghost().label("Skip"))
-            .child(Button::new("btn-small").small().label("Retry"))
+            .child(Button::new("btn-small").secondary().small().label("Retry"))
             .child(Button::new("btn-disabled").disabled().label("Off"))
-            .child(Button::new("btn-icon").icon(IconName::Ellipsis).ghost());
+            .child(Button::icon("btn-icon", IconName::Ellipsis, "More"))
+            .child(Button::new("btn-send").send().label("Send"));
 
         let chips = div()
             .flex()
             .flex_wrap()
             .gap_2()
             .items_center()
-            .child(Chip::new("chip-neutral", "Opus 5.5"))
+            .child(Chip::new("chip-neutral", "model one"))
+            .child(Chip::new("chip-open", "effort").open(true))
             .child(
                 Chip::new("chip-accent", "Needs you")
                     .tone(ChipTone::Accent)
@@ -88,6 +90,11 @@ impl Render for Gallery {
             .child(ListRow::new("row-selected", "Why is CI slower on Mondays").selected(true))
             .child(ListRow::new("row-plain", "Compare queue drivers"))
             .child(
+                ListRow::new("row-chat", "Draft the 2.4 changelog")
+                    .chat_row()
+                    .detail("2"),
+            )
+            .child(
                 ListRow::new("row-detail", "Unify shipping rate tables")
                     .detail("1")
                     .indented(),
@@ -97,11 +104,11 @@ impl Render for Gallery {
         let menu = Menu::new("menu")
             .width(px(240.))
             .child(MenuSection::new("Models"))
-            .child(MenuItem::new("menu-opus", "Opus 5.5").checked(true))
-            .child(MenuItem::new("menu-sonnet", "Sonnet 5.5"))
+            .child(MenuItem::new("menu-opus", "model one").checked(true))
+            .child(MenuItem::new("menu-sonnet", "model two"))
             .child(MenuItem::new("menu-shortcut", "Search").shortcut("Ctrl K"))
             .child(MenuSeparator::new())
-            .child(MenuItem::new("menu-disabled", "Haiku 5.5").disabled())
+            .child(MenuItem::new("menu-disabled", "model three").disabled())
             .child(MenuItem::new("menu-danger", "Delete chat").danger());
 
         let switch = Switch::new("gallery-switch")
@@ -183,7 +190,14 @@ impl Render for Gallery {
                     .gap_4()
                     .child(card)
                     .child(popover)
-                    .child(switch)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(switch)
+                            .child(Switch::new("gallery-switch-off").label("off")),
+                    )
                     .child(Divider::horizontal().label("end")),
                 cx,
             ))
