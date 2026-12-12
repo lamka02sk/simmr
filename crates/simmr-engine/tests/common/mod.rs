@@ -385,6 +385,7 @@ pub struct SessionsDriver {
     probe: FakeDriver,
     probe_delay: Option<Duration>,
     probe_panics: bool,
+    probe_models: Vec<simmr_proto::ModelInfo>,
 }
 
 impl SessionsDriver {
@@ -446,7 +447,14 @@ impl SessionsDriver {
             probe,
             probe_delay: None,
             probe_panics: false,
+            probe_models: Vec::new(),
         }
+    }
+
+    /// The same driver, whose probe reports `models`.
+    pub fn with_probe_models(mut self, models: Vec<simmr_proto::ModelInfo>) -> Self {
+        self.probe_models = models;
+        self
     }
 
     /// The same driver, whose probe takes `delay` before it answers.
@@ -496,7 +504,11 @@ impl Driver for SessionsDriver {
                 tokio::time::sleep(delay).await;
             }
             assert!(!self.probe_panics, "a scripted panic in the agent's probe");
-            self.probe.probe(env).await
+            let mut found = self.probe.probe(env).await?;
+            if !self.probe_models.is_empty() {
+                found.models = self.probe_models.clone();
+            }
+            Ok(found)
         })
     }
 

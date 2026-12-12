@@ -1,11 +1,14 @@
 //! `simmrd serve`: paths, the single instance, the store, the socket, signals and the
 //! lifecycle around the server.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use simmr_driver::{EnvVars, HostEnv};
 use simmr_driver_claude::{ClaudeDriver, POLICY};
@@ -106,19 +109,108 @@ pub fn scrub_environment(vars: &mut EnvVars) {
     });
 }
 
-/// The agents a daemon runs by default: Claude Code, with this process's environment as
-/// the login environment, scrubbed of the daemon's own variables.
+/// How long reading the login environment may take before the daemon gives up on it.
+const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The environment agents run in: the user's login environment, captured once per daemon
+/// start from their login shell and scrubbed of the daemon's own variables. When the
+/// capture fails, the daemon's own environment is used instead, with a warning that names
+/// no values.
+fn agent_environment() -> EnvVars {
+    environment_for_agents(capture_login_environment())
+}
+
+/// Picks the environment agents get: the captured login environment when there is one,
+/// otherwise the daemon's own, scrubbed either way.
+fn environment_for_agents(captured: Option<EnvVars>) -> EnvVars {
+    let mut vars = match captured {
+        Some(vars) => vars,
+        None => {
+            warn!("could not read the login environment; agents run with the daemon's");
+            std::env::vars_os().collect()
+        }
+    };
+    scrub_environment(&mut vars);
+    vars
+}
+
+/// Runs the user's login shell once and reads its environment.
 ///
-/// The login environment is not captured from a login shell yet, so a binary installed
-/// only on the shell's `PATH` (such as `~/.local/bin/claude`) is not found here; that
-/// capture belongs to a later package.
+/// The shell is `$SHELL` (or `/bin/sh`), started as a login shell (`-l`) so it reads the
+/// same profile files a terminal does. It is not interactive: an interactive shell could
+/// wait on a terminal or prompt, and only the profile is wanted. The output is
+/// NUL-separated `NAME=VALUE` entries, read with [`LOGIN_ENV_TIMEOUT`] at most; a shell that
+/// outlives it is killed. Nothing from the output is logged.
+fn capture_login_environment() -> Option<EnvVars> {
+    let shell: OsString = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| OsString::from("/bin/sh"));
+    let mut child = std::process::Command::new(&shell)
+        .args(["-l", "-c", "env -0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (ready, output) = std::sync::mpsc::channel();
+    // A thread reads the pipe while this one watches the clock: a stuck shell must not
+    // hold the daemon's start.
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match std::io::Read::read(&mut stdout, &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            }
+        }
+        let _ = ready.send(bytes);
+    });
+    let bytes = match output.recv_timeout(LOGIN_ENV_TIMEOUT) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let _ = child.wait();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(parse_environment(&bytes))
+}
+
+/// Reads NUL-separated `NAME=VALUE` entries, skipping empty entries and those without a
+/// non-empty name. A value may hold `=` and any other byte.
+fn parse_environment(bytes: &[u8]) -> EnvVars {
+    let mut vars = EnvVars::new();
+    for entry in bytes.split(|byte| *byte == 0) {
+        let Some(eq) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        if eq == 0 {
+            continue;
+        }
+        vars.set(
+            OsStr::from_bytes(&entry[..eq]).to_os_string(),
+            OsStr::from_bytes(&entry[eq + 1..]).to_os_string(),
+        );
+    }
+    vars
+}
+
+/// The agents a daemon runs by default: Claude Code, in the user's login environment
+/// (scrubbed of the daemon's own variables), so a binary installed only on the shell's
+/// `PATH` such as `~/.local/bin/claude` is found.
 #[must_use]
 pub fn default_agents(reaper: Arc<ChildReaper>) -> Vec<AgentSetup> {
-    let mut vars: EnvVars = std::env::vars_os().collect();
-    scrub_environment(&mut vars);
-    let binary = std::env::var_os("PATH")
+    let vars = agent_environment();
+    let binary = vars
+        .get("PATH")
         .and_then(|path| {
-            std::env::split_paths(&path)
+            std::env::split_paths(path)
                 .map(|dir| dir.join("claude"))
                 .find(|candidate| candidate.is_file())
         })
@@ -597,6 +689,37 @@ mod tests {
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["PATH", "ANTHROPIC_API_KEY"]);
+    }
+
+    #[test]
+    fn a_login_environment_is_read_as_nul_separated_entries() {
+        let bytes = b"PATH=/usr/bin:/bin\0HOME=/home/x\0WITH_EQUALS=a=b\0\0NO_EQUALS\0=empty\0";
+        let vars = parse_environment(bytes);
+        let names: Vec<String> = vars
+            .names()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["PATH", "HOME", "WITH_EQUALS"]);
+        assert_eq!(vars.get("WITH_EQUALS"), Some(OsStr::new("a=b")));
+        assert_eq!(vars.get("PATH"), Some(OsStr::new("/usr/bin:/bin")));
+    }
+
+    #[test]
+    fn agents_get_the_scrubbed_login_environment_or_the_daemon_s() {
+        let captured: EnvVars = [
+            ("PATH", "/login/bin"),
+            ("RUST_LOG", "debug"),
+            ("NOTIFY_SOCKET", "/run/notify"),
+        ]
+        .into_iter()
+        .collect();
+        let vars = environment_for_agents(Some(captured));
+        assert_eq!(vars.get("PATH"), Some(OsStr::new("/login/bin")));
+        assert!(vars.get("RUST_LOG").is_none());
+        assert!(vars.get("NOTIFY_SOCKET").is_none());
+        // No capture: the daemon's own environment, scrubbed the same way.
+        let vars = environment_for_agents(None);
+        assert!(vars.get("PATH").is_some());
     }
 
     #[test]

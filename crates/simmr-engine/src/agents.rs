@@ -9,6 +9,11 @@
 //! | `models` | the probe's models, replaced by a started session's [`SessionInfo::models`] when that list is not empty (Claude Code lists models only in its handshake) |
 //! | `modes` | [`Capabilities::modes`] of the probe, then of the latest session |
 //!
+//! `models` is the chat box's model menu, with each model's effort levels; its first entry
+//! is the default. The engine adds no list of its own: a driver whose CLI lists nothing
+//! returns its documented static list from the probe, so the engine never offers a model
+//! the agent does not have.
+//!
 //! # Caching and refresh
 //!
 //! The view lives in memory, in the [`LiveView`](crate::LiveView), and is never journaled:

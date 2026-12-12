@@ -21,9 +21,9 @@ use simmr_driver::{
 use simmr_engine::live::transcript_topic;
 use simmr_engine::{ChatCommand, EngineError, RenameChat, StaleState, TOOL_OUTPUT_INLINE};
 use simmr_proto::{
-    Answer, AnswerItem, ChatActivity, CommandId, ErrorCode, ItemBody, ItemIdx, Marker, Message,
-    PermissionDecision, Reply, Retry, SessionState, ToolKind, ToolOutcome, TopicDelta,
-    TranscriptDelta, TurnIdx, VoidReason,
+    AgentKind, AgentStatus, Answer, AnswerItem, ChatActivity, CommandId, Effort, ErrorCode,
+    ItemBody, ItemIdx, Marker, Message, ModelId, ModelInfo, PermissionDecision, Reply, Retry,
+    SessionState, ToolKind, ToolOutcome, TopicDelta, TranscriptDelta, TurnIdx, VoidReason,
 };
 use simmr_store::event::Event;
 use simmr_store::payload::{ItemContent, TurnCost as JournalCost, TurnEndReason};
@@ -1583,5 +1583,132 @@ async fn an_agent_whose_probe_panics_is_unavailable() {
         .await
         .expect("the refresh is answered")
         .expect("the refresh succeeds");
+    h.shutdown().await;
+}
+
+/// Scenario: a daemon restart with a permission open. The item is voided, the turn ended
+/// interrupted, a marker added and the session lost; a late answer is stale, and the next
+/// message resumes the same native session.
+#[tokio::test]
+async fn a_daemon_restart_voids_an_open_permission() {
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .tool_call("t1", ToolKind::Run, "Bash", "make deploy")
+        .permission("r1", "t1", "make deploy");
+    let h = Harness::start([first.build()]).await;
+    let chat = h.start_chat("Deploy").await;
+    h.wait_for_count(EventKind::NeedsYouRaised, 1).await;
+    let item = h.only_open_item(chat);
+    let before = h.last_pos();
+    let dir = h.crash().await;
+
+    let h = Harness::on(dir, SessionsDriver::new([one_turn(("Done", ".")).build()])).await;
+    assert_kinds(
+        &h.kinds_after(before),
+        &[
+            "needs_you.voided",
+            "session.usage_recorded",
+            "session.turn_ended",
+            "session.item_completed",
+            "session.lost",
+        ],
+    );
+    let journal = h.journal();
+    let Event::NeedsYouVoided(voided) = &nth(&journal, EventKind::NeedsYouVoided, 0).event else {
+        unreachable!()
+    };
+    assert_eq!(voided.reason, VoidReason::SessionLost);
+    let late = h
+        .answer(item, Answer::Permission(PermissionDecision::AllowOnce))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        late,
+        EngineError::Stale {
+            state: StaleState::Voided,
+            ..
+        }
+    ));
+    assert_eq!(
+        h.chat(chat).session.map(|s| s.state),
+        Some(SessionState::Lost)
+    );
+    assert_eq!(h.sidebar().chats[0].activity, ChatActivity::Idle);
+
+    h.send(chat, "Go on").await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+    assert_eq!(h.count(EventKind::NeedsYouAnswered), 0);
+    h.driver.assert_finished();
+}
+
+/// Scenario: a daemon restart with an idle session: only the restart marker and the loss
+/// are journaled, and nothing else.
+#[tokio::test]
+async fn a_daemon_restart_with_an_idle_session_marks_it_lost() {
+    let h = Harness::start([one_turn(("Hi", "!")).build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    let before = h.last_pos();
+    let dir = h.crash().await;
+
+    let h = Harness::on(dir, SessionsDriver::new(Vec::new())).await;
+    assert_kinds(
+        &h.kinds_after(before),
+        &["session.item_completed", "session.lost"],
+    );
+    let journal = h.journal();
+    let (idx, _, content) = item_content(&nth(&journal, EventKind::ItemCompleted, 2).event);
+    assert_eq!(idx.get(), 2, "numbering continues after the last item");
+    assert_eq!(content, &ItemContent::Marker(Marker::DaemonRestarted));
+    assert_eq!(
+        h.chat(chat).session.map(|s| s.state),
+        Some(SessionState::Lost)
+    );
+    assert!(h.driver.specs().is_empty(), "nothing starts at boot");
+}
+
+/// Scenario: the Agents topic carries what the chat box needs: the agent's availability
+/// and version, and its models with their effort levels, the default first.
+#[tokio::test]
+async fn the_agents_topic_lists_models_efforts_and_the_default() {
+    let models = vec![
+        ModelInfo {
+            id: ModelId("claude-default".to_owned()),
+            display_name: "Default".to_owned(),
+            efforts: vec![Effort::Low, Effort::High],
+            context_window: Some(200_000),
+        },
+        ModelInfo {
+            id: ModelId("claude-small".to_owned()),
+            display_name: "Small".to_owned(),
+            efforts: vec![Effort::Low],
+            context_window: Some(100_000),
+        },
+    ];
+    let driver = SessionsDriver::new([]).with_probe_models(models.clone());
+    let h = Harness::on(tempfile::tempdir().unwrap(), driver).await;
+    h.handle.refresh_agents().await.unwrap();
+
+    let agents = h.handle.live().agents().view;
+    assert_eq!(agents.agents.len(), 1);
+    let entry = &agents.agents[0];
+    assert_eq!(entry.agent, AgentKind::ClaudeCode);
+    assert!(
+        matches!(&entry.status, AgentStatus::Ready { version, .. } if !version.is_empty()),
+        "{:?}",
+        entry.status
+    );
+    assert_eq!(entry.models, models);
+    assert_eq!(
+        entry.models[0].efforts,
+        [Effort::Low, Effort::High],
+        "the effort levels of each model"
+    );
+    assert_eq!(
+        entry.models[0].id,
+        ModelId("claude-default".to_owned()),
+        "the default model comes first"
+    );
     h.shutdown().await;
 }

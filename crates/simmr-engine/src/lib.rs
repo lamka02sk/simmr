@@ -100,14 +100,10 @@
 //! The loop, the store thread, session actors and the turn path: starting, resuming and
 //! ending sessions, sending messages (folded, queued or held by capability), streaming
 //! text and thinking with coalescing, tool calls and results, usage, cost, limits,
-//! compaction, configuration, renaming, archiving, interrupting, permission items and
-//! their answers (once, denied, or always with a rule that answers later requests),
-//! sharing one agent between several chats, and shutdown.
-//!
-//! Not built yet: answers to question and plan items, the `Compact` request, and
-//! recovery of active sessions after a daemon restart (the journal is folded, but open
-//! turns and sessions are not closed). Those requests answer
-//! [`EngineError::NotImplemented`], and their scenario tests stay ignored.
+//! compaction, configuration, renaming, archiving, interrupting, permission, question and
+//! plan items and their answers (once, denied, or always with a rule that answers later
+//! requests), the [`Compact`](simmr_proto::Compact) request, sharing one agent between
+//! several chats, recovery of active sessions after a daemon restart, and shutdown.
 //!
 //! # Not covered by this contract
 //!

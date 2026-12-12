@@ -528,7 +528,6 @@ async fn a_permission_denied() {
 
 /// Scenario: a question answered; a malformed answer first is refused and journals nothing.
 #[tokio::test]
-#[ignore = "question answers are not implemented yet"]
 async fn a_question_answered() {
     let script = Script::new()
         .expect_send()
@@ -612,7 +611,6 @@ const PLAN: &str = "1. Round per invoice.\n2. Add a test.";
 
 /// Scenario: a plan approved with a change of mode.
 #[tokio::test]
-#[ignore = "plan answers are not implemented yet"]
 async fn a_plan_approved_into_another_mode() {
     let script = Script::new()
         .expect_send()
@@ -686,7 +684,6 @@ async fn a_plan_approved_into_another_mode() {
 
 /// Scenario: a plan denied with a note; the mode stays.
 #[tokio::test]
-#[ignore = "plan answers are not implemented yet"]
 async fn a_plan_denied() {
     let script = Script::new()
         .expect_send()
@@ -905,7 +902,6 @@ async fn configuring_the_model_between_turns() {
 /// Scenario: the daemon dies mid-turn; the next start recovers, and the next message
 /// resumes the same native session.
 #[tokio::test]
-#[ignore = "recovery after a daemon restart is not implemented yet"]
 async fn a_daemon_restart_mid_turn_then_the_chat_continues() {
     let first = Script::new()
         .expect_send()
@@ -1334,4 +1330,203 @@ async fn refused_commands_journal_nothing() {
     assert_eq!(failed.to_proto().code, simmr_proto::ErrorCode::Internal);
 
     assert!(h.kinds().is_empty(), "journal: {:?}", h.kinds());
+}
+
+/// A `Compact` command for `chat`.
+fn compact(chat: simmr_proto::ChatId) -> ChatCommand {
+    ChatCommand::Compact(simmr_proto::Compact {
+        command: CommandId::generate(),
+        target: simmr_proto::Target::Chat(chat),
+    })
+}
+
+/// Scenario: a manual compaction runs as a turn of the agent; the journal records the
+/// compaction, its marker and the turn's usage, and the command is accepted at once.
+#[tokio::test]
+async fn compacting_a_chat() {
+    let script = one_turn(("Hi", "!"))
+        .expect_compact()
+        .emit(DriverEvent::TurnStarted { inputs: Vec::new() })
+        .emit(DriverEvent::Compacting)
+        .emit(DriverEvent::Compacted {
+            trigger: simmr_driver::CompactTrigger::Manual,
+            before: 120,
+            after: 12,
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: Vec::new(),
+            reason: TurnEnd::Completed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::None,
+            duration_ms: 5,
+        });
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    let before = h.last_pos();
+    let reply = h.run(compact(chat)).await.unwrap();
+    let Reply::Accepted { pos, .. } = reply else {
+        panic!("a compaction is accepted");
+    };
+    assert_eq!(pos, before, "accepting a compaction journals nothing");
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+
+    assert_kinds(
+        &h.kinds_after(before),
+        &[
+            "session.turn_started",
+            "session.compacted",
+            "session.item_completed",
+            "session.usage_recorded",
+            "session.turn_ended",
+        ],
+    );
+    let journal = h.journal();
+    let Event::SessionCompacted(compacted) = &nth(&journal, EventKind::SessionCompacted, 0).event
+    else {
+        unreachable!()
+    };
+    assert_eq!((compacted.before, compacted.after), (120, 12));
+    let (idx, _, content) = item_content(&nth(&journal, EventKind::ItemCompleted, 2).event);
+    assert_eq!(idx.get(), 2);
+    assert_eq!(
+        content,
+        &ItemContent::Marker(Marker::Compacted {
+            before: 120,
+            after: 12
+        })
+    );
+    assert_eq!(
+        h.chat(chat).session.map(|s| s.state),
+        Some(SessionState::Ready)
+    );
+    h.driver.assert_finished();
+}
+
+/// Scenario: the chat shows Working while a compaction runs, and a message sent meanwhile
+/// joins its turn.
+#[tokio::test]
+async fn a_message_sent_while_a_compaction_runs_joins_its_turn() {
+    let script = one_turn(("Hi", "!"))
+        .expect_compact()
+        .emit(DriverEvent::TurnStarted { inputs: Vec::new() })
+        // The agent holds the turn open here until the message arrives.
+        .expect_send()
+        .folded(2)
+        .emit(DriverEvent::Compacted {
+            trigger: simmr_driver::CompactTrigger::Manual,
+            before: 50,
+            after: 5,
+        })
+        .turn_ended(&[2], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    h.run(compact(chat)).await.unwrap();
+    h.wait_for_count(EventKind::TurnStarted, 2).await;
+    assert_eq!(h.sidebar().chats[0].activity, ChatActivity::Working);
+    h.send(chat, "Keep this").await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+    h.driver.assert_finished();
+}
+
+/// Scenario: a compaction is refused while a turn runs, and by an agent that cannot
+/// compact.
+#[tokio::test]
+async fn a_compaction_needs_an_idle_chat_and_an_agent_that_can() {
+    let script = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .expect_send()
+        .folded(2)
+        .turn_ended(&[1, 2], TurnEnd::Completed);
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnStarted, 1).await;
+    let busy = h.run(compact(chat)).await.unwrap_err();
+    assert!(matches!(busy, EngineError::NotIdle(c) if c == chat));
+    h.send(chat, "Go on").await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    let mut caps = FakeDriver::full_caps();
+    caps.compact = false;
+    let h = Harness::on(
+        tempfile::tempdir().unwrap(),
+        SessionsDriver::with_caps([one_turn(("Hi", "!")).build()], caps),
+    )
+    .await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    let unsupported = h.run(compact(chat)).await.unwrap_err();
+    assert!(matches!(unsupported, EngineError::Unsupported(_)));
+    h.driver.assert_finished();
+}
+
+/// Scenario: compacting a chat whose session was lost resumes it first, and the reply
+/// names the resume.
+#[tokio::test]
+async fn a_compaction_resumes_a_lost_session() {
+    let killed = ExitInfo {
+        code: None,
+        signal: Some(9),
+    };
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .text_deltas("m1", &["Half"])
+        .error(AgentError::ProcessExited {
+            exit: killed,
+            stderr_tail: String::new(),
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: vec![input(1)],
+            reason: TurnEnd::Failed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::Lost,
+            duration_ms: 10,
+        })
+        .session_ended(killed);
+    let second = Script::new()
+        .expect_compact()
+        .emit(DriverEvent::TurnStarted { inputs: Vec::new() })
+        .emit(DriverEvent::Compacted {
+            trigger: simmr_driver::CompactTrigger::Manual,
+            before: 10,
+            after: 1,
+        })
+        .emit(DriverEvent::TurnEnded {
+            inputs: Vec::new(),
+            reason: TurnEnd::Completed,
+            usage: simmr_proto::Usage::default(),
+            cost: TurnCost::None,
+            duration_ms: 5,
+        });
+    let h = Harness::start([first.build(), second.build()]).await;
+    let chat = h.start_chat("Crash").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    let before = h.last_pos();
+    let reply = h.run(compact(chat)).await.unwrap();
+    let Reply::Accepted { pos, .. } = reply else {
+        panic!("a compaction is accepted");
+    };
+    assert_eq!(
+        pos.get(),
+        before.get() + 1,
+        "the reply names session.resumed"
+    );
+    h.wait_for_count(EventKind::SessionCompacted, 1).await;
+    assert_kinds(
+        &h.kinds_after(before)[..2],
+        &["session.resumed", "session.turn_started"],
+    );
+    let specs = h.driver.specs();
+    assert_eq!(specs.len(), 2);
+    let NativeStart::New { id } = &specs[0].native else {
+        panic!("a new session first");
+    };
+    assert_eq!(specs[1].native, NativeStart::Resume { id: id.clone() });
+    h.driver.assert_finished();
 }

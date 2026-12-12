@@ -254,6 +254,7 @@ pub(crate) enum CallDone {
         change: SessionChange,
         result: Result<(), DriverError>,
     },
+    Compact(Result<(), DriverError>),
     Shutdown(Result<ExitInfo, DriverError>),
 }
 
@@ -267,6 +268,7 @@ enum ActorCall {
     },
     Interrupt,
     Configure(SessionChange),
+    Compact,
     Shutdown(Shutdown),
 }
 
@@ -438,11 +440,14 @@ impl Engine {
         let recovered = running.recover(&reader);
         drop(reader);
         let outcome = match recovered {
-            Ok(()) => {
-                let _ = running.ready.send(true);
-                running.probe_all();
-                running.serve().await
-            }
+            Ok(()) => match running.repair().await {
+                Ok(()) => {
+                    let _ = running.ready.send(true);
+                    running.probe_all();
+                    running.serve().await
+                }
+                Err(err) => Err(err),
+            },
             Err(err) => Err(err),
         };
         let Running { store, .. } = running;
@@ -725,6 +730,8 @@ struct SessionRun {
     waiting: VecDeque<Waiting>,
     /// A configuration change waiting for the turn to end.
     pending_config: Option<SessionConfig>,
+    /// A `Compact` command waiting for the session's resume to finish.
+    compact: Option<CommandId>,
     /// Configure calls in flight, with the settings they will reach.
     config_calls: VecDeque<SessionChange>,
     /// The configuration the in-flight calls reach.
@@ -760,6 +767,7 @@ impl SessionRun {
             held: VecDeque::new(),
             waiting: VecDeque::new(),
             pending_config: None,
+            compact: None,
             config_calls: VecDeque::new(),
             config_target: None,
             context: None,
@@ -1423,6 +1431,7 @@ async fn session_actor(
                         let result = control.configure(change.clone()).await;
                         CallDone::Configure { change, result }
                     }
+                    ActorCall::Compact => CallDone::Compact(control.compact().await),
                     ActorCall::Shutdown(_) => return,
                 };
                 if inputs.send(Input::CallDone { session, done }).await.is_err() {
@@ -1544,6 +1553,69 @@ impl Running {
             if len < usize::try_from(RECOVERY_BATCH).unwrap_or(usize::MAX) {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// Journals what the fold left active, one commit per session, as
+    /// [`lifecycle`](crate::lifecycle) describes: an open turn ended interrupted with its
+    /// cost lost, open needs-you items voided, a `DaemonRestarted` marker, `session.lost`.
+    /// Nothing is started or resumed; the next message resumes the session.
+    async fn repair(&mut self) -> Result<(), EngineError> {
+        let active: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, run)| run.liveness == Liveness::Live)
+            .map(|(id, _)| *id)
+            .collect();
+        for session_id in active {
+            let at = self.now();
+            let mut pending = Pending::new(at, None);
+            let (closed, marker) = {
+                let Some(run) = self.sessions.get(&session_id) else {
+                    continue;
+                };
+                let end = TurnClose {
+                    turn: run.turn.as_ref().map(|turn| turn.idx),
+                    reason: p::TurnEndReason::Interrupted,
+                    usage: Usage::default(),
+                    cost: p::TurnCost::Lost,
+                    context: run.context,
+                    duration_ms: 0,
+                    void: VoidReason::SessionLost,
+                    only_turn: None,
+                    close_inputs: true,
+                };
+                let closed =
+                    close_turn_into(&mut pending, &self.seqs, session_id, run, &self.items, end);
+                let marker = ItemIdx::new(run.next_item);
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::ItemCompleted {
+                        idx: marker,
+                        turn: run.current_turn(),
+                        at,
+                        content: ItemContent::Marker(Marker::DaemonRestarted),
+                    },
+                );
+                pending.push(
+                    &self.seqs,
+                    Aggregate::Session(session_id),
+                    Actor::Engine,
+                    p::SessionLost {},
+                );
+                (closed, marker)
+            };
+            self.commit(pending, None).await?;
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                run.turn = None;
+                run.liveness = Liveness::Lost;
+                run.ended = true;
+                run.next_item = marker.get() + 1;
+            }
+            self.apply_closed(session_id, closed);
         }
         Ok(())
     }
@@ -1835,10 +1907,7 @@ impl Running {
             ChatCommand::Archive(archive) => self.archive(archive, origin).await,
             ChatCommand::Interrupt(interrupt) => self.interrupt(interrupt, origin).await,
             ChatCommand::Answer(answer) => self.answer(answer, origin).await,
-            ChatCommand::Compact(compact) => {
-                let _ = compact;
-                self.finish(command_id, Err(EngineError::NotImplemented("Compact")));
-            }
+            ChatCommand::Compact(compact) => self.compact(compact).await,
         }
     }
 
@@ -2553,6 +2622,119 @@ impl Running {
         }
     }
 
+    /// Compacts the chat's session now, resuming it first when it is not live.
+    ///
+    /// Needs an idle chat: a running turn, a start or resume in progress, or inputs
+    /// waiting for one are [`EngineError::NotIdle`]. The agent must support compaction
+    /// ([`Capabilities::compact`]).
+    async fn compact(&mut self, compact: simmr_proto::Compact) {
+        let command = compact.command;
+        let simmr_proto::Target::Chat(chat_id) = compact.target;
+        let Some(chat) = self.chats.get(&chat_id) else {
+            self.finish(command, Err(EngineError::UnknownChat(chat_id)));
+            return;
+        };
+        if chat.archived {
+            self.finish(command, Err(EngineError::ChatArchived(chat_id)));
+            return;
+        }
+        let starting = chat.starting.is_some();
+        let Some(session_id) = chat.session else {
+            self.finish(command, Err(EngineError::NotIdle(chat_id)));
+            return;
+        };
+        let Some(run) = self.sessions.get(&session_id) else {
+            self.finish(command, Err(EngineError::NotIdle(chat_id)));
+            return;
+        };
+        let (liveness, can_compact, native) = (run.liveness, run.caps.compact, run.native.clone());
+        if starting
+            || liveness == Liveness::Starting
+            || run.turn.is_some()
+            || !run.sent.is_empty()
+            || !run.waiting.is_empty()
+            || !run.held.is_empty()
+        {
+            self.finish(command, Err(EngineError::NotIdle(chat_id)));
+            return;
+        }
+        if !can_compact {
+            self.finish(
+                command,
+                Err(EngineError::Unsupported("compacting this agent")),
+            );
+            return;
+        }
+        match liveness {
+            Liveness::Live => {
+                // The compaction runs as a turn of the agent; it shows as busy from its
+                // own turn events.
+                self.finish(
+                    command,
+                    Ok(Reply::Accepted {
+                        pos: self.pos,
+                        delivery: simmr_proto::Delivery::Applied,
+                    }),
+                );
+                self.send_call(session_id, ActorCall::Compact);
+            }
+            Liveness::Suspended | Liveness::Lost => {
+                let Some(native) = native else {
+                    self.finish(
+                        command,
+                        Err(EngineError::Unsupported("resuming a session without an id")),
+                    );
+                    return;
+                };
+                self.resume_for_compact(session_id, chat_id, native, command)
+                    .await;
+            }
+            Liveness::Unstarted | Liveness::Starting | Liveness::Ended => {
+                self.finish(command, Err(EngineError::NotIdle(chat_id)));
+            }
+        }
+    }
+
+    /// Resumes `session_id` so a `Compact` command can run in it. The command is answered
+    /// with the `session.resumed` commit.
+    async fn resume_for_compact(
+        &mut self,
+        session_id: SessionId,
+        chat: ChatId,
+        native: NativeSessionId,
+        command: CommandId,
+    ) {
+        if let Err(err) = lifecycle::prepare_chat_dir(&self.config.chat_dir(chat)) {
+            self.finish(command, Err(EngineError::ChatDirectory(err)));
+            return;
+        }
+        let config = match self.chats.get(&chat) {
+            Some(chat) => chat.config.clone(),
+            None => {
+                self.finish(command, Err(EngineError::UnknownChat(chat)));
+                return;
+            }
+        };
+        let Some(setup) = self.setup_for(config.agent) else {
+            self.finish(command, Err(EngineError::UnknownAgent(config.agent)));
+            return;
+        };
+        let spec = self.spec(
+            setup,
+            chat,
+            session_id,
+            &config,
+            NativeStart::Resume { id: native },
+        );
+        if let Some(run) = self.sessions.get_mut(&session_id) {
+            run.liveness = Liveness::Starting;
+            run.ended = false;
+            run.compact = Some(command);
+            run.start = Some(StartKind::Resume);
+        }
+        self.spawn_actor(session_id, spec);
+    }
+
     async fn answer(&mut self, answer: AnswerItem, origin: Origin) {
         let command = answer.command;
         // The secret, if any, is dropped with this binding; it never reaches a log, an
@@ -2610,16 +2792,6 @@ impl Running {
             self.finish(command, Err(err));
             return;
         }
-        if matches!(
-            recorded,
-            simmr_proto::RecordedAnswer::Question(_) | simmr_proto::RecordedAnswer::Plan(_)
-        ) {
-            self.finish(
-                command,
-                Err(EngineError::NotImplemented("this kind of answer")),
-            );
-            return;
-        }
         let at = self.now();
         let mut pending = Pending::new(at, Some(command));
         pending.push(
@@ -2632,6 +2804,29 @@ impl Running {
             },
         );
         let answered_id = pending.events.last().map(|event| event.event_id);
+        // A plan approved into another mode continues there: the chat box shows the mode
+        // the answer chose, in the same commit as the answer, and the driver applies it to
+        // the agent (which reports it back as a config change).
+        let mut approved = None;
+        if let simmr_proto::RecordedAnswer::Plan(decision) = &recorded
+            && decision.approve
+            && let Some(chat_row) = self.chats.get(&chat)
+            && chat_row.config.mode != decision.then_mode
+        {
+            let config = SessionConfig {
+                mode: decision.then_mode,
+                ..chat_row.config.clone()
+            };
+            pending.push(
+                &self.seqs,
+                Aggregate::Chat(chat),
+                origin.actor(),
+                p::ChatConfigSet {
+                    config: config.clone(),
+                },
+            );
+            approved = Some(config);
+        }
         let applied = (
             command,
             AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
@@ -2641,6 +2836,11 @@ impl Running {
                 self.items.remove(&item_ref.id);
                 self.closed
                     .remember(chat, item_ref.id, StaleState::Answered);
+                if let Some(config) = approved
+                    && let Some(chat_row) = self.chats.get_mut(&chat)
+                {
+                    chat_row.config = config;
+                }
                 if let (
                     Some(created_by),
                     simmr_proto::RecordedAnswer::Permission(
@@ -3981,6 +4181,14 @@ impl Running {
             CallDone::Configure { change, result } => {
                 self.configure_done(session_id, change, result).await;
             }
+            CallDone::Compact(result) => {
+                if let Err(err) = result {
+                    tracing::debug!(
+                        driver_error = crate::driver_error_kind(&err),
+                        "a compaction failed"
+                    );
+                }
+            }
             CallDone::Shutdown(result) => {
                 if let Err(err) = result {
                     tracing::debug!(
@@ -4230,7 +4438,7 @@ impl Running {
             }
             StartKind::Resume => {
                 let at = self.now();
-                let (chat, old_native, waiting) = {
+                let (chat, old_native, waiting, compact) = {
                     let Some(run) = self.sessions.get_mut(&session_id) else {
                         return;
                     };
@@ -4243,7 +4451,12 @@ impl Running {
                     if let Some(chat) = self.chats.get(&run.chat) {
                         run.config.clone_from(&chat.config);
                     }
-                    (run.chat, old_native, std::mem::take(&mut run.waiting))
+                    (
+                        run.chat,
+                        old_native,
+                        std::mem::take(&mut run.waiting),
+                        run.compact.take(),
+                    )
                 };
                 let resumed = self
                     .sessions
@@ -4252,7 +4465,18 @@ impl Running {
                     .filter(|native| Some(native) != old_native.as_ref())
                     .map(|native| native.to_string());
                 let mut waiting = waiting;
-                let Some(first) = waiting.pop_front() else {
+                let first = waiting.pop_front();
+                if first.is_some()
+                    && let Some(command) = compact
+                {
+                    // A message took the resume first: the compaction would run in its
+                    // turn, so it is refused instead, and nothing is journaled for it.
+                    self.finish(command, Err(EngineError::NotIdle(chat)));
+                }
+                let Some(first) = first else {
+                    if let Some(command) = compact {
+                        self.resume_compacted(session_id, command, resumed).await;
+                    }
                     return;
                 };
                 let mut pending = Pending::new(at, Some(first.command));
@@ -4413,6 +4637,40 @@ impl Running {
         }
     }
 
+    /// Journals the resume that a `Compact` command waited for, then sends the compaction.
+    async fn resume_compacted(
+        &mut self,
+        session_id: SessionId,
+        command: CommandId,
+        native_id: Option<String>,
+    ) {
+        let at = self.now();
+        let mut pending = Pending::new(at, Some(command));
+        pending.push(
+            &self.seqs,
+            Aggregate::Session(session_id),
+            Actor::Engine,
+            p::SessionResumed { native_id },
+        );
+        let applied = (
+            command,
+            AppliedReply::AcceptedAtFirstEvent(simmr_proto::Delivery::Applied),
+        );
+        match self.commit(pending, Some(applied)).await {
+            Ok(Some(reply)) => {
+                self.finish(command, Ok(reply));
+                self.send_call(session_id, ActorCall::Compact);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.liveness = Liveness::Lost;
+                }
+                self.finish(command, Err(err));
+            }
+        }
+    }
+
     /// Answers every send in `waiting` with `error`: the first with the error itself, the
     /// others with copies of it.
     fn fail_waiting(&mut self, waiting: impl IntoIterator<Item = Waiting>, error: EngineError) {
@@ -4458,6 +4716,30 @@ impl Running {
                     Some(run) => std::mem::take(&mut run.waiting),
                     None => return,
                 };
+                let compact = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .and_then(|run| run.compact.take());
+                if let Some(command) = compact {
+                    if waiting.is_empty() {
+                        if let Some(run) = self.sessions.get_mut(&session_id) {
+                            run.liveness = Liveness::Lost;
+                        }
+                        self.finish(
+                            command,
+                            Err(EngineError::Driver {
+                                context: "resuming the session",
+                                source: err,
+                            }),
+                        );
+                        return;
+                    }
+                    let chat = self.sessions.get(&session_id).map(|run| run.chat);
+                    self.finish(
+                        command,
+                        Err(chat.map_or(EngineError::Stopped, EngineError::NotIdle)),
+                    );
+                }
                 if matches!(err, DriverError::Unavailable(_)) {
                     let error = EngineError::Driver {
                         context: "resuming the session",
