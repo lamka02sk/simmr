@@ -449,13 +449,37 @@ mod tests {
         std::thread::scope(|scope| {
             let first = scope.spawn(|| source.deltas(&Topic::Sidebar, &event).unwrap());
             let second = scope.spawn(|| source.deltas(&Topic::Sidebar, &event).unwrap());
-            assert!(first.join().unwrap().is_empty());
-            assert!(second.join().unwrap().is_empty());
+            let first = first.join().unwrap();
+            let second = second.join().unwrap();
+            assert!(first.is_empty() && second.is_empty());
+            // Cache plus both results share one allocation; a copy would have one each.
+            assert_eq!(std::sync::Arc::strong_count(&first), 3);
+            assert_eq!(std::sync::Arc::strong_count(&second), 3);
         });
         assert_eq!(
             source.reads.load(Ordering::SeqCst),
             1,
             "the second subscription reused the first one's read"
+        );
+    }
+
+    #[test]
+    fn the_delta_cache_is_bounded_by_bytes() {
+        let mut cache = DeltaCache::default();
+        let one = Arc::from([Delta {
+            as_of: JournalPos::new(1),
+            body: TopicDelta::Sidebar(SidebarDelta::ChatUpserted(row(&"x".repeat(1024 * 1024)))),
+        }]);
+        for pos in 0..8 {
+            cache.insert((JournalPos::new(pos), Topic::Sidebar), Arc::clone(&one));
+        }
+        assert!(cache.bytes <= DELTA_CACHE_BYTES);
+        assert!(cache.entries.len() < 8, "old entries were evicted");
+        assert!(
+            !cache
+                .entries
+                .contains_key(&(JournalPos::new(0), Topic::Sidebar)),
+            "the oldest went first"
         );
     }
 

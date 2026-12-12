@@ -329,13 +329,21 @@ mod tests {
     async fn a_signal_during_spawn_cannot_steal_the_child() {
         let _only = only_one_reaper_test().await;
         let reaper = ChildReaper::new();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+        let (scan_tx, scan_rx) = std::sync::mpsc::channel();
         let (reaped_tx, reaped_rx) = std::sync::mpsc::channel();
         let mut tracked = std::thread::scope(|scope| {
             let reaper_ref = &reaper;
             scope.spawn(move || {
-                // This reap would collect the child if the spawn did not hold the set.
-                started_rx.recv().expect("the child is announced");
+                let pid = pid_rx.recv().expect("the child is announced");
+                // Only reap once there is a zombie, so the outcome does not depend on
+                // whether the child happened to exit yet.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while state_and_parent(pid).map(|(state, _)| state) != Some(b'Z') {
+                    assert!(Instant::now() < deadline, "the child never exited");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                scan_tx.send(()).expect("the spawner keeps running");
                 let _ = reaped_tx.send(reaper_ref.reap());
             });
             reaper
@@ -343,8 +351,12 @@ mod tests {
                     let child = tokio::process::Command::new("sh")
                         .args(["-c", "exit 0"])
                         .spawn()?;
-                    started_tx.send(()).expect("the test listens");
-                    // The child has exited by now, but the tracked set is still held.
+                    pid_tx
+                        .send(child.id().expect("a fresh child has a pid"))
+                        .expect("the test listens");
+                    scan_rx.recv().expect("the reaper is about to scan");
+                    // The zombie is there and the reaper waits for the set: a spawn that
+                    // had not taken it yet would let the reap below steal the child.
                     std::thread::sleep(Duration::from_millis(100));
                     Ok(child)
                 })

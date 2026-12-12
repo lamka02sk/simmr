@@ -194,10 +194,19 @@ mod tests {
     #[test]
     fn the_log_file_rotates_with_the_date_and_is_private() {
         let dir = tempfile::tempdir().unwrap();
+        // An old file may predate the 0600 default.
+        let existing = dir.path().join("simmrd.2026-01-01.jsonl");
+        std::fs::write(&existing, b"{}\n").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut state = LogState {
             date: "2026-01-01".to_owned(),
             file: open_log(dir.path(), "2026-01-01").unwrap(),
         };
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "an existing file is tightened"
+        );
         rotate(&mut state, dir.path(), "2026-01-02").unwrap();
         assert_eq!(state.date, "2026-01-02");
         let mode = std::fs::metadata(dir.path().join("simmrd.2026-01-02.jsonl"))
@@ -206,5 +215,13 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "the log is readable only by its owner");
+        // Prune keeps the newest files and tightens what it keeps.
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        prune(dir.path());
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "a kept file is tightened by prune"
+        );
     }
 }
