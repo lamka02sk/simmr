@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs the scenario script named by SIMMR_FAKE_SCRIPT as this test's "claude" binary,
+# with the same arguments the driver passed.
+#
+# The scenario is data, run by sh, not an executable file: a test can write it while
+# another test thread forks without the child inheriting a write handle to the file it is
+# about to exec, which would fail with ETXTBSY.
+exec /bin/sh "${SIMMR_FAKE_SCRIPT:?}" "$@"
