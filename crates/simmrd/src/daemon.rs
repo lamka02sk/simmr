@@ -722,6 +722,44 @@ mod tests {
         assert!(vars.get("PATH").is_some());
     }
 
+    /// Helper process: builds the agents with `SHELL` pointing at a script that prints a
+    /// known environment, and exits 42 when the agents got its `PATH` and not its
+    /// `RUST_LOG`.
+    #[test]
+    fn login_helper() {
+        if std::env::var_os("SIMMR_TEST_LOGIN").is_none() {
+            return;
+        }
+        let agents = default_agents(Arc::new(ChildReaper::new()));
+        let path = agents[0].env.vars.get("PATH");
+        let rust_log = agents[0].env.vars.get("RUST_LOG");
+        let captured = path == Some(OsStr::new("/login/bin")) && rust_log.is_none();
+        std::process::exit(if captured { 42 } else { 1 });
+    }
+
+    #[test]
+    fn agents_run_in_the_login_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nprintf 'PATH=/login/bin\\0RUST_LOG=debug\\0'",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, Permissions::from_mode(0o755)).unwrap();
+        let status = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "daemon::tests::login_helper", "--quiet"])
+            .env("SIMMR_TEST_LOGIN", "1")
+            .env("SHELL", &shell)
+            .status()
+            .expect("the helper runs");
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "the login environment is captured and scrubbed"
+        );
+    }
+
     #[test]
     fn an_empty_descriptor_set_has_no_activated_socket() {
         let activation = take_activation(&mut listenfd::ListenFd::empty(), false);
