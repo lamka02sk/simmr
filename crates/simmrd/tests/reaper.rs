@@ -12,7 +12,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use simmr_driver::{
@@ -236,26 +235,78 @@ async fn the_fake_agent_runs_with_the_direct_spawner() {
     assert_eq!(exit.code, Some(7), "{exit:?}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_spawned_through_the_reaper_keeps_its_exit_status() {
+/// Writes a fake `claude` that ends one turn, writes its pid, and exits with code 7 once
+/// `go` exists in `dir`.
+fn gated_agent(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!/bin/sh
+read -r first
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"simmr-1","response":{{"claude_code_version":"2.1.345","models":[],"account":null}}}}}}'
+read -r second
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{SESSION}","model":"claude-haiku-5-5","permissionMode":"default"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":1,"usage":{{}},"model_usage_since_last_result":{{}},"duration_ms":5}}'
+echo $$ > '{dir}/pid'
+while [ ! -e '{dir}/go' ]; do sleep 0.01; done
+exit 7
+"#,
+            dir = dir.display()
+        ),
+    )
+    .expect("the gated agent is written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("the gated agent is executable");
+    path
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reap_after_the_agent_exited_leaves_its_status_to_the_driver() {
     let _only = only_one_reaper_test().await;
     let dir = tempfile::tempdir().unwrap();
     let reaper = Arc::new(ChildReaper::new());
     let spawner: Arc<dyn ProcessSpawner> = Arc::new(ReaperSpawner::new(Arc::clone(&reaper)));
-    // A reap storm for as long as the agent runs: every untracked zombie is collected, and
-    // the agent's own exit status must still be there when its driver waits for it.
-    let stop = Arc::new(AtomicBool::new(false));
-    let storm = {
-        let reaper = Arc::clone(&reaper);
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::SeqCst) {
-                reaper.reap();
-            }
-        })
+    let driver = ClaudeDriver::new().with_spawner(spawner);
+    let mut session = driver
+        .start(spec(&gated_agent(dir.path()), dir.path()))
+        .await
+        .expect("the agent starts");
+    session
+        .control
+        .send(input())
+        .await
+        .expect("the agent takes input");
+    let pid_file = dir.path().join("pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the agent never wrote its pid");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    let exit = run_fake(spawner, dir.path()).await;
-    stop.store(true, Ordering::SeqCst);
-    storm.join().expect("the storm thread ends");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    // This thread is the runtime's only one: while it blocks, the driver cannot collect
+    // the agent, so the reap below always runs first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        if state == Some("Z") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the agent never exited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reaper.reap();
+    let events = until_session_end(&mut session.events).await;
+    let exit = session_exit(&events);
     assert_eq!(exit.code, Some(7), "the agent's own exit status: {exit:?}");
 }

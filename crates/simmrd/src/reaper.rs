@@ -23,7 +23,7 @@
 //!     Arc::new(ReaperSpawner::new(Arc::clone(&reaper)));
 //! ```
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, Once, PoisonError};
@@ -36,10 +36,14 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-/// The pids tokio owns, and the orphans it does not.
+/// The pids tokio owns, with the start time each had when it was tracked, and the
+/// orphans it does not.
+///
+/// The start time tells a tracked pid apart from a later process the system gave the same
+/// pid: a mismatch means the tracked child is gone, so the entry can be released.
 #[derive(Debug, Default)]
 pub struct ChildReaper {
-    tracked: Mutex<HashSet<u32>>,
+    tracked: Mutex<HashMap<u32, Option<u64>>>,
     /// Set after the first poisoned lock, so the warning is written once.
     poison_logged: Once,
 }
@@ -69,7 +73,8 @@ impl ChildReaper {
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("the spawned child has no pid"))?;
-        tracked.insert(pid);
+        // Read under the lock, so no later process can take the pid unnoticed.
+        tracked.insert(pid, start_time(pid));
         Ok(TrackedChild {
             reaper: Arc::clone(self),
             child: Some(child),
@@ -87,10 +92,14 @@ impl ChildReaper {
 
     /// Reaps every zombie child that is not tracked, and returns how many.
     ///
+    /// Tracked entries whose process is gone, or whose pid now belongs to another process,
+    /// are released first and their pids treated as orphans: the child they named can no
+    /// longer be collected by this reaper, so keeping the pid would only block a later one.
+    ///
     /// A pid is first peeked at with `waitid(WNOWAIT)`, so only a real, still-waitable child
     /// is reaped; one that exited between the scan and the peek is left alone.
     pub fn reap(&self) -> usize {
-        let tracked = match self.tracked.lock() {
+        let mut tracked = match self.tracked.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
                 self.poison_logged.call_once(|| {
@@ -99,9 +108,17 @@ impl ChildReaper {
                 poisoned.into_inner()
             }
         };
+        // An entry is kept only while /proc still shows the same process. One that was
+        // dropped without a wait is released here once tokio's orphan queue collected it,
+        // or once its pid was given to someone else.
+        tracked.retain(|pid, start| match (start, start_time(*pid)) {
+            (Some(start), Some(current)) => *start == current,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        });
         let mut reaped = 0;
         for pid in zombie_children(std::process::id()) {
-            if tracked.contains(&pid) {
+            if tracked.contains_key(&pid) {
                 continue;
             }
             let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
@@ -165,8 +182,9 @@ async fn wait_stop(stop: &mut watch::Receiver<bool>) {
 
 /// A child tokio owns, kept registered until it is waited on.
 ///
-/// Dropping it without waiting leaves the pid tracked: the reaper must not collect a status
-/// tokio's orphan queue also waits for, and a later child that reuses the pid releases it.
+/// Dropping it without waiting leaves the pid tracked until the next reap finds the
+/// process gone, or its pid given to another process: the reaper must not collect a status
+/// tokio's orphan queue also waits for.
 /// It owns an `Arc` of the reaper, so a long-lived task can keep it.
 #[must_use = "the child stays tracked until it is waited on"]
 #[derive(Debug)]
@@ -326,6 +344,17 @@ fn all_pids() -> Vec<u32> {
     found
 }
 
+/// A process's start time, field 22 of `/proc/<pid>/stat`, in clock ticks since boot.
+///
+/// `None` when the process is gone or `/proc` cannot be read.
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is parenthesised, so the fields after it are read from the last ')'.
+    // They start with field 3 (state), which puts field 22 at index 19.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// A process's state and parent, from `/proc/<pid>/stat`.
 fn state_and_parent(pid: u32) -> Option<(u8, u32)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -385,22 +414,76 @@ mod tests {
     async fn reap_skips_a_tracked_child_until_it_is_waited() {
         let _only = only_one_reaper_test().await;
         let reaper = Arc::new(ChildReaper::new());
-        let mut tracked = reaper
+        let mut child = reaper
             .spawn_tracked(|| tokio::process::Command::new("sleep").arg("30").spawn())
             .expect("the child starts");
-        let pid = tracked.id();
-        tracked.start_kill().expect("the child is signalled");
+        let pid = child.id();
+        child.start_kill().expect("the child is signalled");
         wait_for_zombie(pid);
         assert_eq!(reaper.reap(), 0, "a tracked zombie is left to tokio");
-        assert!(
-            tracked
-                .wait()
-                .await
-                .expect("tokio reaps it")
-                .code()
-                .is_none()
-        );
+        assert!(child.wait().await.expect("tokio reaps it").code().is_none());
+        assert!(!tracked(&reaper, pid), "the wait released the pid");
         assert_eq!(reaper.reap(), 0, "nothing is left");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reap_during_a_pending_wait_leaves_the_child_to_tokio() {
+        let _only = only_one_reaper_test().await;
+        let reaper = Arc::new(ChildReaper::new());
+        let spawner = ReaperSpawner::new(Arc::clone(&reaper));
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "read -r _; exit 7"])
+            .stdin(std::process::Stdio::piped());
+        let mut child = spawner
+            .spawn(&mut command, &SessionLabels::default())
+            .expect("the child starts");
+        let pid = child.id();
+        let stdin = child.take_stdin();
+        let mut wait = std::pin::pin!(child.wait());
+        // The wait is in progress: polled once, pending while the child blocks on stdin.
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(wait.as_mut(), cx))
+        })
+        .await;
+        assert!(first.is_pending(), "the child is still running");
+        drop(stdin);
+        // This thread is the runtime's only one, so tokio cannot collect the child while it
+        // blocks here: the reap below is the only waiter that can run.
+        wait_for_zombie(pid);
+        assert_eq!(reaper.reap(), 0, "a child being waited on is left to tokio");
+        let status = wait.await.expect("tokio still owns the child");
+        assert_eq!(status.code(), Some(7), "{status:?}");
+        assert!(!tracked(&reaper, pid), "the wait released the pid");
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_a_child_collected_elsewhere_releases_its_registration() {
+        let _only = only_one_reaper_test().await;
+        let reaper = Arc::new(ChildReaper::new());
+        let spawner = ReaperSpawner::new(Arc::clone(&reaper));
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "exit 3"]);
+        let mut child = spawner
+            .spawn(&mut command, &SessionLabels::default())
+            .expect("the child starts");
+        let pid = child.id();
+        wait_for_zombie(pid);
+        // Another waiter collects it first, as a reaper that ignored the tracking would.
+        let raw = i32::try_from(pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .expect("a valid pid");
+        assert!(
+            matches!(
+                rustix::process::waitpid(Some(raw), WaitOptions::NOHANG),
+                Ok(Some(_))
+            ),
+            "the test collects the zombie"
+        );
+        // The wait reports that no child is left, and the registration is released anyway.
+        assert!(child.wait().await.is_err());
+        assert!(!tracked(&reaper, pid), "the gone child's pid is released");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -450,7 +533,7 @@ mod tests {
             .tracked
             .lock()
             .expect("the set is usable")
-            .contains(&pid)
+            .contains_key(&pid)
     }
 
     /// Kills a child the reaper will not collect, and waits for it directly.

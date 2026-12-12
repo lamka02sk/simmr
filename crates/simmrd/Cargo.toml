@@ -33,6 +33,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
-simmr-driver-claude = { path = "../simmr-driver-claude" }
+simmr-driver-claude.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }

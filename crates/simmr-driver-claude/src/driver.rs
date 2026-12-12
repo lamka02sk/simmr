@@ -213,6 +213,9 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much of `claude --version`'s output is read.
 const VERSION_OUTPUT_CAP: u64 = 4096;
 
+/// How long a `claude --version` that timed out may take to die and be waited on.
+const VERSION_STOP: Duration = Duration::from_secs(1);
+
 /// Runs `claude --version` and reads the version. A version command that fails is an
 /// error even when it printed a version: a broken install can print one and still not run.
 ///
@@ -235,19 +238,19 @@ async fn version_of(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    let mut child = match spawner.spawn(&mut command, &SessionLabels::default()) {
+        Ok(child) => child,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DriverError::Unavailable(Unavailable::NotInstalled));
+        }
+        Err(source) => {
+            return Err(DriverError::Io {
+                context: "running the agent's --version",
+                source,
+            });
+        }
+    };
     let run = async {
-        let mut child = match spawner.spawn(&mut command, &SessionLabels::default()) {
-            Ok(child) => child,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Err(DriverError::Unavailable(Unavailable::NotInstalled));
-            }
-            Err(source) => {
-                return Err(DriverError::Io {
-                    context: "running the agent's --version",
-                    source,
-                });
-            }
-        };
         // Both pipes are read at once, so a child that fills one while the other is
         // being read cannot stall the probe.
         let (stdout, stderr) = tokio::join!(
@@ -265,6 +268,10 @@ async fn version_of(
     let (stdout, stderr, status) = match tokio::time::timeout(VERSION_TIMEOUT, run).await {
         Ok(result) => result?,
         Err(_) => {
+            // The timeout dropped the reads; the process itself is killed and waited on,
+            // so its registration is released instead of staying tracked forever.
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(VERSION_STOP, child.wait()).await;
             return Err(DriverError::Protocol(
                 "the agent did not answer --version in time".to_owned(),
             ));
@@ -974,11 +981,13 @@ async fn supervise(
         exit,
         ring,
     } = shared;
-    let exit_info = child
-        .wait()
-        .await
-        .map(|status| exit_of(&status))
-        .unwrap_or_default();
+    let exit_info = match child.wait().await {
+        Ok(status) => exit_of(&status),
+        Err(err) => {
+            tracing::warn!(error = %err, "waiting for the agent failed");
+            ExitInfo::default()
+        }
+    };
     // From here on no signal may reach the group: its id can be given to another
     // process once the child is reaped.
     process.reaped.store(true, Ordering::SeqCst);
@@ -2761,6 +2770,77 @@ while read -r line; do :; done
         assert_eq!(
             spawns[1].1, labels,
             "the session's labels reach the spawner"
+        );
+    }
+
+    /// A spawner that counts the children it registered and has not released yet.
+    #[derive(Clone, Default)]
+    struct Registering {
+        live: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct Release(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl simmr_driver::ChildRegistration for Release {
+        fn unregister(self: Box<Self>) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ProcessSpawner for Registering {
+        fn spawn(
+            &self,
+            command: &mut Command,
+            _label: &SessionLabels,
+        ) -> std::io::Result<SpawnedChild> {
+            let child = command.spawn()?;
+            self.live.fetch_add(1, Ordering::SeqCst);
+            SpawnedChild::new(child, Box::new(Release(Arc::clone(&self.live))))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_registration_is_released_once_the_session_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(
+            dir.path(),
+            &format!(
+                r#"if [ "$1" = "--version" ]; then
+echo '2.1.345 (Claude Code)'
+exit 0
+fi
+read -r first
+printf '%s\n' '{}'
+while read -r line; do :; done
+"#,
+                initialize_response(FIRST_REQUEST_ID)
+            ),
+        );
+        let spawner = Registering::default();
+        let driver = ClaudeDriver::new().with_spawner(Arc::new(spawner.clone()));
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        driver.probe(&env).await.unwrap();
+        assert_eq!(spawner.live.load(Ordering::SeqCst), 0, "the probe");
+        let session = driver.start(spec(&scenario, dir.path())).await.unwrap();
+        session.control.shutdown(Shutdown::Graceful).await.unwrap();
+        assert_eq!(spawner.live.load(Ordering::SeqCst), 0, "the agent");
+    }
+
+    #[tokio::test]
+    async fn a_hung_version_probe_releases_its_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(dir.path(), "exec sleep 30\n");
+        let spawner = Registering::default();
+        let driver = ClaudeDriver::new().with_spawner(Arc::new(spawner.clone()));
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        assert!(matches!(
+            driver.probe(&env).await,
+            Err(DriverError::Protocol(_))
+        ));
+        assert_eq!(
+            spawner.live.load(Ordering::SeqCst),
+            0,
+            "the killed probe was waited on and released"
         );
     }
 
