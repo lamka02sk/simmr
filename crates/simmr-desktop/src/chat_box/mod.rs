@@ -1183,6 +1183,35 @@ fn pending_command_for_compact(state: &CompactState) -> Option<CommandId> {
     }
 }
 
+/// The chat route's composer slot: the chat box under the transcript.
+pub struct ChatBoxComposer {
+    chat_box: Entity<ChatBox>,
+}
+
+impl ChatBoxComposer {
+    /// Wraps `chat_box`, which follows the daemon's selected chat.
+    pub fn new(chat_box: Entity<ChatBox>) -> Self {
+        Self { chat_box }
+    }
+
+    /// The chat box it draws.
+    pub fn chat_box(&self) -> &Entity<ChatBox> {
+        &self.chat_box
+    }
+}
+
+impl crate::view::ComposerSlot for ChatBoxComposer {
+    fn render(&self, _chat: Option<ChatId>, _window: &mut Window, _cx: &mut App) -> AnyElement {
+        h_flex()
+            .w_full()
+            .justify_center()
+            .px(px(24.))
+            .pb(px(16.))
+            .child(self.chat_box.clone())
+            .into_any_element()
+    }
+}
+
 impl Render for ChatBox {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
@@ -1236,6 +1265,7 @@ mod tests {
     use simmr_proto::{ConfigureSession, Message, Request, SendMessage, Target};
 
     use super::*;
+    use crate::shell::{AppRoute, MainContext, MainSurface as _};
     use crate::testing::{self, RecordingRouter, TestDaemon};
 
     /// Polls a task the executor has already run to completion.
@@ -1789,6 +1819,97 @@ mod tests {
         })
         .expect("the window renders");
         cx.update(|cx| assert!(chat_box.read(cx).open_menu().is_none()));
+    }
+
+    /// A window view drawing the real chat route around the composer slot.
+    struct ChatRouteHarness {
+        surface: crate::view::ChatSurface,
+        daemon: Entity<DaemonModel>,
+        chat: ChatId,
+        chat_box: Entity<ChatBox>,
+    }
+
+    impl Render for ChatRouteHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (connection, chat, transcript) = {
+                let daemon = self.daemon.read(cx);
+                (
+                    daemon.connection(),
+                    daemon.chat().cloned(),
+                    daemon.transcript().cloned(),
+                )
+            };
+            let context = MainContext {
+                route: AppRoute::Chat(self.chat),
+                connection,
+                chat,
+                transcript,
+            };
+            self.surface.render(&context, window, cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_chat_route_shows_the_box_under_the_transcript_and_sends(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+
+        let fixture = fixture(cx, false);
+        let chat = ChatId::generate();
+        fixture
+            .model
+            .update(cx, |daemon, cx| daemon.select_chat(chat, cx));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            simmr_ui::init(cx, ThemeMode::Light).expect("the design system starts");
+        });
+        let opening = cx.update(|cx| {
+            let daemon = fixture.model.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let chat_box = ChatBox::new(daemon.clone(), window, cx);
+                let surface = crate::view::ChatSurface::new(daemon.clone(), cx)
+                    .with_composer(Box::new(ChatBoxComposer::new(chat_box.clone())));
+                cx.new(|_| ChatRouteHarness {
+                    surface,
+                    daemon,
+                    chat,
+                    chat_box,
+                })
+            })
+        });
+        cx.run_until_parked();
+        let (window, harness) = ready(opening).expect("the test window opens");
+        let chat_box = harness.read_with(cx, |harness, _| harness.chat_box.clone());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let transcript = window.find("transcript-frame").bounds();
+            let input = window.find_by_label("Message Tofu");
+            assert!(input.visible());
+            assert!(
+                input.bounds().top() >= transcript.bottom(),
+                "the box sits under the transcript: {:?} vs {transcript:?}",
+                input.bounds()
+            );
+        })
+        .expect("the window renders");
+
+        focus_input(&chat_box, window, cx);
+        cx.update_window(window, |_, window, cx| {
+            window.input("hello from the chat route", cx);
+            window.press("enter", cx);
+        })
+        .expect("the window renders");
+        testing::pump(&fixture.runtime, cx);
+        let requests = fixture.router.requests();
+        assert!(
+            matches!(
+                &requests[0],
+                Request::SendMessage(message)
+                    if message.chat == chat
+                        && message.message == Message::text("hello from the chat route")
+            ),
+            "{requests:?}"
+        );
     }
 
     #[gpui_kit::test]

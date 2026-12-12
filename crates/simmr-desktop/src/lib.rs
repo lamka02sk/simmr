@@ -39,7 +39,7 @@ pub mod view;
 
 pub use args::{Args, ArgsError, Invocation, USAGE, default_socket};
 pub use bridge::{CommandOutcome, ConnectionState, DaemonHandle, DaemonModel, UI_EVENTS};
-pub use chat_box::ChatBox;
+pub use chat_box::{ChatBox, ChatBoxComposer};
 pub use models::{
     ChatModel, SidebarModel, TRANSCRIPT_TAIL, TopicModel, TranscriptModel, TranscriptRow,
 };
@@ -131,7 +131,13 @@ pub fn run(
                 cx,
                 move |window, cx| {
                     let daemon = cx.new(|cx| DaemonModel::new(runtime, client, socket, cx));
-                    let main = Box::new(ChatSurface::new(daemon.clone(), cx));
+                    // One chat box fills the chat route's composer slot; the
+                    // New chat route builds its own screen from the same model.
+                    let chat_box = ChatBox::new(daemon.clone(), window, cx);
+                    let main = Box::new(
+                        ChatSurface::new(daemon.clone(), cx)
+                            .with_composer(Box::new(ChatBoxComposer::new(chat_box))),
+                    );
                     cx.new(|cx| Shell::new(window, daemon, appearance, cx).with_main(main))
                 },
             );

@@ -1,9 +1,8 @@
 //! The window's shell: the sidebar frame, the main header and the route.
 //!
-//! The main area is drawn through [`MainSurface`]. [`Placeholder`] is what it
-//! shows now: the New chat screen, and the raw transcript rows with the chat
-//! box under them for a chat. The chat view and Tofu replace it without
-//! touching the shell or the bridge.
+//! The main area is drawn through [`MainSurface`]. [`Placeholder`] is the New
+//! chat screen, and the raw transcript rows a chat falls back to; the chat
+//! view replaces the chat half without touching the shell or the bridge.
 
 use gpui_kit::component::{IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -69,24 +68,22 @@ pub trait MainSurface: 'static {
     fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement;
 }
 
-/// The main area before the chat view arrives: the New chat screen, and the
-/// transcript with the chat box under it for a chat.
+/// The New chat screen, and the plain transcript a chat falls back to.
 ///
-/// A chat shows its transcript as plain rows of kind and text, so the data
-/// path is visible end to end. The chat view replaces that half and embeds the
-/// same chat box in its composer slot.
+/// The chat box is a GPUI entity and so needs a window, which the placeholder's
+/// constructor does not have (the chat view makes its default one): the screen
+/// is built on the first render, and kept after that.
 pub struct Placeholder {
-    new_chat: NewChatScreen,
-    chat_box: Entity<ChatBox>,
+    daemon: Entity<DaemonModel>,
+    new_chat: std::cell::RefCell<Option<NewChatScreen>>,
 }
 
 impl Placeholder {
-    /// Builds the surface around one chat box, shared by both routes.
-    pub fn new(daemon: Entity<DaemonModel>, window: &mut Window, cx: &mut App) -> Self {
-        let chat_box = ChatBox::new(daemon, window, cx);
+    /// A surface for `daemon`.
+    pub fn new(daemon: Entity<DaemonModel>) -> Self {
         Self {
-            new_chat: NewChatScreen::new(chat_box.clone()),
-            chat_box,
+            daemon,
+            new_chat: std::cell::RefCell::new(None),
         }
     }
 }
@@ -94,8 +91,19 @@ impl Placeholder {
 impl MainSurface for Placeholder {
     fn render(&self, context: &MainContext, window: &mut Window, cx: &mut App) -> AnyElement {
         match context.route {
-            AppRoute::NewChat => self.new_chat.render(context, window, cx),
-            AppRoute::Chat(_) => transcript(context, &self.chat_box, cx),
+            AppRoute::NewChat => {
+                let daemon = self.daemon.clone();
+                let mut slot = self.new_chat.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(NewChatScreen::new(ChatBox::new(daemon, window, cx)));
+                }
+                match slot.as_ref() {
+                    Some(screen) => screen.render(context, window, cx),
+                    // Just filled above; the match keeps the borrow short.
+                    None => gpui_kit::div().into_any_element(),
+                }
+            }
+            AppRoute::Chat(_) => transcript(context, cx),
         }
     }
 }
@@ -110,28 +118,8 @@ fn ended_line(reason: EndReason) -> &'static str {
     }
 }
 
-/// The selected session's items as plain text rows, with the chat box under
-/// them.
-fn transcript(context: &MainContext, chat_box: &Entity<ChatBox>, cx: &mut App) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .child(transcript_body(context, cx))
-        .child(
-            h_flex()
-                .w_full()
-                .flex_none()
-                .justify_center()
-                .px_6()
-                .pb_4()
-                .child(chat_box.clone()),
-        )
-        .into_any_element()
-}
-
-/// The scrolling transcript itself.
-fn transcript_body(context: &MainContext, cx: &mut App) -> AnyElement {
+/// The selected session's items as plain text rows.
+fn transcript(context: &MainContext, cx: &mut App) -> AnyElement {
     let body = match &context.transcript {
         Some(transcript) => {
             let transcript = transcript.read(cx);
@@ -285,7 +273,7 @@ impl Shell {
         // The shortcuts are global to the shell, so it must hold focus from
         // the first frame, before any click.
         window.focus(&focus_handle, cx);
-        let main = Box::new(Placeholder::new(daemon.clone(), window, cx));
+        let main = Box::new(Placeholder::new(daemon.clone()));
         Self {
             daemon,
             appearance,
