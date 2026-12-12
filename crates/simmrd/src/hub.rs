@@ -50,7 +50,7 @@ pub async fn spawn(
         Err(_) => return Err(EndReason::Closed),
     };
     let snapshot_pos = snapshot.as_of;
-    if let Err(err) = queue.try_send(
+    if let Err(err) = queue.try_send_snapshot(
         ServerMsg::Snapshot {
             sub,
             seq: 0,

@@ -17,7 +17,12 @@
 //! from: [`StoreSource`] reads the database through [`simmr_store::Reader`], and
 //! [`MemorySource`] serves tests and the daemon's live buffer. A subscription always takes
 //! its snapshot after it started listening for changes, and skips changes already in the
-//! snapshot, so there is no gap and no duplicate between the two.
+//! snapshot, so there is no gap between the two. A delta may repeat a row an earlier delta
+//! already carried; [`hub`] states the exact guarantee and why a repeat is harmless.
+//!
+//! A subscription id may be reused. Frames of the old subscription can still arrive after
+//! a new `Subscribe` for the same id, so a client ignores them until it sees the new
+//! snapshot with `seq` 0, or simply uses a fresh id for every subscription.
 //!
 //! # Logging
 //!
@@ -43,6 +48,7 @@ pub mod logging;
 pub mod notify;
 pub mod outbound;
 pub mod paths;
+pub mod reaper;
 pub mod role;
 pub mod server;
 pub mod shutdown;

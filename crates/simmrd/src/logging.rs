@@ -4,14 +4,17 @@
 //! Only ids, kinds and counts are ever recorded. Message bodies, answers and secrets never
 //! reach a log line, at any level, and the canary test in `tests/` checks it.
 
-use std::fs::OpenOptions;
-use std::io::IsTerminal;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::fmt;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -23,21 +26,17 @@ const KEEP_DAYS: usize = 7;
 ///
 /// # Errors
 ///
-/// The file system's error when the log file cannot be opened.
-pub fn init(log_dir: &Path) -> std::io::Result<()> {
-    if let Err(err) = crate::paths::ensure_dir(log_dir) {
-        return Err(std::io::Error::other(err));
-    }
+/// The file system's error when the log directory is not private or the log file cannot be
+/// opened.
+pub fn init(log_dir: &Path) -> Result<(), crate::error::DaemonError> {
+    crate::paths::ensure_dir(log_dir)?;
+    crate::paths::check_private(log_dir)?;
     prune(log_dir);
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join(format!("simmrd.{}.jsonl", today())))?;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let file_layer = fmt::layer()
         .json()
         .with_ansi(false)
-        .with_writer(std::sync::Mutex::new(file))
+        .with_writer(DailyFile::open(log_dir)?)
         .with_filter(filter.clone());
     let stderr_layer = fmt::layer()
         .compact()
@@ -49,6 +48,83 @@ pub fn init(log_dir: &Path) -> std::io::Result<()> {
         .with(stderr_layer)
         .init();
     Ok(())
+}
+
+/// The open log file and the date it belongs to.
+struct LogState {
+    date: String,
+    file: File,
+}
+
+/// A log file per day, reopened when the date changes: a daemon that runs for weeks keeps
+/// writing to today's file instead of the one it started with.
+struct DailyFile {
+    dir: PathBuf,
+    state: Mutex<LogState>,
+}
+
+impl DailyFile {
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        let date = today();
+        let file = open_log(dir, &date)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            state: Mutex::new(LogState { date, file }),
+        })
+    }
+
+    fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        rotate(&mut state, &self.dir, &today())?;
+        state.file.write(buf)
+    }
+}
+
+/// Reopens the log when `date` is not the open one, and prunes old files.
+fn rotate(state: &mut LogState, dir: &Path, date: &str) -> std::io::Result<()> {
+    if state.date != date {
+        state.file = open_log(dir, date)?;
+        state.date = date.to_owned();
+        prune(dir);
+    }
+    Ok(())
+}
+
+/// Opens one day's log file, readable only by its owner.
+fn open_log(dir: &Path, date: &str) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join(format!("simmrd.{date}.jsonl")))
+}
+
+impl<'a> MakeWriter<'a> for DailyFile {
+    type Writer = DailyWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        DailyWriter { file: self }
+    }
+}
+
+/// One write to the current day's file.
+struct DailyWriter<'a> {
+    file: &'a DailyFile,
+}
+
+impl Write for DailyWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut state = self
+            .file
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.file.flush()
+    }
 }
 
 /// Removes all but the newest [`KEEP_DAYS`] log files.
@@ -99,11 +175,30 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
     fn a_known_day_has_its_known_date() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn the_log_file_rotates_with_the_date_and_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = LogState {
+            date: "2026-01-01".to_owned(),
+            file: open_log(dir.path(), "2026-01-01").unwrap(),
+        };
+        rotate(&mut state, dir.path(), "2026-01-02").unwrap();
+        assert_eq!(state.date, "2026-01-02");
+        let mode = std::fs::metadata(dir.path().join("simmrd.2026-01-02.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the log is readable only by its owner");
     }
 }

@@ -35,12 +35,9 @@ pub enum DaemonError {
     /// A file system or socket operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// The log could not be set up.
-    #[error("cannot set up logging in {0}")]
-    Logging(PathBuf),
-    /// The runtime directory is readable by someone other than its owner.
-    #[error("the runtime directory {0} must be owned by this user and private to it")]
-    InsecureRuntimeDir(PathBuf),
+    /// A directory the daemon writes to is readable by someone other than its owner.
+    #[error("the directory {0} must be owned by this user and private to it")]
+    InsecureDir(PathBuf),
     /// The process could not be confined.
     #[error("cannot confine the daemon process")]
     Process(#[source] std::io::Error),

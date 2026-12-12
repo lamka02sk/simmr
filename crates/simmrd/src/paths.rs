@@ -75,26 +75,32 @@ impl Paths {
         self.data_dir.join("daemon-id")
     }
 
-    /// Creates the runtime, data and log directories. A directory this call creates is
-    /// `0700`; one that already exists is left with the permissions its owner chose.
+    /// Creates the runtime and data directories and checks that they, and the log
+    /// directory, are private. A directory this call creates is `0700`; one that already
+    /// exists is left with the permissions its owner chose, and refused if others can reach
+    /// it.
     ///
     /// # Errors
     ///
-    /// [`DaemonError::Path`] when a directory cannot be created.
+    /// [`DaemonError::Path`] when a directory cannot be created, and
+    /// [`DaemonError::InsecureDir`] when one is not private to this user.
     pub fn prepare(&self) -> Result<(), DaemonError> {
         for dir in [&self.runtime_dir, &self.data_dir] {
             ensure_dir(dir)?;
         }
         // The socket, the lock and (when overridden) the socket's parent live here. Another
         // user who can write it could replace the socket or the lock, so refuse it.
-        check_private(&self.runtime_dir)
+        check_private(&self.runtime_dir)?;
+        // The database holds every message and every transcript.
+        check_private(&self.data_dir)?;
+        Ok(())
     }
 }
 
 /// Refuses a directory owned by someone else or accessible to group or others.
-fn check_private(path: &Path) -> Result<(), DaemonError> {
+pub(crate) fn check_private(path: &Path) -> Result<(), DaemonError> {
     use std::os::unix::fs::MetadataExt;
-    let insecure = || DaemonError::InsecureRuntimeDir(path.to_path_buf());
+    let insecure = || DaemonError::InsecureDir(path.to_path_buf());
     let meta = std::fs::metadata(path).map_err(|source| DaemonError::Path {
         path: path.to_path_buf(),
         source,
@@ -164,9 +170,6 @@ mod tests {
             Some(dir.path().join("data")),
         )
         .unwrap();
-        assert!(matches!(
-            paths.prepare(),
-            Err(DaemonError::InsecureRuntimeDir(_))
-        ));
+        assert!(matches!(paths.prepare(), Err(DaemonError::InsecureDir(_))));
     }
 }

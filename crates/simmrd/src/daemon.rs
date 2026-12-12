@@ -17,6 +17,7 @@ use crate::identity;
 use crate::logging;
 use crate::notify;
 use crate::paths::{self, Paths};
+use crate::reaper::ChildReaper;
 use crate::server::Identity;
 use crate::server::{HeadlessRouter, Limits, Server};
 use crate::shutdown::{self, Shutdown};
@@ -29,7 +30,15 @@ use crate::source::StoreSource;
 pub fn take_activation(fd: &mut listenfd::ListenFd) -> Option<std::os::unix::net::UnixListener> {
     // The argument is an index into the passed descriptors, and systemd passes the
     // listening socket as the first one.
-    fd.take_unix_listener(0).ok().flatten()
+    match fd.take_unix_listener(0) {
+        Ok(listener) => listener,
+        Err(err) => {
+            if std::env::var_os("LISTEN_FDS").is_some() {
+                warn!(error = %err, "socket activation was requested but the first descriptor is not a unix listener");
+            }
+            None
+        }
+    }
 }
 
 /// Runs the daemon until it is told to stop.
@@ -45,7 +54,7 @@ pub async fn serve(
 ) -> Result<(), DaemonError> {
     let paths = Paths::resolve(socket, options.data_dir)?;
     paths.prepare()?;
-    logging::init(&paths.log_dir).map_err(|_| DaemonError::Logging(paths.log_dir.clone()))?;
+    logging::init(&paths.log_dir)?;
 
     let Some(instance) = SingleInstance::acquire(&paths.lock)? else {
         info!("another simmrd is already running; exiting");
@@ -75,6 +84,7 @@ pub async fn serve(
 
     let shutdown = Shutdown::new();
     install_signals(&shutdown)?;
+    spawn_reaper(Arc::new(ChildReaper::new()), &shutdown)?;
     spawn_watchdog(&shutdown);
     // Tell systemd as soon as the stop starts, not after the drain.
     let mut stopping = shutdown.subscribe();
@@ -114,7 +124,9 @@ fn confine_process() -> Result<(), DaemonError> {
         .map_err(|errno| {
             DaemonError::Process(io::Error::from_raw_os_error(errno.raw_os_error()))
         })?;
-    rustix::process::set_child_subreaper(None).map_err(|errno| {
+    // The kernel only looks at whether the argument is zero, so any real pid enables it;
+    // rustix models that argument as an optional pid, where `None` would mean zero.
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(|errno| {
         DaemonError::Process(io::Error::from_raw_os_error(errno.raw_os_error()))
     })?;
     Ok(())
@@ -213,6 +225,30 @@ fn install_signals(shutdown: &Shutdown) -> Result<(), DaemonError> {
         }
         info!("signal received, shutting down");
         shutdown.trigger();
+    });
+    Ok(())
+}
+
+/// Reaps orphaned descendants whenever a child changes state.
+///
+/// The engine registers the pids it spawns through [`ChildReaper::track`]; everything else
+/// that reparents to the daemon (because it is a subreaper) is reaped here.
+fn spawn_reaper(reaper: Arc<ChildReaper>, shutdown: &Shutdown) -> Result<(), DaemonError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut child = signal(SignalKind::child())?;
+    let mut stop = shutdown.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = child.recv() => {
+                    let reaped = reaper.reap();
+                    if reaped > 0 {
+                        tracing::debug!(reaped, "reaped orphaned descendants");
+                    }
+                }
+                _ = shutdown::wait(&mut stop) => break,
+            }
+        }
     });
     Ok(())
 }

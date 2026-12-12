@@ -112,6 +112,23 @@ impl OutboundQueue {
         self.try_push(encode(msg, sub)?)
     }
 
+    /// Encodes a snapshot and queues it, accepting it even over the byte budget when the
+    /// queue is empty.
+    ///
+    /// One snapshot can be larger than the budget but still fit the protocol's frame limit.
+    /// Refusing it would end its subscription as lagging, and the client would resubscribe
+    /// into the same loop forever. Everything queued behind it is over budget, so only the
+    /// first frame gets the exception.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Full`] when the queue is not empty and the budget is used up,
+    /// [`SendError::Closed`] when the connection is gone, [`SendError::Encode`] when it
+    /// cannot be encoded.
+    pub fn try_send_snapshot(&self, msg: ServerMsg, sub: Option<SubId>) -> Result<(), SendError> {
+        self.try_push_with(encode(msg, sub)?, true)
+    }
+
     /// Queues an already encoded frame without waiting.
     ///
     /// # Errors
@@ -119,8 +136,15 @@ impl OutboundQueue {
     /// [`SendError::Full`] when the queue or the byte budget is full; the frame is dropped.
     /// [`SendError::Closed`] when the connection is gone.
     pub fn try_push(&self, out: Outbound) -> Result<(), SendError> {
+        self.try_push_with(out, false)
+    }
+
+    /// Queues a frame, with the byte budget waived for an empty queue when
+    /// `exempt_over_budget` is set.
+    fn try_push_with(&self, out: Outbound, exempt_over_budget: bool) -> Result<(), SendError> {
         let bytes = out.frame.len();
-        if self.queued.fetch_add(bytes, Ordering::AcqRel) + bytes > self.limit {
+        let queued = self.queued.fetch_add(bytes, Ordering::AcqRel);
+        if queued + bytes > self.limit && !(exempt_over_budget && queued == 0) {
             self.queued.fetch_sub(bytes, Ordering::AcqRel);
             return Err(SendError::Full);
         }
@@ -143,4 +167,38 @@ fn encode(msg: ServerMsg, sub: Option<SubId>) -> Result<Outbound, CodecError> {
     let mut frame = Vec::new();
     encode_frame(&msg, &mut frame)?;
     Ok(Outbound { frame, sub })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(bytes: usize) -> Outbound {
+        Outbound {
+            frame: vec![0; bytes],
+            sub: None,
+        }
+    }
+
+    #[test]
+    fn only_a_snapshot_may_exceed_the_budget_on_an_empty_queue() {
+        let (queue, _out) = OutboundQueue::new(10);
+        assert!(
+            matches!(queue.try_push(frame(100)), Err(SendError::Full)),
+            "a delta over the budget is refused"
+        );
+        assert!(
+            queue.try_push_with(frame(100), true).is_ok(),
+            "an empty queue takes an oversize snapshot"
+        );
+        assert!(
+            matches!(queue.try_push_with(frame(100), true), Err(SendError::Full)),
+            "only the first frame gets the exception"
+        );
+        queue.release_handle().release(100);
+        assert!(
+            queue.try_push(frame(5)).is_ok(),
+            "the budget is back after a release"
+        );
+    }
 }

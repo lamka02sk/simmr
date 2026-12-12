@@ -5,9 +5,9 @@
 //! through [`simmr_store::Reader`]; [`MemorySource`] is the in-memory implementation the
 //! tests use, and the shape the daemon's live buffer will take.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use simmr_proto::{JournalPos, Resume, Topic, TopicDelta, TopicSnapshot};
 use simmr_store::{Change, Reader};
@@ -108,6 +108,68 @@ pub trait TopicSource: Send + Sync {
 pub struct StoreSource {
     reader: Mutex<Reader>,
     events: broadcast::Sender<SourceEvent>,
+    /// Deltas already computed, so every subscription on a topic shares one read.
+    deltas: Mutex<DeltaCache>,
+    /// Wakes the subscriptions waiting for a read another one is doing.
+    delta_ready: Condvar,
+    /// Counts real reads, so a test can prove they are shared.
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+/// How many computed `(change, topic)` deltas are kept for subscriptions catching up.
+///
+/// Every subscription consumes changes in order, so only recent positions are asked for
+/// again; a subscriber that fell further behind recomputes instead of growing the cache.
+const DELTA_CACHE: usize = 256;
+
+/// The deltas of recent changes, and which ones are being computed right now.
+#[derive(Debug, Default)]
+struct DeltaCache {
+    entries: HashMap<(JournalPos, Topic), Vec<Delta>>,
+    order: VecDeque<(JournalPos, Topic)>,
+    computing: HashSet<(JournalPos, Topic)>,
+}
+
+impl DeltaCache {
+    /// Stores a computed result, dropping the oldest when the cache is full.
+    fn insert(&mut self, key: (JournalPos, Topic), deltas: Vec<Delta>) {
+        if self.entries.insert(key.clone(), deltas).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > DELTA_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// One in-progress delta computation: it marks the key while it runs and clears it, waking
+/// the waiters, however it ends.
+struct Computation<'a> {
+    source: &'a StoreSource,
+    key: (JournalPos, Topic),
+}
+
+impl Computation<'_> {
+    /// Caches a successful result. Dropping the guard then clears the mark and notifies.
+    fn record(self, deltas: &Result<Vec<Delta>, SourceError>) {
+        if let Ok(deltas) = deltas
+            && let Ok(mut cache) = self.source.deltas.lock()
+        {
+            cache.insert(self.key.clone(), deltas.clone());
+        }
+    }
+}
+
+impl Drop for Computation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.source.deltas.lock() {
+            cache.computing.remove(&self.key);
+        }
+        self.source.delta_ready.notify_all();
+    }
 }
 
 impl StoreSource {
@@ -118,6 +180,10 @@ impl StoreSource {
         Self {
             reader: Mutex::new(reader),
             events,
+            deltas: Mutex::new(DeltaCache::default()),
+            delta_ready: Condvar::new(),
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -142,19 +208,52 @@ impl TopicSource for StoreSource {
     }
 
     fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Vec<Delta>, SourceError> {
-        let SourceEvent::Committed { changes, .. } = event else {
+        let SourceEvent::Committed { pos, changes } = event else {
             return Ok(Vec::new());
         };
-        let reader = self.reader.lock().map_err(|_| SourceError::Poisoned)?;
-        let deltas = reader.deltas(topic, changes)?;
-        Ok(deltas
-            .deltas
-            .into_iter()
-            .map(|body| Delta {
-                as_of: deltas.as_of,
-                body,
-            })
-            .collect())
+        // One read per change and topic, however many subscriptions ask for it: the first
+        // computes, the others wait and take its result.
+        let key = (*pos, topic.clone());
+        let mut cache = self.deltas.lock().map_err(|_| SourceError::Poisoned)?;
+        loop {
+            if let Some(deltas) = cache.entries.get(&key) {
+                return Ok(deltas.clone());
+            }
+            if !cache.computing.contains(&key) {
+                break;
+            }
+            cache = self
+                .delta_ready
+                .wait(cache)
+                .map_err(|_| SourceError::Poisoned)?;
+        }
+        cache.computing.insert(key.clone());
+        drop(cache);
+        // Removes the in-progress mark and wakes the waiters even if the read panics.
+        let computation = Computation { source: self, key };
+
+        let computed: Result<Vec<Delta>, SourceError> = match self.reader.lock() {
+            Ok(reader) => {
+                #[cfg(test)]
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                reader
+                    .deltas(topic, changes)
+                    .map(|deltas| {
+                        deltas
+                            .deltas
+                            .into_iter()
+                            .map(|body| Delta {
+                                as_of: deltas.as_of,
+                                body,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(Into::into)
+            }
+            Err(_) => Err(SourceError::Poisoned),
+        };
+        computation.record(&computed);
+        computed
     }
 
     fn subscribe(&self) -> broadcast::Receiver<SourceEvent> {
@@ -305,6 +404,27 @@ mod tests {
         assert!(
             source.deltas(&Topic::Agents, &event).unwrap().is_empty(),
             "other topics see nothing"
+        );
+    }
+
+    #[test]
+    fn subscriptions_to_one_change_share_a_single_read() {
+        let store = simmr_store::Store::open_in_memory().unwrap();
+        let source = StoreSource::new(store.reader().unwrap());
+        let event = SourceEvent::Committed {
+            pos: JournalPos::new(1),
+            changes: Vec::new().into_boxed_slice(),
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| source.deltas(&Topic::Sidebar, &event).unwrap());
+            let second = scope.spawn(|| source.deltas(&Topic::Sidebar, &event).unwrap());
+            assert!(first.join().unwrap().is_empty());
+            assert!(second.join().unwrap().is_empty());
+        });
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            1,
+            "the second subscription reused the first one's read"
         );
     }
 }

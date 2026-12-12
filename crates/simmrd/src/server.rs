@@ -42,8 +42,18 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the accept loop waits after a failed accept.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
+/// How often a failing accept is logged, so a descriptor shortage does not flood the log.
+const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a refused connection may take to read the preamble and the rejection.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// How many read bytes are buffered between frames.
 const READ_CHUNK: usize = 8 * 1024;
+
+/// The largest `Hello` frame, before the role is decided. A handshake needs a few hundred
+/// bytes; the cap keeps an unauthenticated peer from making the daemon buffer megabytes.
+const MAX_HELLO_FRAME: usize = 64 * 1024;
 
 /// How long an applied command is remembered for a retry.
 const COMMAND_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -164,16 +174,32 @@ impl Server {
         });
         let mut tasks = JoinSet::new();
         let mut stop = shutdown.subscribe();
+        let mut last_accept_warning: Option<Instant> = None;
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown::wait(&mut stop) => break,
-                joined = tasks.join_next(), if !tasks.is_empty() => { let _ = joined; }
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(err)) = joined
+                        && err.is_panic()
+                    {
+                        let incident = uuid::Uuid::now_v7();
+                        warn!(incident = %incident, "a connection task panicked");
+                    }
+                }
                 accepted = listener.accept() => {
                     let (stream, _) = match accepted {
                         Ok(pair) => pair,
                         Err(err) => {
-                            warn!(error = %err, "accepting a connection failed; retrying");
+                            // A descriptor shortage fails every accept in a row; one line
+                            // every few seconds says as much as one per attempt.
+                            let now = Instant::now();
+                            if last_accept_warning
+                                .is_none_or(|at| now.duration_since(at) >= ACCEPT_WARN_EVERY)
+                            {
+                                warn!(error = %err, "accepting a connection failed; retrying");
+                                last_accept_warning = Some(now);
+                            }
                             tokio::time::sleep(ACCEPT_BACKOFF).await;
                             continue;
                         }
@@ -181,6 +207,9 @@ impl Server {
                     while tasks.try_join_next().is_some() {}
                     if tasks.len() >= limits.max_connections {
                         debug!(limit = limits.max_connections, "connection limit reached; refusing a client");
+                        // The refusal holds one descriptor for at most its timeout, so a
+                        // flood cannot keep it alive; it is not part of the connection set.
+                        tokio::spawn(refuse_connection(stream));
                         continue;
                     }
                     tasks.spawn(handle_connection(stream, Arc::clone(&context)));
@@ -193,7 +222,16 @@ impl Server {
         loop {
             tokio::select! {
                 _ = &mut deadline => { tasks.abort_all(); break }
-                joined = tasks.join_next() => { if joined.is_none() { break } }
+                joined = tasks.join_next() => {
+                    match joined {
+                        None => break,
+                        Some(Err(err)) if err.is_panic() => {
+                            let incident = uuid::Uuid::now_v7();
+                            warn!(incident = %incident, "a connection task panicked");
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
         }
         while tasks.join_next().await.is_some() {}
@@ -243,6 +281,31 @@ async fn handle_connection(stream: UnixStream, context: Arc<ConnectionContext>) 
         Ok(()) => debug!("connection closed"),
         Err(err) => debug!(error = err.kind(), "connection ended"),
     }
+}
+
+/// Tells a client over the connection cap that the daemon is busy, then closes.
+///
+/// Best effort and bounded: an unresponsive peer holds the task for at most
+/// [`REFUSAL_TIMEOUT`], and a client that never sends a preamble gets nothing.
+async fn refuse_connection(mut stream: UnixStream) {
+    let answer = async {
+        let mut pre = [0u8; simmr_proto::PREAMBLE_LEN];
+        stream.read_exact(&mut pre).await?;
+        let PreambleScan::Found { major, .. } = scan_preamble(&pre, Noise::Forbidden)? else {
+            return Ok(());
+        };
+        stream.write_all(&preamble(major)).await?;
+        write_msg(
+            &mut stream,
+            &ServerMsg::Rejected(Rejected {
+                code: ErrorCode::Busy,
+                message: "the daemon is at its connection limit".to_owned(),
+                detail: None,
+            }),
+        )
+        .await
+    };
+    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, answer).await;
 }
 
 /// Runs the handshake, then the frame loop.
@@ -303,7 +366,7 @@ async fn handshake(
         .await?;
 
     let mut buffered = Vec::new();
-    let Some(first) = read_msg(stream, &mut buffered).await? else {
+    let Some(first) = read_msg(stream, &mut buffered, MAX_HELLO_FRAME).await? else {
         return Err(ConnError::Closed);
     };
     let Incoming::Frame(ClientMsg::Hello(hello)) = first else {
@@ -442,7 +505,7 @@ impl Connection<'_> {
                     self.restart = self.context.shutdown.restart_requested();
                     return Ok(());
                 }
-                incoming = read_msg(&mut read, &mut buffered) => {
+                incoming = read_msg(&mut read, &mut buffered, simmr_proto::MAX_FRAME_LEN) => {
                     match incoming? {
                         Some(Incoming::Frame(msg)) => self.handle(msg).await?,
                         Some(Incoming::UnknownRequest(id)) => {
@@ -492,24 +555,27 @@ impl Connection<'_> {
             }
             return self.respond(id, Err(error)).await;
         }
-        match self.context.commands.begin(&request) {
-            Ok(Some(reply)) => {
+        let guard = match self.context.commands.begin(&request) {
+            Ok(CommandStart::Recorded(reply)) => {
                 debug!(
                     request = request.kind(),
                     "a repeated command got its recorded reply"
                 );
                 return self.respond(id, Ok(reply)).await;
             }
-            Ok(None) => {}
+            Ok(CommandStart::Untracked) => None,
+            Ok(CommandStart::Running(guard)) => Some(guard),
             Err(error) => return self.respond(id, Err(error)).await,
-        }
+        };
         let (result, restart) = if let Request::Shutdown(shutdown) = &request {
             (Ok(Reply::Done), Some(shutdown.restart))
         } else {
             (self.context.router.route(&request), None)
         };
         debug!(request = request.kind(), "request");
-        self.context.commands.finish(&request, &result);
+        if let Some(guard) = guard {
+            guard.finish(&result);
+        }
         self.respond(id, result).await?;
         if let Some(restart) = restart {
             self.shutting_down = true;
@@ -621,31 +687,51 @@ fn topic_allowed(role: ClientRole) -> bool {
     )
 }
 
-/// The identity of a command attempt: its id and a fingerprint of what it asked for, so the
-/// same id used for a different request is a conflict, not a stale reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CommandKey {
-    command: simmr_proto::CommandId,
+/// How many commands the log keeps before evicting the oldest finished ones.
+const COMMAND_LOG_CAP: usize = 1024;
+
+/// What the log knows about one command id.
+#[derive(Clone, Debug)]
+struct CommandEntry {
+    /// The hash of the request, so a reused id with another body is a conflict.
     fingerprint: u64,
+    /// When it started or finished, for expiry and for evicting the oldest.
+    at: Instant,
+    /// Whether it is running now or already has its reply.
+    state: CommandState,
 }
 
-/// What the log knows about a command.
-enum CommandEntry {
+/// The state of one command id.
+#[derive(Clone, Debug)]
+enum CommandState {
     /// A request is handling it right now.
     InFlight,
     /// It finished with this reply.
     Applied(Reply),
 }
 
-/// Remembers commands, so a client that retries after a dropped link gets the same reply
-/// instead of the command running twice.
-struct CommandLog {
-    ttl: Duration,
-    state: Mutex<CommandState>,
+/// What [`CommandLog::begin`] says about a request.
+#[derive(Debug)]
+enum CommandStart<'a> {
+    /// A read or a Ping: nothing to remember.
+    Untracked,
+    /// The command ran before; this is its recorded reply.
+    Recorded(Reply),
+    /// The command runs now. Finishing or dropping the guard settles it.
+    Running(CommandGuard<'a>),
 }
 
-struct CommandState {
-    entries: HashMap<CommandKey, (Instant, CommandEntry)>,
+/// Remembers commands, so a client that retries after a dropped link gets the same reply
+/// instead of the command running twice.
+#[derive(Debug)]
+struct CommandLog {
+    ttl: Duration,
+    state: Mutex<CommandLogState>,
+}
+
+#[derive(Debug)]
+struct CommandLogState {
+    entries: HashMap<simmr_proto::CommandId, CommandEntry>,
     last_prune: Instant,
 }
 
@@ -653,7 +739,7 @@ impl CommandLog {
     fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            state: Mutex::new(CommandState {
+            state: Mutex::new(CommandLogState {
                 entries: HashMap::new(),
                 last_prune: Instant::now(),
             }),
@@ -661,76 +747,105 @@ impl CommandLog {
     }
 
     /// Marks a command as running, or returns a recorded reply, or a conflict.
-    fn begin(&self, request: &Request) -> Result<Option<Reply>, ProtoError> {
-        let Some(key) = CommandKey::of(request)? else {
-            return Ok(None);
+    fn begin(&self, request: &Request) -> Result<CommandStart<'_>, ProtoError> {
+        let Some(command) = request.command() else {
+            return Ok(CommandStart::Untracked);
         };
+        let fingerprint = fingerprint(request)?;
         let mut state = self.state.lock().map_err(|_| poisoned())?;
         state.prune(self.ttl);
         let now = Instant::now();
         if state
             .entries
-            .get(&key)
-            .is_some_and(|(at, _)| now.duration_since(*at) >= self.ttl)
+            .get(&command)
+            .is_some_and(|entry| now.duration_since(entry.at) >= self.ttl)
         {
-            state.entries.remove(&key);
+            state.entries.remove(&command);
         }
-        match state.entries.get(&key) {
-            Some((_, CommandEntry::Applied(reply))) => Ok(Some(reply.clone())),
-            Some((_, CommandEntry::InFlight)) => Err(ProtoError::new(
+        match state.entries.get(&command) {
+            Some(entry) if entry.fingerprint != fingerprint => Err(ProtoError::new(
                 ErrorCode::Conflict,
-                "the command is still running",
-            )
-            .with_retry(Retry::After { ms: 100 })),
+                "the command id was used for a different request",
+            )),
+            Some(entry) => match &entry.state {
+                CommandState::Applied(reply) => Ok(CommandStart::Recorded(reply.clone())),
+                CommandState::InFlight => Err(ProtoError::new(
+                    ErrorCode::Conflict,
+                    "the command is still running",
+                )
+                .with_retry(Retry::After { ms: 100 })),
+            },
             None => {
-                if state
-                    .entries
-                    .keys()
-                    .any(|entry| entry.command == key.command)
-                {
-                    return Err(ProtoError::new(
-                        ErrorCode::Conflict,
-                        "the command id was used for a different request",
-                    ));
-                }
-                state.entries.insert(key, (now, CommandEntry::InFlight));
-                Ok(None)
-            }
-        }
-    }
-
-    /// Records the reply of a finished command, or forgets it after an error so a retry may
-    /// run again.
-    fn finish(&self, request: &Request, result: &Result<Reply, ProtoError>) {
-        let Ok(Some(key)) = CommandKey::of(request) else {
-            return;
-        };
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        match result {
-            Ok(reply) => {
-                state
-                    .entries
-                    .insert(key, (Instant::now(), CommandEntry::Applied(reply.clone())));
-            }
-            Err(_) => {
-                state.entries.remove(&key);
+                state.entries.insert(
+                    command,
+                    CommandEntry {
+                        fingerprint,
+                        at: now,
+                        state: CommandState::InFlight,
+                    },
+                );
+                state.enforce_cap();
+                Ok(CommandStart::Running(CommandGuard {
+                    log: self,
+                    command,
+                    fingerprint,
+                    finished: false,
+                }))
             }
         }
     }
 }
 
-impl CommandKey {
-    /// The key of a request that changes something, `None` for a read.
-    fn of(request: &Request) -> Result<Option<Self>, ProtoError> {
-        let Some(command) = request.command() else {
-            return Ok(None);
+/// A command that is in flight, removed from the log when dropped unless it is finished.
+///
+/// A request that panics or whose future is cancelled drops its guard, so its id is free
+/// for the retry instead of staying `Conflict` for a day.
+#[derive(Debug)]
+struct CommandGuard<'a> {
+    log: &'a CommandLog,
+    command: simmr_proto::CommandId,
+    fingerprint: u64,
+    finished: bool,
+}
+
+impl CommandGuard<'_> {
+    /// Records the command's reply, or forgets it after an error so a retry may run again.
+    fn finish(mut self, result: &Result<Reply, ProtoError>) {
+        self.finished = true;
+        let Ok(mut state) = self.log.state.lock() else {
+            return;
         };
-        Ok(Some(Self {
-            command,
-            fingerprint: fingerprint(request)?,
-        }))
+        match result {
+            Ok(reply) => {
+                state.entries.insert(
+                    self.command,
+                    CommandEntry {
+                        fingerprint: self.fingerprint,
+                        at: Instant::now(),
+                        state: CommandState::Applied(reply.clone()),
+                    },
+                );
+            }
+            Err(_) => {
+                state.entries.remove(&self.command);
+            }
+        }
+    }
+}
+
+impl Drop for CommandGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Ok(mut state) = self.log.state.lock()
+            && state.entries.get(&self.command).is_some_and(|entry| {
+                entry.fingerprint == self.fingerprint
+                    && matches!(entry.state, CommandState::InFlight)
+            })
+        {
+            state.entries.remove(&self.command);
+        }
     }
 }
 
@@ -750,10 +865,15 @@ fn fingerprint(request: &Request) -> Result<u64, ProtoError> {
 
 /// The error of a poisoned command log: refuse the request rather than run it twice.
 fn poisoned() -> ProtoError {
-    ProtoError::new(ErrorCode::Internal, "the command log is unavailable")
+    let incident = uuid::Uuid::now_v7().to_string();
+    warn!(incident = %incident, "the command log lock was poisoned; refusing the request");
+    ProtoError {
+        incident: Some(incident),
+        ..ProtoError::new(ErrorCode::Internal, "the command log is unavailable")
+    }
 }
 
-impl CommandState {
+impl CommandLogState {
     /// Drops commands older than `ttl`, at most every [`COMMAND_PRUNE_EVERY`].
     fn prune(&mut self, ttl: Duration) {
         let now = Instant::now();
@@ -761,8 +881,25 @@ impl CommandState {
             return;
         }
         self.entries
-            .retain(|_, (at, _)| now.duration_since(*at) < ttl);
+            .retain(|_, entry| now.duration_since(entry.at) < ttl);
         self.last_prune = now;
+    }
+
+    /// Drops the oldest finished commands until the log is back under its cap. Commands
+    /// still running are never evicted; a burst of them may exceed the cap until they end.
+    fn enforce_cap(&mut self) {
+        while self.entries.len() > COMMAND_LOG_CAP {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| matches!(entry.state, CommandState::Applied(_)))
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(command, _)| *command);
+            let Some(oldest) = oldest else {
+                return;
+            };
+            self.entries.remove(&oldest);
+        }
     }
 }
 
@@ -805,6 +942,7 @@ enum LenientClientMsg {
 async fn read_msg<R: AsyncRead + Unpin>(
     stream: &mut R,
     buf: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<Option<Incoming>, ConnError> {
     loop {
         match decode_frame::<ClientMsg>(buf) {
@@ -817,10 +955,10 @@ async fn read_msg<R: AsyncRead + Unpin>(
             }
             Ok(None) => {}
             Err(CodecError::Decode(_)) => {
-                let payload = frame_payload(buf).ok_or(ConnError::ShortFrame)?.to_vec();
-                let lenient = rmp_serde::from_slice::<LenientClientMsg>(&payload);
-                // The whole frame is here, so it can be dropped and the stream continues.
+                let payload = frame_payload(buf).ok_or(ConnError::ShortFrame)?;
                 let consumed = FRAME_HEADER_LEN + payload.len();
+                let lenient = rmp_serde::from_slice::<LenientClientMsg>(payload);
+                // The whole frame is here, so it can be dropped and the stream continues.
                 buf[..consumed].fill(0);
                 buf.drain(..consumed);
                 return Ok(Some(match lenient {
@@ -829,6 +967,14 @@ async fn read_msg<R: AsyncRead + Unpin>(
                 }));
             }
             Err(err) => return Err(err.into()),
+        }
+        // An announced frame is refused before its payload is read, so a peer cannot make
+        // the daemon buffer more than the caller's limit.
+        if let Some(header) = buf.get(..FRAME_HEADER_LEN) {
+            let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            if usize::try_from(len).is_ok_and(|len| len > limit) {
+                return Err(ConnError::FrameTooLarge);
+            }
         }
         let mut chunk = [0u8; READ_CHUNK];
         let read = stream.read(&mut chunk).await?;
@@ -879,6 +1025,9 @@ enum ConnError {
     /// a decode error.
     #[error("incomplete frame")]
     ShortFrame,
+    /// A frame was larger than the caller allows, before it was buffered.
+    #[error("the frame is too large")]
+    FrameTooLarge,
     /// The client did not finish the handshake in time.
     #[error("the handshake timed out")]
     HandshakeTimeout,
@@ -899,6 +1048,7 @@ impl ConnError {
             Self::Codec(_) => "codec",
             Self::Preamble(_) | Self::ShortPreamble => "preamble",
             Self::ShortFrame => "short frame",
+            Self::FrameTooLarge => "frame too large",
             Self::HandshakeTimeout => "handshake timeout",
             Self::Closed => "closed",
             Self::Outbound(_) => "outbound",
@@ -924,11 +1074,16 @@ mod tests {
         let log = CommandLog::new(COMMAND_TTL);
         let command = CommandId::generate();
         let request = compact(command, ChatId::generate());
-        assert_eq!(log.begin(&request).unwrap(), None);
+        let CommandStart::Running(guard) = log.begin(&request).unwrap() else {
+            panic!("the first attempt runs");
+        };
         // The same command while it runs is a conflict, not a second run.
         assert_eq!(log.begin(&request).unwrap_err().code, ErrorCode::Conflict);
-        log.finish(&request, &Ok(Reply::Done));
-        assert_eq!(log.begin(&request).unwrap(), Some(Reply::Done));
+        guard.finish(&Ok(Reply::Done));
+        let CommandStart::Recorded(reply) = log.begin(&request).unwrap() else {
+            panic!("the repeat gets the recorded reply");
+        };
+        assert_eq!(reply, Reply::Done);
         // The same id for a different body is a conflict, not the old reply.
         let other = compact(command, ChatId::generate());
         assert_eq!(log.begin(&other).unwrap_err().code, ErrorCode::Conflict);
@@ -938,8 +1093,46 @@ mod tests {
     fn a_failed_command_may_run_again() {
         let log = CommandLog::new(COMMAND_TTL);
         let request = compact(CommandId::generate(), ChatId::generate());
-        assert_eq!(log.begin(&request).unwrap(), None);
-        log.finish(&request, &Err(ProtoError::new(ErrorCode::Busy, "busy")));
-        assert_eq!(log.begin(&request).unwrap(), None);
+        let CommandStart::Running(guard) = log.begin(&request).unwrap() else {
+            panic!("the first attempt runs");
+        };
+        guard.finish(&Err(ProtoError::new(ErrorCode::Busy, "busy")));
+        assert!(matches!(
+            log.begin(&request).unwrap(),
+            CommandStart::Running(_)
+        ));
+    }
+
+    #[test]
+    fn a_dropped_guard_lets_the_retry_run() {
+        let log = CommandLog::new(COMMAND_TTL);
+        let request = compact(CommandId::generate(), ChatId::generate());
+        let CommandStart::Running(guard) = log.begin(&request).unwrap() else {
+            panic!("the first attempt runs");
+        };
+        // A panicking route unwinds through the guard without finishing it.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("the route panicked");
+        }));
+        assert!(panicked.is_err());
+        assert!(matches!(
+            log.begin(&request).unwrap(),
+            CommandStart::Running(_)
+        ));
+    }
+
+    #[test]
+    fn the_log_evicts_the_oldest_finished_commands() {
+        let log = CommandLog::new(COMMAND_TTL);
+        for _ in 0..=COMMAND_LOG_CAP {
+            let request = compact(CommandId::generate(), ChatId::generate());
+            let CommandStart::Running(guard) = log.begin(&request).unwrap() else {
+                panic!("each attempt runs");
+            };
+            guard.finish(&Ok(Reply::Done));
+        }
+        let state = log.state.lock().unwrap();
+        assert!(state.entries.len() <= COMMAND_LOG_CAP);
     }
 }
