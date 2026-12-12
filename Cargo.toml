@@ -36,9 +36,6 @@ uuid = { version = "1.29.3", features = ["serde", "v7"] }
 zeroize = "1.9.2"
 
 [workspace.lints.cargo]
-# GPUI Kit is pinned here ahead of the first crate that uses it. Remove this allow once
-# the first crate depends on the gpui-kit pin.
-unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -46,3 +43,8 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+# GPUI is slow in debug builds; optimize dependencies while keeping workspace
+# crates unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
