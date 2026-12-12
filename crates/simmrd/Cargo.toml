@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 simmr-engine.workspace = true
+simmr-driver.workspace = true
 simmr-proto.workspace = true
 simmr-store.workspace = true
 thiserror.workspace = true
@@ -32,5 +33,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+simmr-driver-claude.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
