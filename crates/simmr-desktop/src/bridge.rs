@@ -483,7 +483,7 @@ impl DaemonModel {
     /// Sends `request` on the runtime and records its outcome.
     ///
     /// `on_reply` runs on an accepted reply, before the outcome is recorded.
-    fn send(
+    pub(crate) fn send(
         &mut self,
         command: CommandId,
         request: Request,
@@ -497,9 +497,10 @@ impl DaemonModel {
         self.record(CommandOutcome::Pending(command));
         cx.notify();
         cx.spawn(async move |daemon, cx| {
-            let Ok(result) = reply.await else {
-                return;
-            };
+            // A closed channel means the client task ended without a reply,
+            // for example when the connection was lost: record it as a
+            // failure so the outcome never stays pending.
+            let result = reply.await.unwrap_or(Err(RequestError::Closed));
             if let Err(error) = daemon.update(cx, |daemon, cx| {
                 daemon.finish_command(command, result, cx, on_reply);
             }) {
