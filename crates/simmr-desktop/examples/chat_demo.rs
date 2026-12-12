@@ -16,7 +16,7 @@ use simmr_client::{Client, ClientConfig};
 use simmr_desktop::models::TRANSCRIPT_TAIL;
 use simmr_proto::{
     AgentKind, BuildId, ChatActivity, ChatHeader, ChatId, ChatRow, ChatSession, ChatStats,
-    ChatView, ClientRole, DaemonId, Effort, HostId, ItemBody, ItemIdx, ItemState, Marker, ModelId,
+    ChatView, ClientRole, DaemonId, HostId, ItemBody, ItemIdx, ItemState, Marker, ModelId,
     NeedsYou, NeedsYouId, NeedsYouKind, NeedsYouOwner, NeedsYouRef, NeedsYouState, PermissionMode,
     Question, QuestionOption, SessionConfig, SessionId, SessionRef, SessionState, Sha256Digest,
     SidebarView, Timestamp, ToolCall, ToolKind, ToolOutcome, Topic, TopicDelta, TopicSnapshot,
@@ -155,8 +155,8 @@ fn seed(
             }),
             config: SessionConfig {
                 agent: AgentKind::ClaudeCode,
-                model: ModelId("opus-5.5".to_owned()),
-                effort: Some(Effort::High),
+                model: ModelId("model-one".to_owned()),
+                effort: None,
                 mode: PermissionMode::PlanOnly,
             },
             stats: ChatStats {

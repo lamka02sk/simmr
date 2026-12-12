@@ -4,7 +4,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::prelude::*;
@@ -44,18 +44,11 @@ impl Follow {
     }
 
     /// Whether new content may scroll the list.
+    ///
+    /// The list itself keeps the reader's place; this decides whether the
+    /// view asks it to scroll to the end after a row grew.
     pub fn follows(&self) -> bool {
         self.at_bottom
-    }
-
-    /// Whether the jump-to-latest affordance shows.
-    pub fn shows_jump(&self) -> bool {
-        !self.at_bottom
-    }
-
-    /// The reader jumped back to the latest row.
-    pub fn jump(&mut self) {
-        self.at_bottom = true;
     }
 
     /// A chat opens at its bottom.
@@ -100,28 +93,54 @@ impl RowKind {
     }
 }
 
+/// Where a streaming row's text goes: the live text view, or a recorder in
+/// tests.
+trait TextSink {
+    /// Parses `text` as appended to what was fed before.
+    fn append(&mut self, text: &str, cx: &mut App);
+    /// Parses `text` as a replacement of everything fed before.
+    fn replace(&mut self, text: &str, cx: &mut App);
+}
+
+impl TextSink for Entity<TextViewState> {
+    fn append(&mut self, text: &str, cx: &mut App) {
+        self.update(cx, |state, cx| state.push_str(text, cx));
+    }
+
+    fn replace(&mut self, text: &str, cx: &mut App) {
+        self.update(cx, |state, cx| state.set_text(text, cx));
+    }
+}
+
 /// The streaming text view of one row and what it has been fed.
 #[derive(Clone)]
-struct LiveText {
-    state: Entity<TextViewState>,
+struct LiveText<S: TextSink = Entity<TextViewState>> {
+    sink: S,
     tracker: FeedTracker,
 }
 
-impl LiveText {
-    fn new(text: &str, cx: &mut App) -> Self {
-        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+impl<S: TextSink> LiveText<S> {
+    fn new(sink: S, text: &str) -> Self {
         let mut tracker = FeedTracker::default();
         let _ = tracker.next(text);
-        Self { state, tracker }
+        Self { sink, tracker }
     }
 
     /// Parses only what the message gained since the last feed.
     fn feed(&mut self, full: &str, cx: &mut App) {
         match self.tracker.next(full) {
-            Feed::Append(text) => self.state.update(cx, |state, cx| state.push_str(text, cx)),
-            Feed::Replace(text) => self.state.update(cx, |state, cx| state.set_text(text, cx)),
+            Feed::Append(text) => self.sink.append(text, cx),
+            Feed::Replace(text) => self.sink.replace(text, cx),
             Feed::Nothing => {}
         }
+    }
+}
+
+impl LiveText<Entity<TextViewState>> {
+    /// A live view for a message that starts at `text`.
+    fn view(text: &str, cx: &mut App) -> Self {
+        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        Self::new(state, text)
     }
 }
 
@@ -164,7 +183,7 @@ impl RowState {
 
     fn start_live(&mut self, item: &TranscriptItem, cx: &mut App) {
         if item.state == ItemState::Streaming && matches!(&item.body, ItemBody::Assistant { .. }) {
-            self.live = Some(LiveText::new(&self.text, cx));
+            self.live = Some(LiveText::view(&self.text, cx));
         }
     }
 
@@ -176,7 +195,7 @@ impl RowState {
             let text = self.text.clone();
             match &mut self.live {
                 Some(live) => live.feed(text.as_ref(), cx),
-                None => self.live = Some(LiveText::new(text.as_ref(), cx)),
+                None => self.live = Some(LiveText::view(text.as_ref(), cx)),
             }
         } else {
             self.live = None;
@@ -185,7 +204,7 @@ impl RowState {
 
     /// The streaming text view of this row, while it streams.
     pub fn live_state(&self) -> Option<&Entity<TextViewState>> {
-        self.live.as_ref().map(|live| &live.state)
+        self.live.as_ref().map(|live| &live.sink)
     }
 }
 
@@ -363,6 +382,9 @@ pub struct ChatViewState {
     scroller: Entity<MessageScrollerState>,
     follow: Follow,
     drafts: Vec<AnswerDraft>,
+    /// The change subscriptions of the drafts' inputs, by item, so typing
+    /// re-renders the block and the Answer button knows when it is complete.
+    _input_subscriptions: Vec<(NeedsYouRef, Subscription)>,
     interrupt: Option<CommandId>,
     focus_handle: FocusHandle,
     _daemon: Subscription,
@@ -381,6 +403,7 @@ impl ChatViewState {
             scroller,
             follow: Follow::default(),
             drafts: Vec::new(),
+            _input_subscriptions: Vec::new(),
             interrupt: None,
             focus_handle: cx.focus_handle(),
             _daemon: subscription,
@@ -462,6 +485,8 @@ impl ChatViewState {
     ///
     /// The fields are GPUI text inputs, which need a window, so they are made
     /// on the first render of the block rather than when its item arrives.
+    /// Each one is subscribed to, so typing re-renders the block and the
+    /// Answer button follows whether the answers are complete.
     pub(super) fn ensure_question_inputs(
         &mut self,
         item: &NeedsYouRef,
@@ -473,9 +498,12 @@ impl ChatViewState {
         };
         for slot in &mut draft.other {
             if slot.is_none() {
-                *slot = Some(cx.new(|cx| {
+                let input = cx.new(|cx| {
                     InputState::new(window, cx).placeholder("or answer in your own words")
-                }));
+                });
+                let subscription = cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+                self._input_subscriptions.push((draft.item, subscription));
+                *slot = Some(input);
             }
         }
     }
@@ -491,8 +519,10 @@ impl ChatViewState {
             return;
         };
         if draft.feedback.is_none() {
-            draft.feedback =
-                Some(cx.new(|cx| InputState::new(window, cx).placeholder("what should change?")));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("what should change?"));
+            let subscription = cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+            self._input_subscriptions.push((draft.item, subscription));
+            draft.feedback = Some(input);
         }
     }
 
@@ -506,6 +536,7 @@ impl ChatViewState {
             self.chat = chat;
             self.rows.clear();
             self.drafts.clear();
+            self._input_subscriptions.clear();
             self.interrupt = None;
             self.follow.reset();
             self.scroller
@@ -643,6 +674,9 @@ impl ChatViewState {
             .collect();
         self.drafts
             .retain(|draft| open.iter().any(|item| item.id == draft.item));
+        // The inputs of a settled item have no draft left to update.
+        self._input_subscriptions
+            .retain(|(item, _)| self.drafts.iter().any(|draft| draft.item == *item));
         for item in open {
             if self.drafts.iter().any(|draft| draft.item == item.id) {
                 continue;
@@ -672,9 +706,51 @@ fn span(range: Option<(usize, usize)>, ix: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
     use simmr_proto::QuestionOption;
 
     use super::*;
+
+    /// A text sink that keeps what it was handed, to count appends and
+    /// replacements.
+    #[derive(Default)]
+    struct Recording {
+        appends: Vec<String>,
+        replaces: Vec<String>,
+    }
+
+    impl TextSink for Recording {
+        fn append(&mut self, text: &str, _cx: &mut App) {
+            self.appends.push(text.to_owned());
+        }
+
+        fn replace(&mut self, text: &str, _cx: &mut App) {
+            self.replaces.push(text.to_owned());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_delta_stream_reaches_the_live_view_as_appends(cx: &mut TestAppContext) {
+        let stream = [
+            "the cache ",
+            "expires after 7 days ",
+            "and nothing warms it.",
+        ];
+        let mut live = LiveText::new(Recording::default(), "");
+        let mut full = String::new();
+        for delta in stream {
+            full.push_str(delta);
+            cx.update(|cx| live.feed(&full, cx));
+        }
+        assert_eq!(
+            live.sink.appends, stream,
+            "only the new suffix reaches the parser"
+        );
+        assert!(
+            live.sink.replaces.is_empty(),
+            "no delta reparsed the whole message"
+        );
+    }
 
     fn question(multi_select: bool) -> Question {
         Question {
@@ -695,21 +771,18 @@ mod tests {
     }
 
     #[test]
-    fn following_stops_when_the_reader_scrolls_up_and_resumes_on_jump() {
+    fn following_stops_when_the_reader_scrolls_up_and_resets_on_a_new_chat() {
         let mut follow = Follow::default();
         assert!(follow.follows());
-        assert!(!follow.shows_jump());
 
         follow.observe(false);
         assert!(
             !follow.follows(),
             "a reader above the tail keeps their place"
         );
-        assert!(follow.shows_jump());
 
-        follow.jump();
-        assert!(follow.follows());
-        assert!(!follow.shows_jump());
+        follow.reset();
+        assert!(follow.follows(), "a newly opened chat starts at its bottom");
     }
 
     #[test]

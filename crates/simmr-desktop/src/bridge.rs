@@ -73,6 +73,12 @@ impl ConnectionState {
     }
 }
 
+/// How many command outcomes are kept, for retries and for the views.
+///
+/// The oldest are dropped first; a view that asks about a command older than
+/// this gets `None`, which reads as "no outcome", the same as one never sent.
+pub const OUTCOMES_KEPT: usize = 128;
+
 /// What became of a command sent to the daemon.
 ///
 /// Kept on the [`DaemonModel`] after the reply arrives, so the chat box can
@@ -92,6 +98,8 @@ pub enum CommandOutcome {
     Failed {
         /// The command's id.
         command: CommandId,
+        /// The kind of request that failed, for the message the window shows.
+        kind: &'static str,
         /// Why it failed.
         error: RequestError,
     },
@@ -136,6 +144,16 @@ fn should_resubscribe(reason: EndReason) -> bool {
 fn retry_delay(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(5);
     Duration::from_millis(100 * (1 << shift)).min(RETRY_MAX_DELAY)
+}
+
+/// Waits for a command's reply, turning a closed channel into a failure.
+///
+/// The client task can end without answering, for example when the
+/// connection is lost: the outcome must not stay pending forever.
+async fn await_reply(
+    reply: oneshot::Receiver<Result<Reply, RequestError>>,
+) -> Result<Reply, RequestError> {
+    reply.await.unwrap_or(Err(RequestError::Closed))
 }
 
 /// Reads a topic on the tokio runtime and forwards its events to the UI.
@@ -279,6 +297,8 @@ pub struct DaemonModel {
     selected: Option<ChatId>,
     commands: Option<DaemonHandle>,
     outcomes: Vec<CommandOutcome>,
+    /// Where each kept outcome sits in `outcomes`, by command id.
+    outcome_index: std::collections::HashMap<CommandId, usize>,
     sidebar_task: Option<TopicTask>,
     chat_task: Option<TopicTask>,
     transcript_task: Option<TopicTask>,
@@ -321,6 +341,7 @@ impl DaemonModel {
             selected: None,
             commands: None,
             outcomes: Vec::new(),
+            outcome_index: std::collections::HashMap::new(),
             sidebar_task: None,
             chat_task: None,
             transcript_task: None,
@@ -374,9 +395,17 @@ impl DaemonModel {
 
     /// The outcomes of the commands sent so far, oldest first.
     ///
-    /// A retried command updates its entry instead of adding another.
+    /// A retried command updates its entry instead of adding another; only
+    /// the newest [`OUTCOMES_KEPT`] are kept.
     pub fn command_outcomes(&self) -> &[CommandOutcome] {
         &self.outcomes
+    }
+
+    /// The outcome of `command`, in constant time.
+    pub fn command_outcome(&self, command: CommandId) -> Option<&CommandOutcome> {
+        self.outcome_index
+            .get(&command)
+            .map(|&ix| &self.outcomes[ix])
     }
 
     /// The most recent command's outcome, for a view that shows or retries it.
@@ -493,16 +522,14 @@ impl DaemonModel {
         let Some(commands) = self.commands.clone() else {
             return;
         };
+        let kind = request.kind();
         let reply = commands.dispatch(request);
         self.record(CommandOutcome::Pending(command));
         cx.notify();
         cx.spawn(async move |daemon, cx| {
-            // A closed channel means the client task ended without a reply,
-            // for example when the connection was lost: record it as a
-            // failure so the outcome never stays pending.
-            let result = reply.await.unwrap_or(Err(RequestError::Closed));
+            let result = await_reply(reply).await;
             if let Err(error) = daemon.update(cx, |daemon, cx| {
-                daemon.finish_command(command, result, cx, on_reply);
+                daemon.finish_command(command, kind, result, cx, on_reply);
             }) {
                 tracing::debug!(%error, "the window closed before the reply arrived");
             }
@@ -523,6 +550,7 @@ impl DaemonModel {
     fn finish_command(
         &mut self,
         command: CommandId,
+        kind: &'static str,
         result: Result<Reply, RequestError>,
         cx: &mut Context<Self>,
         on_reply: impl FnOnce(&mut Self, &Reply, &mut Context<Self>),
@@ -534,22 +562,36 @@ impl DaemonModel {
             }
             Err(error) => {
                 tracing::warn!(%error, "a command failed");
-                self.record(CommandOutcome::Failed { command, error });
+                self.record(CommandOutcome::Failed {
+                    command,
+                    kind,
+                    error,
+                });
             }
         }
         cx.notify();
     }
 
     /// Adds an outcome, replacing the entry of a command sent again.
+    ///
+    /// The index keeps a lookup by id constant time, and the oldest outcomes
+    /// are dropped past [`OUTCOMES_KEPT`] so the list cannot grow forever.
     fn record(&mut self, outcome: CommandOutcome) {
-        match self
-            .outcomes
-            .iter_mut()
-            .find(|existing| existing.command() == outcome.command())
-        {
-            Some(existing) => *existing = outcome,
-            None => self.outcomes.push(outcome),
+        let command = outcome.command();
+        if let Some(&ix) = self.outcome_index.get(&command) {
+            self.outcomes[ix] = outcome;
+            return;
         }
+        if self.outcomes.len() >= OUTCOMES_KEPT {
+            let excess = self.outcomes.len() - OUTCOMES_KEPT + 1;
+            self.outcomes.drain(..excess);
+            self.outcome_index.clear();
+            for (ix, kept) in self.outcomes.iter().enumerate() {
+                self.outcome_index.insert(kept.command(), ix);
+            }
+        }
+        self.outcome_index.insert(command, self.outcomes.len());
+        self.outcomes.push(outcome);
     }
 
     /// Drops the chat, its transcript and their tasks.
@@ -1374,6 +1416,59 @@ mod tests {
                 1,
                 "the retry updates its outcome instead of adding another"
             )
+        });
+    }
+
+    #[test]
+    fn a_closed_reply_channel_is_a_failure() {
+        let runtime = testing::runtime();
+        let (sender, receiver) = oneshot::channel();
+        drop(sender);
+        let result = runtime.block_on(await_reply(receiver));
+        assert!(
+            matches!(result, Err(RequestError::Closed)),
+            "a lost reply must not stay pending: {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_comes_through() {
+        let runtime = testing::runtime();
+        let (sender, receiver) = oneshot::channel();
+        sender.send(Ok(Reply::Done)).expect("the receiver waits");
+        assert!(matches!(
+            runtime.block_on(await_reply(receiver)),
+            Ok(Reply::Done)
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn outcomes_are_kept_by_id_and_capped(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let model = cx.update(|cx| {
+            cx.new(|cx| DaemonModel::new(runtime.handle().clone(), None, PathBuf::from("/x"), cx))
+        });
+        let first = CommandId::generate();
+        let last = CommandId::generate();
+        model.update(cx, |model, _| {
+            model.record(CommandOutcome::Pending(first));
+            // A retry replaces its entry rather than adding one.
+            model.record(CommandOutcome::Pending(first));
+            for _ in 1..OUTCOMES_KEPT {
+                model.record(CommandOutcome::Pending(CommandId::generate()));
+            }
+            model.record(CommandOutcome::Pending(last));
+        });
+        model.read_with(cx, |model, _| {
+            assert_eq!(model.command_outcomes().len(), OUTCOMES_KEPT);
+            assert!(
+                model.command_outcome(first).is_none(),
+                "the oldest outcome was dropped"
+            );
+            assert!(matches!(
+                model.command_outcome(last),
+                Some(CommandOutcome::Pending(command)) if *command == last
+            ));
         });
     }
 }

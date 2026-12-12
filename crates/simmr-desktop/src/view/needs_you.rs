@@ -14,23 +14,26 @@
 
 use std::sync::Arc;
 
+use gpui_kit::accesskit::Toggled;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, FontWeight, IntoElement, SharedString, TestSupportExt as _,
-    Window, div, px,
+    AnyElement, App, ElementId, Entity, FontWeight, IntoElement, KeyDownEvent, Role, SharedString,
+    TestSupportExt as _, Window, div, px,
 };
 use simmr_proto::{
     Answer, Answerer, CommandId, NeedsYou, NeedsYouKind, NeedsYouRef, NeedsYouState,
-    PermissionDecision, Question, QuestionOption, RecordedAnswer, ToolKind, VoidReason,
+    PermissionDecision, Question, QuestionAnswer, QuestionOption, RecordedAnswer, ToolKind,
+    VoidReason,
 };
 use simmr_ui::components::Button;
 use simmr_ui::theme::tokens;
 use simmr_ui::{FONT_MONO, palette};
 
-use super::state::{AnswerDraft, ChatViewState};
-use super::{LinkOpener, rows};
+use super::LinkOpener;
+use super::rows;
+use super::state::{AnswerDraft, ChatViewState, PermissionChoice};
 use crate::bridge::{CommandOutcome, DaemonModel};
 
 /// What became of an answer, as the block shows it.
@@ -42,6 +45,13 @@ enum SendState {
     Sent,
     /// It refused it, with the reason.
     Failed(SharedString),
+}
+
+impl SendState {
+    /// Whether the answer is out or taken, so the buttons wait.
+    fn locked(&self) -> bool {
+        matches!(self, Self::Pending | Self::Sent)
+    }
 }
 
 /// Draws one needs-you item: the open block, or one line once it is settled.
@@ -60,14 +70,16 @@ pub fn render(
             format!(
                 "{} · {} · {}",
                 kind_name(&item.kind),
-                answer_line(answer),
+                answer_detail(item, answer),
                 answerer_name(*by)
             ),
+            true,
             cx,
         ),
         NeedsYouState::Voided { reason } => result_line(
             item,
             format!("{} · {}", kind_name(&item.kind), void_line(*reason)),
+            false,
             cx,
         ),
     }
@@ -100,18 +112,25 @@ fn open_block(
     let send = draft
         .as_ref()
         .and_then(|draft| send_state(daemon, draft.command, cx));
-    let pending = send == Some(SendState::Pending);
+    let locked = send.as_ref().is_some_and(SendState::locked);
     let palette = palette(cx);
 
     let body = match &item.kind {
         NeedsYouKind::Permission { .. } => {
-            permission_body(item, draft.as_ref(), daemon, pending, cx)
+            permission_body(item, draft.as_ref(), daemon, locked, cx)
         }
-        NeedsYouKind::Question { questions } => {
-            question_body(item, questions, draft.as_ref(), state, daemon, pending, cx)
-        }
+        NeedsYouKind::Question { questions } => question_body(
+            item,
+            questions,
+            draft.as_ref(),
+            state,
+            daemon,
+            locked,
+            window,
+            cx,
+        ),
         NeedsYouKind::Plan { plan } => {
-            plan_body(item, plan, draft.as_ref(), links, daemon, pending, cx)
+            plan_body(item, plan, draft.as_ref(), links, daemon, locked, cx)
         }
     };
 
@@ -160,7 +179,7 @@ fn permission_body(
     item: &NeedsYou,
     draft: Option<&AnswerDraft>,
     daemon: &Entity<DaemonModel>,
-    pending: bool,
+    locked: bool,
     cx: &App,
 ) -> AnyElement {
     let NeedsYouKind::Permission {
@@ -173,7 +192,6 @@ fn permission_body(
         return div().into_any_element();
     };
     let palette = palette(cx);
-    let command = draft.map(|draft| draft.command);
     let ask = match tool {
         ToolKind::Run => format!("Run this command on {host_name}?"),
         ToolKind::Edit => "Edit this file?".to_owned(),
@@ -187,6 +205,54 @@ fn permission_body(
         ToolKind::Plan => "Leave plan mode?".to_owned(),
         ToolKind::Other(name) => format!("Use {name}?"),
     };
+    // The draft builds the decisions, so the buttons and the tests share one
+    // answer shape.
+    let once = draft.and_then(|draft| draft.permission(&item.kind, PermissionChoice::Once));
+    let always = draft.and_then(|draft| draft.permission(&item.kind, PermissionChoice::Always));
+    let deny = draft.and_then(|draft| draft.permission(&item.kind, PermissionChoice::Deny));
+    let command = draft.map(|draft| draft.command);
+    let buttons = command.map(|command| {
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .when_some(once, |buttons, answer| {
+                buttons.child(answer_button(
+                    control_id(item, "allow-once"),
+                    "Allow once",
+                    true,
+                    locked,
+                    item.id,
+                    command,
+                    answer,
+                    daemon.clone(),
+                ))
+            })
+            .when_some(always, |buttons, answer| {
+                buttons.child(answer_button(
+                    control_id(item, "allow-always"),
+                    "Always allow in this chat",
+                    false,
+                    locked,
+                    item.id,
+                    command,
+                    answer,
+                    daemon.clone(),
+                ))
+            })
+            .when_some(deny, |buttons, answer| {
+                buttons.child(answer_button(
+                    control_id(item, "deny"),
+                    "Deny",
+                    false,
+                    locked,
+                    item.id,
+                    command,
+                    answer,
+                    daemon.clone(),
+                ))
+            })
+            .into_any_element()
+    });
     v_flex()
         .gap_2()
         .child(
@@ -204,48 +270,7 @@ fn permission_body(
                     .child(reason),
             )
         })
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(command.map(|command| {
-                    h_flex()
-                        .gap_2()
-                        .child(answer_button(
-                            control_id(item, "allow-once"),
-                            "Allow once",
-                            true,
-                            pending,
-                            item.id,
-                            command,
-                            Answer::Permission(PermissionDecision::AllowOnce),
-                            daemon.clone(),
-                        ))
-                        .child(answer_button(
-                            control_id(item, "allow-always"),
-                            "Always allow in this chat",
-                            false,
-                            pending,
-                            item.id,
-                            command,
-                            Answer::Permission(PermissionDecision::AllowAlways {
-                                matcher: super::state::always_matcher(tool, subject),
-                            }),
-                            daemon.clone(),
-                        ))
-                        .child(answer_button(
-                            control_id(item, "deny"),
-                            "Deny",
-                            false,
-                            pending,
-                            item.id,
-                            command,
-                            Answer::Permission(PermissionDecision::Deny { message: None }),
-                            daemon.clone(),
-                        ))
-                        .into_any_element()
-                })),
-        )
+        .children(buttons)
         .into_any_element()
 }
 
@@ -256,8 +281,9 @@ fn question_body(
     draft: Option<&AnswerDraft>,
     state: &Entity<ChatViewState>,
     daemon: &Entity<DaemonModel>,
-    pending: bool,
-    cx: &App,
+    locked: bool,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let palette = palette(cx);
     let mut body = v_flex().gap_3();
@@ -301,15 +327,21 @@ fn question_body(
                                 chosen.contains(&option_ix),
                                 question.multi_select,
                                 state,
+                                window,
                                 cx,
                             )
                         }),
                 )
                 .when_some(other, |block, input| {
-                    block.child(Input::new(&input).aria_label("your own answer"))
+                    block.child(
+                        Input::new(&input)
+                            .id(control_id(item, &format!("other-{ix}")))
+                            .aria_label("your own answer"),
+                    )
                 }),
         );
     }
+    let complete = draft.is_some_and(|draft| draft.question_answers(questions, cx).is_some());
     let answer = {
         let questions = questions.to_vec();
         let draft = draft.cloned();
@@ -319,6 +351,9 @@ fn question_body(
             let Some(draft) = &draft else {
                 return;
             };
+            if settled(&daemon, draft.command, cx) {
+                return;
+            }
             if let Some(answer) = draft.question_answers(&questions, cx) {
                 daemon.update(cx, |daemon, cx| {
                     daemon.answer(draft.command, item.id, Answer::Question(answer), cx);
@@ -327,12 +362,16 @@ fn question_body(
         }
     };
     let button = Button::new(control_id(item, "answer-question")).label("Answer");
-    let button = if pending { button.disabled() } else { button };
+    let button = if locked || !complete {
+        button.disabled()
+    } else {
+        button
+    };
     body.child(h_flex().gap_2().child(button.on_click(answer)))
         .into_any_element()
 }
 
-/// One clickable option of a question.
+/// One focusable option of a question.
 #[allow(clippy::too_many_arguments)]
 fn choice_row(
     item: &NeedsYou,
@@ -342,15 +381,38 @@ fn choice_row(
     selected: bool,
     multi: bool,
     state: &Entity<ChatViewState>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let palette = palette(cx);
+    let id = control_id(item, &format!("option-{question}-{option_ix}"));
+    let (focus, focused) = rows::row_focus(id.clone(), window, cx);
     let state = state.clone();
     let item_id = item.id;
+    let choose = move |cx: &mut App| {
+        state.update(cx, |state, cx| {
+            state.toggle_choice(&item_id, question, option_ix, multi);
+            cx.notify();
+        });
+    };
+    let key = choose.clone();
     div()
-        .id(control_id(item, &format!("option-{question}-{option_ix}")))
+        .id(id)
         .test_support()
+        .role(if multi {
+            Role::CheckBox
+        } else {
+            Role::RadioButton
+        })
         .aria_label(option.label.clone())
+        .when(multi, |row| {
+            row.aria_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        })
+        .when(!multi, |row| row.aria_selected(selected))
         .flex()
         .items_center()
         .gap_2()
@@ -359,21 +421,26 @@ fn choice_row(
         .rounded(tokens::RADIUS.control)
         .cursor_pointer()
         .when(selected, |row| row.bg(palette.selection))
-        .on_click(move |_, _, cx| {
-            state.update(cx, |state, cx| {
-                state.toggle_choice(&item_id, question, option_ix, multi);
-                cx.notify();
-            });
+        .track_focus(&focus)
+        .when(focused, |row| row.focus_ring_style(window, cx))
+        .on_click(move |_, _, cx| choose(cx))
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if rows::is_activation_key(event) {
+                cx.stop_propagation();
+                key(cx);
+            }
         })
         .child(
             div()
                 .size_3()
                 .flex_none()
                 .border_1()
+                // `tint_ink` is over 6:1 on the tint in both themes; the
+                // control border is only about 1.2:1 there.
                 .border_color(if selected {
                     palette.accent
                 } else {
-                    palette.border
+                    palette.tint_ink
                 })
                 .when(multi, |mark| mark.rounded_sm())
                 .when(!multi, |mark| mark.rounded_full())
@@ -406,12 +473,12 @@ fn plan_body(
     draft: Option<&AnswerDraft>,
     links: &Arc<dyn LinkOpener>,
     daemon: &Entity<DaemonModel>,
-    pending: bool,
+    locked: bool,
     cx: &App,
 ) -> AnyElement {
     let feedback = draft.and_then(|draft| draft.feedback.clone());
-    let approve = plan_button(item, true, draft, daemon, pending);
-    let reject = plan_button(item, false, draft, daemon, pending);
+    let approve = plan_button(item, true, draft, daemon, locked);
+    let reject = plan_button(item, false, draft, daemon, locked);
     v_flex()
         .gap_2()
         .child(rows::markdown(
@@ -421,7 +488,11 @@ fn plan_body(
             cx,
         ))
         .when_some(feedback, |body, input| {
-            body.child(Input::new(&input).aria_label("what should change"))
+            body.child(
+                Input::new(&input)
+                    .id(control_id(item, "plan-note"))
+                    .aria_label("what should change"),
+            )
         })
         .child(h_flex().gap_2().child(approve).child(reject))
         .into_any_element()
@@ -432,7 +503,7 @@ fn plan_button(
     approve: bool,
     draft: Option<&AnswerDraft>,
     daemon: &Entity<DaemonModel>,
-    pending: bool,
+    locked: bool,
 ) -> Button {
     let (id, label) = if approve {
         (control_id(item, "approve-plan"), "Approve")
@@ -448,13 +519,16 @@ fn plan_button(
     let item = item.clone();
     let daemon = daemon.clone();
     let draft = draft.cloned();
-    let disabled = pending || draft.is_none();
+    let disabled = locked || draft.is_none();
     let button = if disabled { button.disabled() } else { button };
     button.on_click(
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
             let Some(draft) = &draft else {
                 return;
             };
+            if settled(&daemon, draft.command, cx) {
+                return;
+            }
             let answer = draft.plan(approve, cx);
             daemon.update(cx, |daemon, cx| {
                 daemon.answer(draft.command, item.id, answer, cx);
@@ -468,7 +542,7 @@ fn answer_button(
     id: ElementId,
     label: &'static str,
     primary: bool,
-    pending: bool,
+    locked: bool,
     item: NeedsYouRef,
     command: CommandId,
     answer: Answer,
@@ -480,9 +554,12 @@ fn answer_button(
     } else {
         button.secondary().on_tint()
     };
-    let button = if pending { button.disabled() } else { button };
+    let button = if locked { button.disabled() } else { button };
     button.on_click(
         move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            if settled(&daemon, command, cx) {
+                return;
+            }
             daemon.update(cx, |daemon, cx| {
                 daemon.answer(command, item, answer.clone(), cx);
             });
@@ -490,8 +567,14 @@ fn answer_button(
     )
 }
 
+/// Whether an answer for `command` is out or taken, so another click must not
+/// reuse its id for a different answer.
+fn settled(daemon: &Entity<DaemonModel>, command: CommandId, cx: &App) -> bool {
+    send_state(daemon, command, cx).is_some_and(|send| send.locked())
+}
+
 /// The one-line result of a settled item.
-fn result_line(item: &NeedsYou, text: String, cx: &App) -> AnyElement {
+fn result_line(item: &NeedsYou, text: String, answered: bool, cx: &App) -> AnyElement {
     let palette = palette(cx);
     h_flex()
         .id(block_id(item))
@@ -504,11 +587,18 @@ fn result_line(item: &NeedsYou, text: String, cx: &App) -> AnyElement {
         .rounded(tokens::RADIUS.control)
         .bg(palette.quiet)
         .text_size(tokens::META.size)
-        .child(
+        .child(if answered {
             Icon::new(IconName::Check)
                 .xsmall()
-                .text_color(palette.running),
-        )
+                .text_color(palette.running)
+                .into_any_element()
+        } else {
+            // A withdrawn item is not a success.
+            Icon::new(IconName::Minus)
+                .xsmall()
+                .text_color(palette.off)
+                .into_any_element()
+        })
         .child(div().text_color(palette.muted).child(text))
         .into_any_element()
 }
@@ -542,9 +632,7 @@ pub(super) fn send_line_id(item: &NeedsYou) -> ElementId {
 fn send_state(daemon: &Entity<DaemonModel>, command: CommandId, cx: &App) -> Option<SendState> {
     let daemon = daemon.read(cx);
     daemon
-        .command_outcomes()
-        .iter()
-        .find(|outcome| outcome.command() == command)
+        .command_outcome(command)
         .map(|outcome| match outcome {
             CommandOutcome::Pending(_) => SendState::Pending,
             CommandOutcome::Accepted { .. } => SendState::Sent,
@@ -601,6 +689,36 @@ fn answer_line(answer: &RecordedAnswer) -> &'static str {
         RecordedAnswer::Plan(decision) if decision.approve => "approved",
         RecordedAnswer::Plan(_) => "rejected",
         RecordedAnswer::Password { .. } => "password given",
+    }
+}
+
+/// The answer in words, naming the option a question answer chose.
+fn answer_detail(item: &NeedsYou, answer: &RecordedAnswer) -> String {
+    let (RecordedAnswer::Question(answers), NeedsYouKind::Question { questions }) =
+        (answer, &item.kind)
+    else {
+        return answer_line(answer).to_owned();
+    };
+    let mut parts = Vec::new();
+    for (question, answer) in questions.iter().zip(answers) {
+        match answer {
+            QuestionAnswer::Choices(indices) => {
+                let labels: Vec<&str> = indices
+                    .iter()
+                    .filter_map(|index| question.options.get(usize::try_from(*index).ok()?))
+                    .map(|option| option.label.as_str())
+                    .collect();
+                if !labels.is_empty() {
+                    parts.push(labels.join(", "));
+                }
+            }
+            QuestionAnswer::Text(text) => parts.push(text.clone()),
+        }
+    }
+    if parts.is_empty() {
+        "answered".to_owned()
+    } else {
+        format!("answered: {}", parts.join(" · "))
     }
 }
 

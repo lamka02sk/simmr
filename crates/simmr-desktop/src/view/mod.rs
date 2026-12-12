@@ -23,7 +23,7 @@ use std::sync::Arc;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, Pixels, Window, div, px};
+use gpui_kit::{AnyElement, App, Entity, Pixels, Role, TestSupportExt as _, Window, div, px};
 use simmr_proto::ChatId;
 use simmr_ui::palette;
 
@@ -48,6 +48,43 @@ pub struct SystemLinks;
 impl LinkOpener for SystemLinks {
     fn open(&self, url: &str, cx: &mut App) {
         cx.open_url(url);
+    }
+}
+
+/// Whether a URL may leave the app: only the web schemes are opened.
+///
+/// Markdown can carry any scheme, and a `file:` or `ssh:` link would hand
+/// the opener something that is not a web page; those render as plain text
+/// and are never opened.
+pub fn openable(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// Whether a click is one that opens a link.
+///
+/// A left or middle mouse click opens, as does keyboard activation; a right
+/// click belongs to a context menu, not to the link.
+pub fn opening_click(event: &gpui_kit::ClickEvent) -> bool {
+    use gpui_kit::{ClickEvent, MouseButton};
+    match event {
+        ClickEvent::Mouse(mouse) => {
+            matches!(mouse.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => true,
+    }
+}
+
+/// Hands `url` to `opener` when it is a web link clicked with the opening
+/// button; anything else is ignored.
+pub fn open_link(
+    opener: &Arc<dyn LinkOpener>,
+    url: &str,
+    event: &gpui_kit::ClickEvent,
+    cx: &mut App,
+) {
+    if openable(url) && opening_click(event) {
+        opener.open(url, cx);
     }
 }
 
@@ -156,6 +193,9 @@ impl ChatSurface {
             .child(
                 div()
                     .id("transcript-frame")
+                    .test_support()
+                    .role(Role::Log)
+                    .aria_label("Chat transcript")
                     .flex_1()
                     .min_h_0()
                     .track_focus(&focus)
@@ -203,9 +243,10 @@ struct FrameProbe(std::time::Instant);
 
 impl FrameProbe {
     fn start() -> Option<Self> {
-        std::env::var_os("SIMMR_FRAME_PROBE")
-            .is_some()
-            .then(|| Self(std::time::Instant::now()))
+        // Read once: a frame should do no environment lookup or formatting.
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let probe = *PROBE.get_or_init(|| std::env::var_os("SIMMR_FRAME_PROBE").is_some());
+        probe.then(|| Self(std::time::Instant::now()))
     }
 
     fn finish(
