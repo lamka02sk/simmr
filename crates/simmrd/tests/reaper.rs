@@ -266,10 +266,34 @@ exit 7
 #[tokio::test(flavor = "current_thread")]
 async fn a_reap_after_the_agent_exited_leaves_its_status_to_the_driver() {
     let _only = only_one_reaper_test().await;
-    let dir = tempfile::tempdir().unwrap();
     let reaper = Arc::new(ChildReaper::new());
     let spawner: Arc<dyn ProcessSpawner> = Arc::new(ReaperSpawner::new(Arc::clone(&reaper)));
     let driver = ClaudeDriver::new().with_spawner(spawner);
+    let exit = exit_after_a_reap(&driver, &reaper).await;
+    assert_eq!(exit.code, Some(7), "the agent's own exit status: {exit:?}");
+}
+
+/// The daemon's own agents spawn through the reaper they are given: a reap after the
+/// agent exited leaves its status to the driver.
+#[tokio::test(flavor = "current_thread")]
+async fn the_daemon_s_agents_spawn_through_its_reaper() {
+    let _only = only_one_reaper_test().await;
+    let reaper = Arc::new(ChildReaper::new());
+    let agents = simmrd::daemon::default_agents(Arc::clone(&reaper));
+    let [agent] = agents.as_slice() else {
+        panic!("one agent: {agents:?}");
+    };
+    let exit = exit_after_a_reap(&*agent.driver, &reaper).await;
+    assert_eq!(exit.code, Some(7), "the agent's own exit status: {exit:?}");
+}
+
+/// Starts the gated fake agent with `driver`, lets it exit, reaps with `reaper` while the
+/// driver has not collected it yet, and returns the exit the driver reported.
+///
+/// Must run on a current-thread runtime: while this thread blocks, the driver cannot
+/// collect the agent, so the reap always runs first.
+async fn exit_after_a_reap(driver: &dyn Driver, reaper: &ChildReaper) -> simmr_driver::ExitInfo {
+    let dir = tempfile::tempdir().unwrap();
     let mut session = driver
         .start(spec(&gated_agent(dir.path()), dir.path()))
         .await
@@ -307,6 +331,5 @@ async fn a_reap_after_the_agent_exited_leaves_its_status_to_the_driver() {
     }
     reaper.reap();
     let events = until_session_end(&mut session.events).await;
-    let exit = session_exit(&events);
-    assert_eq!(exit.code, Some(7), "the agent's own exit status: {exit:?}");
+    session_exit(&events)
 }

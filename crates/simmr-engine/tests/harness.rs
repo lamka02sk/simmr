@@ -1,11 +1,11 @@
-//! Checks of the test harness itself, which run while the engine's scenarios are ignored.
+//! Checks of the test harness itself.
 
 mod common;
 
 use common::*;
 use simmr_driver::TurnEnd;
 use simmr_engine::EngineError;
-use simmr_proto::CommandId;
+use simmr_proto::ChatId;
 use simmr_store::EventKind;
 
 #[tokio::test]
@@ -14,12 +14,9 @@ async fn the_harness_runs_an_engine_on_a_temporary_journal_and_restarts_it() {
     assert!(h.kinds().is_empty());
     assert!(db_path(h.dir.path()).exists());
 
-    // The unfinished engine refuses commands; scenarios replace this check.
-    let refused = h.run(start_chat(CommandId::generate(), "Hi")).await;
-    assert!(matches!(
-        refused,
-        Err(EngineError::NotImplemented("StartChat"))
-    ));
+    // A command for a chat that does not exist is refused and journals nothing.
+    let refused = h.send(ChatId::generate(), "Hi").await;
+    assert!(matches!(refused, Err(EngineError::UnknownChat(_))));
     assert_eq!(h.count(EventKind::ChatCreated), 0);
     assert!(h.sink.committed().is_empty());
     assert!(h.driver.specs().is_empty());

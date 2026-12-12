@@ -7,11 +7,18 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use simmr_driver::{EnvVars, HostEnv};
+use simmr_driver_claude::{ClaudeDriver, POLICY};
+use simmr_engine::{
+    AgentSetup, Clock, Engine, EngineConfig, EngineError, EngineParts, NoHooks, SpecHooks,
+    SystemClock,
+};
 use simmr_store::Store;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
 use crate::cli::ServeOptions;
+use crate::engine::{EngineRouter, SourceSink};
 use crate::error::DaemonError;
 use crate::identity;
 use crate::logging;
@@ -19,7 +26,7 @@ use crate::notify;
 use crate::paths::{self, Paths};
 use crate::reaper::ChildReaper;
 use crate::server::Identity;
-use crate::server::{HeadlessRouter, Limits, Server};
+use crate::server::{Limits, Server};
 use crate::shutdown::{self, Shutdown};
 use crate::source::StoreSource;
 
@@ -61,6 +68,69 @@ pub fn take_activation(fd: &mut listenfd::ListenFd, requested: bool) -> Activati
     }
 }
 
+/// Builds the agents a daemon runs, given the child reaper their processes register with.
+/// Tests replace it to inject a fake agent; the daemon builds the real drivers with it.
+pub type AgentFactory = Arc<dyn Fn(Arc<ChildReaper>) -> Vec<AgentSetup> + Send + Sync>;
+
+/// Environment variables the daemon removes before it hands its environment to an agent:
+/// the ones systemd sets for the daemon itself, which a child could use to pose as it, and
+/// the daemon's own configuration, which belongs to the daemon and not to the agent or the
+/// tools it runs.
+pub const DAEMON_ENV_VARS: &[&str] = &[
+    "NOTIFY_SOCKET",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    "CREDENTIALS_DIRECTORY",
+    "RUNTIME_DIRECTORY",
+    "STATE_DIRECTORY",
+    "LOGS_DIRECTORY",
+    "RUST_LOG",
+];
+
+/// Prefixes of the daemon's own variables and of the systemd watchdog and socket
+/// activation settings, removed like [`DAEMON_ENV_VARS`].
+pub const DAEMON_ENV_PREFIXES: &[&str] = &["WATCHDOG_", "LISTEN_", "SIMMR_"];
+
+/// Removes the daemon's own variables from an agent's environment.
+pub fn scrub_environment(vars: &mut EnvVars) {
+    vars.retain_names(|name| {
+        let name = name.to_string_lossy();
+        !DAEMON_ENV_VARS.contains(&name.as_ref())
+            && !DAEMON_ENV_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    });
+}
+
+/// The agents a daemon runs by default: Claude Code, with this process's environment as
+/// the login environment, scrubbed of the daemon's own variables.
+///
+/// The login environment is not captured from a login shell yet, so a binary installed
+/// only on the shell's `PATH` (such as `~/.local/bin/claude`) is not found here; that
+/// capture belongs to a later package.
+#[must_use]
+pub fn default_agents(reaper: Arc<ChildReaper>) -> Vec<AgentSetup> {
+    let mut vars: EnvVars = std::env::vars_os().collect();
+    scrub_environment(&mut vars);
+    let binary = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("claude"))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("claude"));
+    let spawner = Arc::new(crate::reaper::ReaperSpawner::new(reaper));
+    vec![AgentSetup {
+        driver: Arc::new(ClaudeDriver::new().with_spawner(spawner)),
+        env: HostEnv { binary, vars },
+        policy: POLICY,
+    }]
+}
+
 /// Runs the daemon until it is told to stop.
 ///
 /// # Errors
@@ -72,7 +142,27 @@ pub async fn serve(
     socket: Option<std::path::PathBuf>,
     activation: Activation,
 ) -> Result<(), DaemonError> {
-    let paths = Paths::resolve(socket, options.data_dir)?;
+    serve_with(options, socket, activation, Arc::new(default_agents), None).await
+}
+
+/// Runs the daemon with the agents `agents` builds and the log directory `log_dir`:
+/// what [`serve`] does, for tests that inject a fake agent and must not touch the user's
+/// own directories.
+///
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_with(
+    options: ServeOptions,
+    socket: Option<std::path::PathBuf>,
+    activation: Activation,
+    agents: AgentFactory,
+    log_dir: Option<std::path::PathBuf>,
+) -> Result<(), DaemonError> {
+    let mut paths = Paths::resolve(socket, options.data_dir)?;
+    if let Some(log_dir) = log_dir {
+        paths.log_dir = log_dir;
+    }
     paths.prepare()?;
     logging::init(&paths.log_dir)?;
     if let Some(err) = &activation.error {
@@ -118,27 +208,145 @@ pub async fn serve(
         notify::stopping();
     });
 
+    let chats_root = paths.data_dir.join("chats");
+    prepare_chats_root(&chats_root)?;
+    let sink = Arc::new(SourceSink::pending());
+    let (engine, handle) = Engine::new(EngineParts {
+        store,
+        agents: agents(Arc::clone(&reaper)),
+        sink: sink.clone(),
+        config: EngineConfig::new(identity.host_name.clone(), chats_root),
+        hooks: Arc::new(NoHooks) as Arc<dyn SpecHooks>,
+        clock: Arc::new(SystemClock) as Arc<dyn Clock>,
+    });
+    let source = Arc::new(StoreSource::with_live(reader, handle.live().clone()));
+    sink.connect(Arc::clone(&source));
+    let mut engine_task = tokio::spawn(engine.run());
+    if let Err(err) = handle.ready().await {
+        let joined = engine_task.await;
+        if own_socket {
+            let _ = std::fs::remove_file(&paths.socket);
+        }
+        return Err(engine_ended(joined, err));
+    }
     let server = Server::new(
         listener,
-        Arc::new(StoreSource::new(reader)),
-        Arc::new(HeadlessRouter),
+        source,
+        Arc::new(EngineRouter::new(handle.clone())),
         identity,
         Limits::default(),
     )
     .with_reaper(reaper);
     notify::ready();
-    let result = server.run(shutdown.clone()).await;
+    // Stopping the engine runs alongside the server's drain, not after it: the drain
+    // waits for connections, the engine for interrupted turns, and both are bounded by
+    // the service manager's stop timeout.
+    let stopping = shutdown.subscribe();
+    let stop_engine = async {
+        let _ = handle.shutdown().await;
+    };
+    let server_run = stop_alongside(server.run(shutdown.clone()), stopping, stop_engine);
+    tokio::pin!(server_run);
+    let mut engine_joined = None;
+    let result = tokio::select! {
+        biased;
+        result = &mut server_run => result.map_err(DaemonError::Io),
+        joined = &mut engine_task => {
+            // The engine ended before the daemon was told to stop: a crash.
+            engine_joined = Some(joined);
+            Ok(())
+        }
+    };
+    let engine_outcome = match engine_joined {
+        Some(joined) => joined
+            .map_err(|_| EngineError::Stopped)
+            .and_then(|joined| joined),
+        None => finish_engine(&handle, engine_task).await,
+    };
     if own_socket {
         let _ = std::fs::remove_file(&paths.socket);
     }
-    drop(store);
+    match engine_outcome {
+        Ok(store) => drop(store),
+        Err(err) => return Err(DaemonError::Engine(err)),
+    }
     info!("simmrd stopped");
-    result.map_err(DaemonError::Io)?;
+    result?;
     if shutdown.restart_requested() {
         // A failure is what makes systemd's Restart=on-failure start it again.
         return Err(DaemonError::RestartRequested);
     }
     Ok(())
+}
+
+/// Runs the server until it drains, stopping the engine as soon as the shutdown signal
+/// fires: neither half waits for the other.
+///
+/// The drain waits for connections and the engine for interrupted turns, and the service
+/// manager's stop timeout bounds both. When the drain finishes first, the engine's stop is
+/// dropped mid-way, so the caller asks the engine again ([`finish_engine`]) and awaits its
+/// task.
+async fn stop_alongside<D, F>(
+    drain: D,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    stop_engine: F,
+) -> D::Output
+where
+    D: std::future::Future,
+    F: std::future::Future<Output = ()>,
+{
+    let stop = async {
+        shutdown::wait(&mut stopping).await;
+        stop_engine.await;
+    };
+    tokio::pin!(stop);
+    tokio::pin!(drain);
+    tokio::select! {
+        biased;
+        () = &mut stop => drain.await,
+        output = &mut drain => output,
+    }
+}
+
+/// Asks the engine to stop and waits for its task to hand the store back.
+///
+/// It asks even when the shutdown signal already started a stop: that stop is dropped when
+/// the server's drain finishes first, possibly before its request reached the engine (the
+/// input queue may be full). An engine that is already stopping answers the second request
+/// while it stops, or drops it when it has stopped; either way its task returns.
+async fn finish_engine(
+    handle: &simmr_engine::EngineHandle,
+    task: tokio::task::JoinHandle<Result<Store, EngineError>>,
+) -> Result<Store, EngineError> {
+    let _ = handle.shutdown().await;
+    task.await
+        .map_err(|_| EngineError::Stopped)
+        .and_then(|joined| joined)
+}
+
+/// Creates the directory chats run in, refusing a symbolic link: a link planted there
+/// would send every agent somewhere else.
+fn prepare_chats_root(path: &Path) -> Result<(), DaemonError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DaemonError::InsecureDir(path.to_path_buf()));
+        }
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    paths::ensure_dir(path)
+}
+
+/// The daemon error of an engine task that ended: its own error when it has one.
+fn engine_ended(
+    joined: Result<Result<Store, EngineError>, tokio::task::JoinError>,
+    fallback: EngineError,
+) -> DaemonError {
+    match joined {
+        Ok(Err(err)) => DaemonError::Engine(err),
+        Ok(Ok(_)) | Err(_) => DaemonError::Engine(fallback),
+    }
 }
 
 /// Sets the process up the way the design asks: not dumpable, so no core dumps and no other
@@ -275,8 +483,121 @@ fn spawn_watchdog(shutdown: &Shutdown) {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_engine_starts_stopping_while_the_server_drains() {
+        let shutdown = Shutdown::new();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (release_drain, wait_drain) = tokio::sync::oneshot::channel::<()>();
+        let (engine_stopped, wait_engine) = tokio::sync::oneshot::channel::<()>();
+        let drain = {
+            let order = Arc::clone(&order);
+            async move {
+                wait_drain.await.unwrap();
+                order.lock().unwrap().push("drain");
+            }
+        };
+        let stop = {
+            let order = Arc::clone(&order);
+            async move {
+                order.lock().unwrap().push("engine");
+                let _ = engine_stopped.send(());
+            }
+        };
+        let running = tokio::spawn(stop_alongside(drain, shutdown.subscribe(), stop));
+        shutdown.trigger();
+        // The engine stops even though the drain has not finished.
+        wait_engine.await.unwrap();
+        assert_eq!(order.lock().unwrap().as_slice(), ["engine"]);
+        let _ = release_drain.send(());
+        running.await.unwrap();
+        assert_eq!(order.lock().unwrap().as_slice(), ["engine", "drain"]);
+    }
+
+    #[tokio::test]
+    async fn the_engine_stops_when_the_first_stop_was_dropped_before_it_was_queued() {
+        use simmr_engine::{ChatCommand, INPUT_CAPACITY, NullSink, Origin, RenameChat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, handle) = Engine::new(EngineParts {
+            store: Store::open_in_memory().unwrap(),
+            agents: Vec::new(),
+            sink: Arc::new(NullSink),
+            config: EngineConfig::new("laptop", dir.path().join("chats")),
+            hooks: Arc::new(NoHooks),
+            clock: Arc::new(SystemClock),
+        });
+        // A full input queue: a stop request has to wait for room.
+        let mut queued = Vec::new();
+        for n in 0..INPUT_CAPACITY {
+            let rename = ChatCommand::Rename(RenameChat {
+                command: simmr_proto::CommandId::generate(),
+                chat: simmr_proto::ChatId::generate(),
+                title: format!("chat {n}"),
+            });
+            queued.push(handle.submit(rename, Origin::Desktop).unwrap());
+        }
+        // The stop that the shutdown signal started, dropped while it waits, as when the
+        // server's drain finishes first.
+        let dropped = tokio::time::timeout(Duration::from_millis(50), handle.shutdown()).await;
+        assert!(
+            dropped.is_err(),
+            "the first stop was still waiting for room"
+        );
+
+        let task = tokio::spawn(engine.run());
+        let store = tokio::time::timeout(Duration::from_secs(5), finish_engine(&handle, task))
+            .await
+            .expect("the engine stops");
+        assert!(store.is_ok(), "the engine hands its store back");
+        drop(queued);
+    }
+
+    #[test]
+    fn the_chats_root_is_a_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("chats");
+        prepare_chats_root(&real).unwrap();
+        assert!(real.is_dir());
+
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = dir.path().join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(matches!(
+            prepare_chats_root(&link),
+            Err(DaemonError::InsecureDir(_))
+        ));
+    }
+
+    #[test]
+    fn agents_do_not_inherit_the_daemon_s_own_variables() {
+        let mut vars: EnvVars = [
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "kept"),
+            ("NOTIFY_SOCKET", "/run/systemd/notify"),
+            ("WATCHDOG_USEC", "1000"),
+            ("LISTEN_FDS", "1"),
+            ("INVOCATION_ID", "abc"),
+            ("JOURNAL_STREAM", "8:1"),
+            ("MEMORY_PRESSURE_WATCH", "/sys/x"),
+            ("CREDENTIALS_DIRECTORY", "/run/creds"),
+            ("RUNTIME_DIRECTORY", "/run/simmr"),
+            ("RUST_LOG", "debug"),
+            ("SIMMR_FAKE_AGENTS", "/tmp/agents"),
+        ]
+        .into_iter()
+        .collect();
+        scrub_environment(&mut vars);
+        let names: Vec<String> = vars
+            .names()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["PATH", "ANTHROPIC_API_KEY"]);
+    }
 
     #[test]
     fn an_empty_descriptor_set_has_no_activated_socket() {
