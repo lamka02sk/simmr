@@ -41,6 +41,9 @@ pub enum DaemonError {
     /// The process could not be confined.
     #[error("cannot confine the daemon process")]
     Process(#[source] std::io::Error),
+    /// The chat engine failed or ended before the daemon was told to stop.
+    #[error("the chat engine stopped")]
+    Engine(#[source] simmr_engine::EngineError),
     /// A restart was asked for: exit with a failure so the service manager starts it again.
     #[error("restart requested")]
     RestartRequested,

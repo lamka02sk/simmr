@@ -221,6 +221,22 @@ fn quiet_line(text: &'static str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a failed command says it could not do, from its request kind.
+fn failure_lead(kind: &str) -> &'static str {
+    match kind {
+        "StartChat" => "could not start the chat",
+        "Interrupt" => "could not stop the turn",
+        "Answer" => "could not send the answer",
+        "RenameChat" => "could not rename the chat",
+        "ArchiveChat" => "could not archive the chat",
+        "SendMessage" => "could not send the message",
+        "ConfigureSession" => "could not change the session",
+        "Compact" => "could not compact the conversation",
+        "Shutdown" => "could not stop the daemon",
+        _ => "the command failed",
+    }
+}
+
 /// The window's root view.
 pub struct Shell {
     daemon: Entity<DaemonModel>,
@@ -536,11 +552,12 @@ impl Shell {
     /// The failed command's line, until another command replaces it.
     fn render_command_status(&self, cx: &App) -> Option<AnyElement> {
         let daemon = self.daemon.read(cx);
-        let crate::bridge::CommandOutcome::Failed { error, .. } = daemon.last_command()? else {
+        let crate::bridge::CommandOutcome::Failed { kind, error, .. } = daemon.last_command()?
+        else {
             return None;
         };
         let palette = palette(cx);
-        let message = format!("could not start the chat: {error}");
+        let message = format!("{}: {error}", failure_lead(kind));
         Some(
             h_flex()
                 .id("command-status")
@@ -661,8 +678,9 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, TestAppContext};
     use simmr_client::SubscriptionEvent;
     use simmr_proto::{
-        CommandId, ItemBody, ItemIdx, ItemState, JournalPos, Message, SidebarView, Timestamp,
-        Topic, TopicSnapshot, TranscriptItem, TranscriptView, TurnIdx,
+        Answer, CommandId, HostId, ItemBody, ItemIdx, ItemState, JournalPos, Message, NeedsYouId,
+        NeedsYouRef, PermissionDecision, SidebarView, Timestamp, Topic, TopicSnapshot,
+        TranscriptItem, TranscriptView, TurnIdx,
     };
 
     use super::*;
@@ -939,6 +957,62 @@ mod tests {
             );
         })
         .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_answer_names_what_failed(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        router.refuse_answer(true);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon = TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router);
+        let client = daemon.connect(&runtime);
+        let daemon_model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+        let (window, _shell) = open(cx, Appearance::Light, daemon_model.clone());
+
+        daemon_model.update(cx, |daemon, cx| {
+            daemon.answer(
+                CommandId::generate(),
+                NeedsYouRef::new(HostId::LOCAL, NeedsYouId::generate()),
+                Answer::Permission(PermissionDecision::AllowOnce),
+                cx,
+            );
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    daemon_model.read(cx).last_command(),
+                    Some(CommandOutcome::Failed { .. })
+                )
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let status = window.find("command-status");
+            let label = status.label();
+            assert!(
+                label.is_some_and(|label| label.contains("could not send the answer")),
+                "{label:?}"
+            );
+        })
+        .expect("the window renders");
+    }
+
+    #[test]
+    fn a_failure_says_which_command_it_was() {
+        assert_eq!(failure_lead("StartChat"), "could not start the chat");
+        assert_eq!(failure_lead("Interrupt"), "could not stop the turn");
+        assert_eq!(failure_lead("Answer"), "could not send the answer");
+        assert_eq!(failure_lead("SomethingNew"), "the command failed");
     }
 
     #[gpui_kit::test]

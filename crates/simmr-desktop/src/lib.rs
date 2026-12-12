@@ -35,6 +35,7 @@ pub mod new_chat;
 pub mod shell;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod view;
 
 pub use args::{Args, ArgsError, Invocation, USAGE, default_socket};
 pub use bridge::{CommandOutcome, ConnectionState, DaemonHandle, DaemonModel, UI_EVENTS};
@@ -44,6 +45,7 @@ pub use models::{
 };
 pub use new_chat::NewChatScreen;
 pub use shell::{AppRoute, MainContext, MainSurface, Placeholder, Shell};
+pub use view::{ChatStatus, ChatSurface, ChatViewState, ComposerSlot, LinkOpener};
 
 /// The window's title.
 pub const WINDOW_TITLE: &str = "Simmr";
@@ -114,6 +116,7 @@ pub fn run(
                 return;
             }
             Shell::bind_keys(cx);
+            view::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
             let opening = gpui_kit::open_window(
                 WindowOptions {
@@ -128,7 +131,8 @@ pub fn run(
                 cx,
                 move |window, cx| {
                     let daemon = cx.new(|cx| DaemonModel::new(runtime, client, socket, cx));
-                    cx.new(|cx| Shell::new(window, daemon, appearance, cx))
+                    let main = Box::new(ChatSurface::new(daemon.clone(), cx));
+                    cx.new(|cx| Shell::new(window, daemon, appearance, cx).with_main(main))
                 },
             );
             opening.detach_and_log_err(cx);

@@ -19,23 +19,27 @@
 //! Simmr never reads, stores or forwards Claude Code's credentials. The driver runs the
 //! user's own `claude` binary, which signs itself in.
 //!
-//! # Process spawner (required before the daemon runs this driver)
+//! # Process spawner
 //!
-//! The driver still calls `Command::spawn` itself, in `start` and in the probe's
-//! `claude --version`. Inside the daemon every child must go through the daemon's
-//! [`ProcessSpawner`](simmr_driver::ProcessSpawner), so its reaper never collects an exit
-//! status the driver waits for, and so the process is recorded for orphan reaping. The
-//! driver gains a constructor taking the spawner and uses it for both spawns, keeping the
-//! [`SpawnedChild`](simmr_driver::SpawnedChild) instead of a bare `Child`:
+//! Every process the driver starts, the agent and the probe's `claude --version`, goes
+//! through a [`ProcessSpawner`](simmr_driver::ProcessSpawner). Inside the daemon every
+//! child must be registered with the daemon's reaper, so it never collects an exit status
+//! the driver waits for. The driver keeps the
+//! [`SpawnedChild`](simmr_driver::SpawnedChild) until it has been waited on, exactly as it
+//! kept a bare `Child`:
 //!
-//! ```ignore
-//! let driver = ClaudeDriver::new().with_spawner(Arc::clone(&spawner) as Arc<dyn ProcessSpawner>);
-//! // start(): spawner.spawn(&mut command, &spec.labels)
-//! // version_of(): spawner.spawn(&mut command, &SessionLabels::default())
+//! ```
+//! use std::sync::Arc;
+//!
+//! use simmr_driver::{DirectSpawner, ProcessSpawner};
+//! use simmr_driver_claude::ClaudeDriver;
+//!
+//! let spawner: Arc<dyn ProcessSpawner> = Arc::new(DirectSpawner);
+//! let driver = ClaudeDriver::new().with_spawner(spawner);
 //! ```
 //!
-//! [`ClaudeDriver::new`] keeps [`DirectSpawner`](simmr_driver::DirectSpawner) behaviour for
-//! tests and tools.
+//! [`ClaudeDriver::new`] uses [`DirectSpawner`](simmr_driver::DirectSpawner) for tests and
+//! tools that run outside the daemon.
 
 #![warn(missing_docs)]
 

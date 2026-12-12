@@ -350,12 +350,16 @@ pub enum Plan {
     Slow(FakeScript, Duration),
     /// The start fails with this error, and nothing runs.
     Fails(DriverError),
+    /// As [`Plan::Fails`], after a handshake that takes this long.
+    SlowFails(DriverError, Duration),
     /// The fake replays its script, but the session's event channel closes after this
     /// many events, without `SessionEnded`, as when a driver's reader task dies.
     ClosesAfter(FakeScript, usize),
     /// The fake replays its script, and the session's `interrupt` call panics in the
     /// session's actor.
     PanicsOnInterrupt(FakeScript),
+    /// The session's start panics in the session's actor.
+    PanicsOnStart,
 }
 
 /// What [`SessionsDriver`] does at one start, prepared when the driver is built.
@@ -366,7 +370,9 @@ enum Prepared {
         close_after: Option<usize>,
         panic_on_interrupt: bool,
     },
-    Fail(DriverError),
+    Fail(DriverError, Option<Duration>),
+    /// The start panics inside the session's actor.
+    Panic,
 }
 
 /// A driver that hands each session start to the next plan in its list, and records the
@@ -377,6 +383,8 @@ pub struct SessionsDriver {
     started: Arc<Mutex<Vec<FakeDriver>>>,
     specs: Arc<Mutex<Vec<SessionSpec>>>,
     probe: FakeDriver,
+    probe_delay: Option<Duration>,
+    probe_panics: bool,
 }
 
 impl SessionsDriver {
@@ -413,7 +421,8 @@ impl SessionsDriver {
                     close_after: None,
                     panic_on_interrupt: false,
                 },
-                Plan::Fails(error) => Prepared::Fail(error),
+                Plan::Fails(error) => Prepared::Fail(error, None),
+                Plan::SlowFails(error, delay) => Prepared::Fail(error, Some(delay)),
                 Plan::ClosesAfter(script, events) => Prepared::Fake {
                     fake: fake(script),
                     delay: None,
@@ -426,6 +435,7 @@ impl SessionsDriver {
                     close_after: None,
                     panic_on_interrupt: true,
                 },
+                Plan::PanicsOnStart => Prepared::Panic,
             })
             .collect();
         let probe = FakeDriver::new(FakeScript::default()).with_caps(caps);
@@ -434,7 +444,21 @@ impl SessionsDriver {
             started: Arc::default(),
             specs: Arc::default(),
             probe,
+            probe_delay: None,
+            probe_panics: false,
         }
+    }
+
+    /// The same driver, whose probe takes `delay` before it answers.
+    pub fn with_probe_delay(mut self, delay: Duration) -> Self {
+        self.probe_delay = Some(delay);
+        self
+    }
+
+    /// The same driver, whose probe panics.
+    pub fn with_panicking_probe(mut self) -> Self {
+        self.probe_panics = true;
+        self
     }
 
     /// The specs sessions were started with, in order.
@@ -467,7 +491,13 @@ impl Driver for SessionsDriver {
     }
 
     fn probe<'a>(&'a self, env: &'a HostEnv) -> BoxFuture<'a, DriverResult<AgentProbe>> {
-        self.probe.probe(env)
+        Box::pin(async move {
+            if let Some(delay) = self.probe_delay {
+                tokio::time::sleep(delay).await;
+            }
+            assert!(!self.probe_panics, "a scripted panic in the agent's probe");
+            self.probe.probe(env).await
+        })
     }
 
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, DriverResult<Session>> {
@@ -481,7 +511,13 @@ impl Driver for SessionsDriver {
                         message: "no scripted session is left to start".to_owned(),
                     });
                 }
-                Some(Prepared::Fail(error)) => return Err(error),
+                Some(Prepared::Fail(error, delay)) => {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    return Err(error);
+                }
+                Some(Prepared::Panic) => panic!("a scripted panic in the session's start"),
                 Some(Prepared::Fake {
                     fake,
                     delay,
@@ -580,6 +616,7 @@ pub struct RecordingSink {
     timed: Mutex<Vec<(std::time::Instant, LiveDelta)>>,
     view: OnceLock<LiveView>,
     stale: Mutex<Vec<LiveDelta>>,
+    stall_ms: std::sync::atomic::AtomicU64,
 }
 
 impl RecordingSink {
@@ -608,6 +645,14 @@ impl RecordingSink {
         lock(&self.live).clone()
     }
 
+    /// Makes the next commit's announcement block the engine's thread for `time`, as a
+    /// slow subscriber would: inputs queue up behind the command being committed. Only for
+    /// tests on a multi-threaded runtime, or nothing else runs meanwhile.
+    pub fn stall_next_commit(&self, time: Duration) {
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.stall_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The live deltas of one topic.
     pub fn live_on(&self, topic: &Topic) -> Vec<LiveDelta> {
         self.live()
@@ -619,6 +664,10 @@ impl RecordingSink {
 
 impl ChangeSink for RecordingSink {
     fn committed(&self, pos: JournalPos, changes: &[Change]) {
+        let stall = self.stall_ms.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(stall));
+        }
         lock(&self.committed).push((pos, changes.to_vec()));
         lock(&self.order).push(Published::Committed(pos, changes.to_vec()));
     }
@@ -901,6 +950,24 @@ impl Harness {
         }
     }
 
+    /// Waits until the live view holds no item of `session`. The journal row of a commit
+    /// is readable before the engine applies the commit to its overlay, so a test that saw
+    /// the row waits for the overlay too.
+    pub async fn wait_for_empty_overlay(&self, session: SessionRef) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let live = self.handle.live().transcript(session).items;
+            if live.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nothing stays streaming: {live:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn snapshot(&self, topic: Topic) -> TopicSnapshot {
         self.reader
             .snapshot(&topic, None)
@@ -956,6 +1023,37 @@ impl Harness {
         assert_eq!(items.len(), 1, "one open item expected: {items:?}");
         items[0].id
     }
+}
+
+/// Appends one event to the journal behind the running engine's back, as another writer
+/// would: the engine's next commit on that aggregate then fails its version check.
+pub fn plant_event(dir: &Path, aggregate: simmr_store::Aggregate, event: simmr_store::Event) {
+    use simmr_store::{AggSeq, Commit, NewEvent};
+    let path = db_path(dir);
+    let current = Reader::open(&path)
+        .expect("a reader opens")
+        .events_after(JournalPos::new(0), 100_000)
+        .expect("the journal reads")
+        .iter()
+        .filter(|stored| stored.envelope.aggregate == aggregate)
+        .map(|stored| stored.envelope.agg_seq.get())
+        .max()
+        .unwrap_or(0);
+    let mut store = Store::open(&path).expect("a second store opens");
+    store
+        .append(&Commit {
+            events: vec![NewEvent {
+                event_id: simmr_proto::EventId::generate(),
+                at: simmr_proto::Timestamp::new(1_765_000_000_000),
+                aggregate,
+                agg_seq: AggSeq::new(current + 1),
+                actor: simmr_store::Actor::Engine,
+                cause: None,
+                event,
+            }],
+            applied: None,
+        })
+        .expect("the planted event is appended");
 }
 
 /// The events of `kind` in `journal`, in order.

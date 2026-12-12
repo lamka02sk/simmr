@@ -92,9 +92,11 @@ fn assert_no_file_holds(dir: &Path, canary: &str) {
 }
 
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_secret_in_an_answer_never_reaches_the_journal_or_the_logs() {
     let _ = logs();
+    // The capture is shared by the binary's tests and this scenario logs nothing itself,
+    // so it writes a marker of its own and checks that one.
+    tracing::info!("the log capture is on");
 
     let script = Script::new()
         .expect_send()
@@ -141,7 +143,10 @@ async fn a_secret_in_an_answer_never_reaches_the_journal_or_the_logs() {
     assert!(!published.contains(CANARY));
     assert_no_file_holds(&dir, CANARY);
     let logged = logged();
-    assert!(!logged.is_empty(), "the capture works");
+    assert!(
+        contains(&logged, "the log capture is on"),
+        "the capture works"
+    );
     assert!(!contains(&logged, CANARY), "a log line holds the secret");
 }
 
@@ -156,7 +161,6 @@ fn start_failed() -> DriverError {
 /// a start that fails with it, a process that exits mid-turn with it, a resume that fails
 /// with it, and a provider error long enough to carry it past the 2 KiB cut.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn the_agent_s_stderr_never_reaches_the_journal_replies_or_the_logs() {
     let _ = logs();
     let crashes = Script::new()

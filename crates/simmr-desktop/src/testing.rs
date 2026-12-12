@@ -122,11 +122,14 @@ pub fn created_chat() -> ChatId {
     ChatId::from_uuid(uuid::Uuid::from_u128(42))
 }
 
-/// A router that records every request and can refuse to start chats.
+/// A router that records every request and can refuse to start chats, take
+/// answers or stop turns.
 #[derive(Default)]
 pub struct RecordingRouter {
     requests: Mutex<Vec<Request>>,
     refuse_start: AtomicBool,
+    refuse_answer: AtomicBool,
+    refuse_interrupt: AtomicBool,
 }
 
 impl RecordingRouter {
@@ -138,6 +141,18 @@ impl RecordingRouter {
     /// Makes `StartChat` fail while `refuse` is set.
     pub fn refuse_start(&self, refuse: bool) {
         self.refuse_start.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Makes `Answer` fail with `Unsupported` while `refuse` is set, as the
+    /// engine does for a kind it cannot answer yet.
+    pub fn refuse_answer(&self, refuse: bool) {
+        self.refuse_answer.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Makes `Interrupt` fail while `refuse` is set, as a turn that cannot be
+    /// stopped does.
+    pub fn refuse_interrupt(&self, refuse: bool) {
+        self.refuse_interrupt.store(refuse, Ordering::SeqCst);
     }
 }
 
@@ -155,7 +170,16 @@ impl RequestRouter for RecordingRouter {
                 id: AnyId::Chat(created_chat()),
                 pos: JournalPos::new(1),
             }),
-            Request::RenameChat(_) | Request::ArchiveChat(_) => Ok(Reply::Accepted {
+            Request::Answer(_) if self.refuse_answer.load(Ordering::SeqCst) => Err(
+                ProtoError::new(ErrorCode::Unsupported, "Question is not implemented yet"),
+            ),
+            Request::Interrupt(_) if self.refuse_interrupt.load(Ordering::SeqCst) => Err(
+                ProtoError::new(ErrorCode::Conflict, "the turn cannot be stopped"),
+            ),
+            Request::RenameChat(_)
+            | Request::ArchiveChat(_)
+            | Request::Answer(_)
+            | Request::Interrupt(_) => Ok(Reply::Accepted {
                 pos: JournalPos::new(1),
                 delivery: Delivery::Applied,
             }),
