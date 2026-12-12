@@ -1,6 +1,6 @@
 [package]
 name = "simmr-driver-claude"
-description = "The Claude Code driver: version policy, child environment and stream parsing."
+description = "The Claude Code driver: stream parsing, launch, process control and the Driver implementation."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,12 +11,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nix.workspace = true
 serde_json.workspace = true
 simmr-driver.workspace = true
 simmr-proto.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 regex.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
