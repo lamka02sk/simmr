@@ -1,9 +1,9 @@
-//! Tofu's shapes, transcribed from the design boards in drawing units.
+//! Tofu's shapes, transcribed from the design in drawing units.
 //!
 //! Every state shares one drawing box, so Tofu keeps the same scale when its
 //! expression changes. The box is the union of what the states draw (the body,
-//! its shadow below, the thinking dots and the z's above) with a little room
-//! around it. New states extend the box only if they draw further out.
+//! its shadow below and the thinking dots above) with a little room around it.
+//! New states extend the box only if they draw further out.
 
 /// A rounded rectangle in drawing units.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +47,7 @@ pub const BOX_WIDTH: f32 = BOX_MAX.0 - BOX_MIN.0;
 /// The drawing box's height.
 pub const BOX_HEIGHT: f32 = BOX_MAX.1 - BOX_MIN.1;
 
-/// Where the body turns: the centre of its bottom edge, matching the boards'
+/// Where the body turns: the centre of its bottom edge, matching the design's
 /// `transform-origin: 50% 100%`.
 pub const BODY_PIVOT: (f32, f32) = (5.5, 44.0);
 
@@ -168,12 +168,25 @@ mod tests {
     }
 
     #[test]
-    fn the_box_holds_the_body_with_room_to_move() {
-        // The body's outermost corners, plus two units of tilt, stay inside
-        // because the box has margin around every shape.
-        for (x, y) in [(-40.0, -41.0), (51.0, 44.0)] {
-            assert!((BOX_MIN.0..=BOX_MAX.0).contains(&x), "x {x}");
-            assert!((BOX_MIN.1..=BOX_MAX.1).contains(&y), "y {y}");
+    fn the_box_holds_the_body_when_it_tilts() {
+        // The body at its widest turn, 2 degrees around its pivot, stays in.
+        let (sin, cos) = 2.0_f32.to_radians().sin_cos();
+        for (x, y) in [(-40.0, -41.0), (51.0, -41.0), (-40.0, 44.0), (51.0, 44.0)] {
+            let (dx, dy) = (x - BODY_PIVOT.0, y - BODY_PIVOT.1);
+            let turned = (
+                BODY_PIVOT.0 + dx * cos - dy * sin,
+                BODY_PIVOT.1 + dx * sin + dy * cos,
+            );
+            assert!(
+                (BOX_MIN.0..=BOX_MAX.0).contains(&turned.0),
+                "x {}",
+                turned.0
+            );
+            assert!(
+                (BOX_MIN.1..=BOX_MAX.1).contains(&turned.1),
+                "y {}",
+                turned.1
+            );
         }
     }
 }

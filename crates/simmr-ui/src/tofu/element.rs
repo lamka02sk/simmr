@@ -25,9 +25,33 @@ use super::geometry::{
 /// A time source for Tofu's motion: seconds since any fixed point.
 type Clock = Rc<dyn Fn() -> Duration>;
 
-/// The element state GPUI keeps across frames: when the animation started.
+/// The circle-to-cubic constant: a quarter circle's control points sit this
+/// fraction of the radius in from its ends.
+const KAPPA: f32 = 0.552_284_8;
+
+/// The element state GPUI keeps across frames: which expression the loop
+/// belongs to and when it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AnimationStart {
+    state: TofuState,
     started_at: Duration,
+}
+
+impl AnimationStart {
+    /// The start to use for this paint.
+    ///
+    /// The loop restarts when the expression changes, so a new state always
+    /// begins at its first frame instead of jumping into the middle of it.
+    fn for_state(self, state: TofuState, now: Duration) -> Self {
+        if self.state == state {
+            self
+        } else {
+            Self {
+                state,
+                started_at: now,
+            }
+        }
+    }
 }
 
 /// Tofu, the assistant's face, drawn with GPUI paths and motion from one clock.
@@ -35,6 +59,10 @@ struct AnimationStart {
 /// The element animates only while it is on screen: each paint with motion on
 /// requests the next frame, and a paint that does not happen requests nothing.
 /// With reduced motion it draws a single still frame and schedules no frames.
+///
+/// It is `size` wide and `size * 153 / 118` tall: about 44px at the 34px
+/// default. The body sits toward the bottom of that box, leaving room above
+/// for the thinking dots and later states.
 ///
 /// ```no_run
 /// use gpui_kit::px;
@@ -115,7 +143,12 @@ impl Element for Tofu {
         let frame = match global_id {
             Some(global_id) => {
                 window.with_element_state(global_id, |start: Option<AnimationStart>, _window| {
-                    let start = start.unwrap_or(AnimationStart { started_at: now });
+                    let start = start
+                        .unwrap_or(AnimationStart {
+                            state: self.state,
+                            started_at: now,
+                        })
+                        .for_state(self.state, now);
                     let elapsed = now.saturating_sub(start.started_at);
                     (TofuFrame::at(self.state, elapsed, reduced), start)
                 })
@@ -162,7 +195,7 @@ impl Element for Tofu {
     }
 
     fn write_a11y_info(&self, node: &mut gpui_kit::accesskit::Node) {
-        node.set_label("Tofu");
+        node.set_label(format!("Tofu, {}", self.state.name()));
     }
 }
 
@@ -197,7 +230,7 @@ fn paint_frame(bounds: Bounds<Pixels>, frame: TofuFrame, window: &mut Window, cx
     };
     painter.lines(window, &[mouth], FACE_STROKE, palette.tofu_ink);
     if frame.state == TofuState::Thinking {
-        // The board's rule: the dots are ink on light and near-white on dark.
+        // As in the design, the dots are ink on light and near-white on dark.
         let ink = if dark { palette.ink } else { palette.tofu_ink };
         for (center, offset) in DOTS.into_iter().zip(frame.dots) {
             still.ellipse(
@@ -291,43 +324,36 @@ impl Painter {
 
     fn rounded_rect(&self, window: &mut Window, rect: super::geometry::Rect, color: Rgba) {
         let r = rect.radius.min(rect.width / 2.0).min(rect.height / 2.0);
-        let k = r * 0.552_284_8;
         let (x0, y0) = (rect.x, rect.y);
         let (x1, y1) = (rect.x + rect.width, rect.y + rect.height);
+        let [top_right, bottom_right, bottom_left, top_left] = corner_curves(rect);
         let mut path = PathBuilder::fill();
-        path.move_to(self.body((x0 + r, y0)));
+        path.move_to(self.body(top_left.0));
         path.line_to(self.body((x1 - r, y0)));
-        path.cubic_bezier_to(
-            self.body((x1, y0 + r)),
-            self.body((x1 - r + k, y0)),
-            self.body((x1, y0 + r - k)),
-        );
+        self.corner(&mut path, top_right);
         path.line_to(self.body((x1, y1 - r)));
-        path.cubic_bezier_to(
-            self.body((x1, y1 - r + k)),
-            self.body((x1 - k, y1)),
-            self.body((x1, y1)),
-        );
+        self.corner(&mut path, bottom_right);
         path.line_to(self.body((x0 + r, y1)));
-        path.cubic_bezier_to(
-            self.body((x0, y1 - r)),
-            self.body((x0 + r - k, y1)),
-            self.body((x0, y1 - r + k)),
-        );
+        self.corner(&mut path, bottom_left);
         path.line_to(self.body((x0, y0 + r)));
-        path.cubic_bezier_to(
-            self.body((x0 + r, y0)),
-            self.body((x0, y0 + r - k)),
-            self.body((x0 + r - k, y0)),
-        );
+        self.corner(&mut path, top_left);
         path.close();
         self.paint(window, path, color);
+    }
+
+    /// Adds one corner curve to `path`.
+    fn corner(&self, path: &mut PathBuilder, corner: Corner) {
+        path.cubic_bezier_to(
+            self.body(corner.0),
+            self.body(corner.1),
+            self.body(corner.2),
+        );
     }
 
     fn ellipse(&self, window: &mut Window, ellipse: Ellipse, color: Rgba, stroke: Option<f32>) {
         let (cx, cy) = ellipse.center;
         let (rx, ry) = ellipse.radii;
-        let (kx, ky) = (rx * 0.552_284_8, ry * 0.552_284_8);
+        let (kx, ky) = (rx * KAPPA, ry * KAPPA);
         let mut path = match stroke {
             Some(width) => self.stroke(width),
             None => PathBuilder::fill(),
@@ -379,7 +405,7 @@ impl Painter {
         self.paint(window, path, color);
     }
 
-    /// A stroke builder with round ends, like the boards' `stroke-linecap`.
+    /// A stroke builder with round ends, like the design's `stroke-linecap`.
     fn stroke(&self, width: f32) -> PathBuilder {
         PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
             line_width: self.length(width).as_f32(),
@@ -389,10 +415,36 @@ impl Painter {
     }
 }
 
+/// One cubic of a rounded corner: the point it ends at, then its two
+/// controls, in drawing units.
+type Corner = ((f32, f32), (f32, f32), (f32, f32));
+
+/// The four corner curves of `rect`, clockwise from the top right.
+///
+/// Each entry starts where the previous one ends, so a rounded rectangle is
+/// the four straight edges between these curves.
+fn corner_curves(rect: super::geometry::Rect) -> [Corner; 4] {
+    let r = rect.radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    let k = r * KAPPA;
+    let (x0, y0) = (rect.x, rect.y);
+    let (x1, y1) = (rect.x + rect.width, rect.y + rect.height);
+    [
+        // Top right: leaves the top edge, arrives on the right edge.
+        ((x1, y0 + r), (x1 - r + k, y0), (x1, y0 + r - k)),
+        // Bottom right: leaves the right edge, arrives on the bottom edge.
+        ((x1 - r, y1), (x1, y1 - r + k), (x1 - r + k, y1)),
+        // Bottom left: leaves the bottom edge, arrives on the left edge.
+        ((x0, y1 - r), (x0 + r - k, y1), (x0, y1 - r + k)),
+        // Top left: leaves the left edge, arrives on the top edge.
+        ((x0 + r, y0), (x0, y0 + r - k), (x0 + r - k, y0)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui_kit::component::ThemeMode;
     use gpui_kit::test::TestWindowExt as _;
@@ -401,7 +453,8 @@ mod tests {
         WindowOptions, div, prelude::*, px,
     };
 
-    use super::Tofu;
+    use super::{AnimationStart, FRONT, Tofu, corner_curves};
+    use crate::tofu::TofuState;
 
     /// A view that rebuilds its element every frame, so a test can take parts
     /// in and out between paints.
@@ -533,14 +586,68 @@ mod tests {
     }
 
     #[test]
-    fn tofu_announces_itself_as_an_image() {
-        let tofu = Tofu::new("tofu");
+    fn tofu_announces_its_state_as_an_image() {
+        for (state, expected) in [
+            (TofuState::Idle, "Tofu, idle"),
+            (TofuState::Thinking, "Tofu, thinking"),
+        ] {
+            let tofu = Tofu::new("tofu").state(state);
+            assert_eq!(
+                Element::a11y_role(&tofu),
+                Some(gpui_kit::accesskit::Role::Image)
+            );
+            let mut node = gpui_kit::accesskit::Node::new(gpui_kit::accesskit::Role::Image);
+            Element::write_a11y_info(&tofu, &mut node);
+            assert_eq!(node.label(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn corner_curves_leave_one_edge_and_arrive_on_the_next() {
+        let corners = corner_curves(FRONT);
+        let (x0, y0) = (FRONT.x, FRONT.y);
+        let (x1, y1) = (x0 + FRONT.width, y0 + FRONT.height);
+        // Clockwise from the top right: the edge each curve leaves, then the
+        // one it arrives on, as (coordinate, is a horizontal line).
+        let edges = [
+            ((y0, true), (x1, false)),
+            ((x1, false), (y1, true)),
+            ((y1, true), (x0, false)),
+            ((x0, false), (y0, true)),
+        ];
+        let on = |(value, horizontal): (f32, bool), (x, y): (f32, f32)| {
+            if horizontal { y == value } else { x == value }
+        };
+        for (corner, (leaves, arrives)) in corners.into_iter().zip(edges) {
+            assert!(on(leaves, corner.1), "{corner:?} does not leave its edge");
+            assert!(
+                on(arrives, corner.0),
+                "{corner:?} does not end on the next edge"
+            );
+            assert!(
+                on(arrives, corner.2),
+                "{corner:?} arrives off the next edge"
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_change_restarts_the_animation_loop() {
+        let start = AnimationStart {
+            state: TofuState::Idle,
+            started_at: Duration::from_secs(5),
+        };
         assert_eq!(
-            Element::a11y_role(&tofu),
-            Some(gpui_kit::accesskit::Role::Image)
+            start.for_state(TofuState::Idle, Duration::from_secs(9)),
+            start,
+            "the same state keeps its start"
         );
-        let mut node = gpui_kit::accesskit::Node::new(gpui_kit::accesskit::Role::Image);
-        Element::write_a11y_info(&tofu, &mut node);
-        assert_eq!(node.label(), Some("Tofu"));
+        let switched = start.for_state(TofuState::Thinking, Duration::from_secs(9));
+        assert_eq!(switched.state, TofuState::Thinking);
+        assert_eq!(
+            switched.started_at,
+            Duration::from_secs(9),
+            "a new state starts from its first frame"
+        );
     }
 }

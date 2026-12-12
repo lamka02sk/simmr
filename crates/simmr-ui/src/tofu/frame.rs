@@ -17,6 +17,16 @@ pub enum TofuState {
     Thinking,
 }
 
+impl TofuState {
+    /// The word the accessible name uses for this state.
+    pub const fn name(self) -> &'static str {
+        match self {
+            TofuState::Idle => "idle",
+            TofuState::Thinking => "thinking",
+        }
+    }
+}
+
 /// The pose Tofu is drawn in, in drawing units.
 ///
 /// It is the element's per-frame state; the motion fields are crate-internal
@@ -69,7 +79,9 @@ impl TofuFrame {
                 let phase = TAU * t / 2.4;
                 Self {
                     state,
-                    tilt: -2.0 * phase.sin(),
+                    // The original drawing swings both together: -2° and -3
+                    // units at the start, +2° and +3 at the half.
+                    tilt: -2.0 * phase.cos(),
                     glance: -3.0 * phase.cos(),
                     dots: [dot(t, 0.0), dot(t, 0.15), dot(t, 0.30)],
                     blink: 1.0,
@@ -83,7 +95,7 @@ impl TofuFrame {
 /// The eye scale at `t` seconds: open, shut for a moment every 4s, open again.
 fn blink(t: f32) -> f32 {
     const PERIOD: f32 = 4.0;
-    // The boards shut the eyes at 95% of the loop and open them again by 100%,
+    // The design shuts the eyes at 95% of the loop and opens them by 100%,
     // starting to close at 91%.
     const CLOSE: f32 = 0.91 * PERIOD;
     const SHUT: f32 = 0.95 * PERIOD;
@@ -151,10 +163,16 @@ mod tests {
     }
 
     #[test]
-    fn thinking_tilts_glances_and_bounces_its_dots() {
+    fn thinking_tilts_and_glances_together_and_bounces_its_dots() {
+        let start = TofuFrame::at(TofuState::Thinking, Duration::ZERO, false);
+        assert!((start.tilt - -2.0).abs() < 0.001);
+        assert!((start.glance - -3.0).abs() < 0.001);
         let quarter = TofuFrame::at(TofuState::Thinking, Duration::from_millis(600), false);
-        assert!((quarter.tilt - -2.0).abs() < 0.001);
-        assert!((quarter.glance - 0.0).abs() < 0.001);
+        assert!(quarter.tilt.abs() < 0.001);
+        assert!(quarter.glance.abs() < 0.001);
+        let half = TofuFrame::at(TofuState::Thinking, Duration::from_millis(1200), false);
+        assert!((half.tilt - 2.0).abs() < 0.001);
+        assert!((half.glance - 3.0).abs() < 0.001);
         // At 30% of the first dot's loop it is at its highest.
         let dots = TofuFrame::at(TofuState::Thinking, Duration::from_millis(360), false);
         assert!((dots.dots[0] - -5.0).abs() < 0.001);
