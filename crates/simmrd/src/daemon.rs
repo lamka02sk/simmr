@@ -1,13 +1,16 @@
 //! `simmrd serve`: paths, the single instance, the store, the socket, signals and the
 //! lifecycle around the server.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use simmr_driver::{EnvVars, HostEnv};
+use simmr_driver::{EnvVars, HostEnv, ProcessSpawner, SessionLabels};
 use simmr_driver_claude::{ClaudeDriver, POLICY};
 use simmr_engine::{
     AgentSetup, Clock, Engine, EngineConfig, EngineError, EngineParts, NoHooks, SpecHooks,
@@ -70,7 +73,7 @@ pub fn take_activation(fd: &mut listenfd::ListenFd, requested: bool) -> Activati
 
 /// Builds the agents a daemon runs, given the child reaper their processes register with.
 /// Tests replace it to inject a fake agent; the daemon builds the real drivers with it.
-pub type AgentFactory = Arc<dyn Fn(Arc<ChildReaper>) -> Vec<AgentSetup> + Send + Sync>;
+pub type AgentFactory = Arc<dyn Fn(Arc<ChildReaper>, EnvVars) -> Vec<AgentSetup> + Send + Sync>;
 
 /// Environment variables the daemon removes before it hands its environment to an agent:
 /// the ones systemd sets for the daemon itself, which a child could use to pose as it, and
@@ -106,19 +109,204 @@ pub fn scrub_environment(vars: &mut EnvVars) {
     });
 }
 
-/// The agents a daemon runs by default: Claude Code, with this process's environment as
-/// the login environment, scrubbed of the daemon's own variables.
-///
-/// The login environment is not captured from a login shell yet, so a binary installed
-/// only on the shell's `PATH` (such as `~/.local/bin/claude`) is not found here; that
-/// capture belongs to a later package.
-#[must_use]
-pub fn default_agents(reaper: Arc<ChildReaper>) -> Vec<AgentSetup> {
-    let mut vars: EnvVars = std::env::vars_os().collect();
+/// How long the whole login-environment capture may take: the shell's start, its output
+/// and its cleanup.
+const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long stopping the login shell may take after the capture.
+const LOGIN_ENV_STOP: Duration = Duration::from_secs(1);
+
+/// The most the login shell may print; more is not an environment, and the daemon falls
+/// back to its own.
+const LOGIN_ENV_MAX_BYTES: usize = 1024 * 1024;
+
+/// Where the environment starts and ends in the login shell's output. The tag makes both
+/// unique, so a profile's own output cannot pass for them.
+const LOGIN_ENV_BEGIN: &str = "SIMMR-ENV-BEGIN-";
+const LOGIN_ENV_END: &str = "SIMMR-ENV-END-";
+
+/// The environment agents run in: `captured` (the login shell's) when there is one,
+/// otherwise the daemon's own, scrubbed either way. A failed capture is one warning line,
+/// without any value.
+fn agent_environment(captured: Option<EnvVars>) -> EnvVars {
+    let mut vars = match captured {
+        Some(vars) => vars,
+        None => {
+            warn!("could not read the login environment; agents run with the daemon's");
+            std::env::vars_os().collect()
+        }
+    };
     scrub_environment(&mut vars);
-    let binary = std::env::var_os("PATH")
+    vars
+}
+
+/// Runs the user's login shell and reads its environment, or returns `None` when it could
+/// not be read within the bounds.
+async fn capture_login_environment(reaper: Arc<ChildReaper>) -> Option<EnvVars> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| OsString::from("/bin/sh"));
+    LoginCapture {
+        shell,
+        variables: std::env::vars_os().collect(),
+        tag: uuid::Uuid::now_v7().simple().to_string(),
+        timeout: LOGIN_ENV_TIMEOUT,
+        max_bytes: LOGIN_ENV_MAX_BYTES,
+    }
+    .run(&reaper)
+    .await
+}
+
+/// One bounded read of a login shell's environment.
+struct LoginCapture {
+    /// The shell to run.
+    shell: OsString,
+    /// The daemon's environment, scrubbed before the shell gets it.
+    variables: EnvVars,
+    /// Makes the marker lines unique.
+    tag: String,
+    /// The bound on the whole capture, reading and cleanup alike.
+    timeout: Duration,
+    /// The bound on the output.
+    max_bytes: usize,
+}
+
+impl LoginCapture {
+    /// The shell's command line: the begin marker, the environment, the end marker.
+    fn line(&self) -> String {
+        format!(
+            "printf '%s\\n' '{begin}{tag}'; env -0; printf '%s' '{end}{tag}'",
+            begin = LOGIN_ENV_BEGIN,
+            end = LOGIN_ENV_END,
+            tag = self.tag
+        )
+    }
+
+    /// Runs the shell and returns its environment, read between the marker lines.
+    ///
+    /// The shell is `$SHELL` (or `/bin/sh`), started as a login shell (`-l`) so it reads
+    /// the profile files a terminal does, but not as an interactive one, which could wait
+    /// on a terminal. It runs in its own process group, through the reaper's tracked
+    /// spawn, with the daemon's variables scrubbed. The whole capture - reading, and
+    /// stopping what is left - is bounded by [`LoginCapture::timeout`]: on it, on more
+    /// than [`LoginCapture::max_bytes`], or on output without the end marker, the group is
+    /// killed and `None` returned. Only the end marker ends the read: a background job a
+    /// profile left behind may hold the pipe open, and is killed with the group after.
+    async fn run(&self, reaper: &Arc<ChildReaper>) -> Option<EnvVars> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut variables = self.variables.clone();
+        scrub_environment(&mut variables);
+        let mut command = tokio::process::Command::new(&self.shell);
+        command
+            .args(["-l", "-c", &self.line()])
+            .env_clear()
+            .envs(variables.iter())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let spawner = crate::reaper::ReaperSpawner::new(Arc::clone(reaper));
+        let mut child = spawner
+            .spawn(&mut command, &SessionLabels::default())
+            .ok()?;
+        let Some(mut stdout) = child.take_stdout() else {
+            kill_group(child.id());
+            let _ = child.start_kill();
+            return None;
+        };
+        let found = tokio::time::timeout_at(deadline, self.read(&mut stdout)).await;
+        // Whatever the outcome, the shell's whole group goes: a profile's background job
+        // may still hold the pipe or run on.
+        kill_group(child.id());
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(LOGIN_ENV_STOP, child.wait()).await;
+        found.ok().flatten()
+    }
+
+    /// Reads the output until the end marker, the output bound or the end of the stream.
+    async fn read(&self, stdout: &mut tokio::process::ChildStdout) -> Option<EnvVars> {
+        let begin = format!("{LOGIN_ENV_BEGIN}{}", self.tag);
+        let end = format!("{LOGIN_ENV_END}{}", self.tag);
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let n = tokio::io::AsyncReadExt::read(stdout, &mut buffer)
+                .await
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            output.extend_from_slice(&buffer[..n]);
+            if output.len() > self.max_bytes {
+                return None;
+            }
+            if let Some(vars) = parse_marked(&output, &begin, &end) {
+                return Some(vars);
+            }
+        }
+    }
+}
+
+/// The environment between the begin and end markers of `output`, once both are there.
+fn parse_marked(output: &[u8], begin: &str, end: &str) -> Option<EnvVars> {
+    let start = find(output, begin.as_bytes())? + begin.len();
+    let start = start
+        + output
+            .get(start..)?
+            .iter()
+            .position(|byte| *byte == b'\n')?
+        + 1;
+    let stop = find(&output[start..], end.as_bytes())? + start;
+    Some(parse_environment(&output[start..stop]))
+}
+
+/// The first place `needle` occurs in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Kills the process group led by `pid`, if it still exists.
+fn kill_group(pid: u32) {
+    let Ok(raw) = i32::try_from(pid) else {
+        return;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
+/// Reads NUL-separated `NAME=VALUE` entries, skipping empty entries and those without a
+/// non-empty name. A value may hold `=` and any other byte.
+fn parse_environment(bytes: &[u8]) -> EnvVars {
+    let mut vars = EnvVars::new();
+    for entry in bytes.split(|byte| *byte == 0) {
+        let Some(eq) = entry.iter().position(|byte| *byte == b'=') else {
+            continue;
+        };
+        if eq == 0 {
+            continue;
+        }
+        vars.set(
+            OsStr::from_bytes(&entry[..eq]).to_os_string(),
+            OsStr::from_bytes(&entry[eq + 1..]).to_os_string(),
+        );
+    }
+    vars
+}
+
+/// The agents a daemon runs by default: Claude Code, in `environment` (the user's login
+/// environment, scrubbed of the daemon's own variables), so a binary installed only on the
+/// shell's `PATH` such as `~/.local/bin/claude` is found.
+#[must_use]
+pub fn default_agents(reaper: Arc<ChildReaper>, environment: EnvVars) -> Vec<AgentSetup> {
+    let binary = environment
+        .get("PATH")
         .and_then(|path| {
-            std::env::split_paths(&path)
+            std::env::split_paths(path)
                 .map(|dir| dir.join("claude"))
                 .find(|candidate| candidate.is_file())
         })
@@ -126,7 +314,10 @@ pub fn default_agents(reaper: Arc<ChildReaper>) -> Vec<AgentSetup> {
     let spawner = Arc::new(crate::reaper::ReaperSpawner::new(reaper));
     vec![AgentSetup {
         driver: Arc::new(ClaudeDriver::new().with_spawner(spawner)),
-        env: HostEnv { binary, vars },
+        env: HostEnv {
+            binary,
+            vars: environment,
+        },
         policy: POLICY,
     }]
 }
@@ -142,12 +333,23 @@ pub async fn serve(
     socket: Option<std::path::PathBuf>,
     activation: Activation,
 ) -> Result<(), DaemonError> {
-    serve_with(options, socket, activation, Arc::new(default_agents), None).await
+    serve_with(
+        options,
+        socket,
+        activation,
+        Arc::new(default_agents),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Runs the daemon with the agents `agents` builds and the log directory `log_dir`:
 /// what [`serve`] does, for tests that inject a fake agent and must not touch the user's
 /// own directories.
+///
+/// `environment` is what agents run in; `None` reads it from the user's login shell (what
+/// [`serve`] does), and tests pass a fixed one instead.
 ///
 /// # Errors
 ///
@@ -158,6 +360,7 @@ pub async fn serve_with(
     activation: Activation,
     agents: AgentFactory,
     log_dir: Option<std::path::PathBuf>,
+    environment: Option<EnvVars>,
 ) -> Result<(), DaemonError> {
     let mut paths = Paths::resolve(socket, options.data_dir)?;
     if let Some(log_dir) = log_dir {
@@ -208,12 +411,16 @@ pub async fn serve_with(
         notify::stopping();
     });
 
+    let environment = match environment {
+        Some(environment) => environment,
+        None => agent_environment(capture_login_environment(Arc::clone(&reaper)).await),
+    };
     let chats_root = paths.data_dir.join("chats");
     prepare_chats_root(&chats_root)?;
     let sink = Arc::new(SourceSink::pending());
     let (engine, handle) = Engine::new(EngineParts {
         store,
-        agents: agents(Arc::clone(&reaper)),
+        agents: agents(Arc::clone(&reaper), environment),
         sink: sink.clone(),
         config: EngineConfig::new(identity.host_name.clone(), chats_root),
         hooks: Arc::new(NoHooks) as Arc<dyn SpecHooks>,
@@ -482,6 +689,7 @@ fn spawn_watchdog(shutdown: &Shutdown) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::process::Command;
     use std::time::Duration;
 
@@ -597,6 +805,261 @@ mod tests {
             .map(|name| name.to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["PATH", "ANTHROPIC_API_KEY"]);
+    }
+
+    #[test]
+    fn a_login_environment_is_read_as_nul_separated_entries() {
+        let bytes = b"PATH=/usr/bin:/bin\0HOME=/home/x\0WITH_EQUALS=a=b\0\0NO_EQUALS\0=empty\0";
+        let vars = parse_environment(bytes);
+        let names: Vec<String> = vars
+            .names()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["PATH", "HOME", "WITH_EQUALS"]);
+        assert_eq!(vars.get("WITH_EQUALS"), Some(OsStr::new("a=b")));
+        assert_eq!(vars.get("PATH"), Some(OsStr::new("/usr/bin:/bin")));
+    }
+
+    /// An executable shell script in `dir`.
+    fn shell_script(dir: &Path, body: &str) -> OsString {
+        let path = dir.join("shell");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        path.into_os_string()
+    }
+
+    /// A test capture with tag `TESTTAG` and these bounds.
+    fn capture(
+        shell: OsString,
+        variables: EnvVars,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> LoginCapture {
+        LoginCapture {
+            shell,
+            variables,
+            tag: "TESTTAG".to_owned(),
+            timeout,
+            max_bytes,
+        }
+    }
+
+    /// A script that prints a banner, then its environment between the markers.
+    const MARKED_ENVIRONMENT: &str = "printf 'welcome to the shell\\n\\nSIMMR-ENV-BEGIN-TESTTAG\\n'\nenv -0\nprintf 'SIMMR-ENV-END-TESTTAG'";
+
+    /// Waits until `pid` is gone, up to two seconds.
+    fn wait_gone(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "process {pid} still runs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_login_shell_runs_with_the_scrubbed_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_script(dir.path(), MARKED_ENVIRONMENT);
+        // The script itself finds `env` on this PATH.
+        let path = std::env::var_os("PATH").expect("a PATH");
+        let variables: EnvVars = [
+            (OsString::from("PATH"), path.clone()),
+            (OsString::from("RUST_LOG"), OsString::from("debug")),
+            (
+                OsString::from("NOTIFY_SOCKET"),
+                OsString::from("/run/notify"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let reaper = Arc::new(ChildReaper::new());
+        let vars = capture(shell, variables, LOGIN_ENV_TIMEOUT, LOGIN_ENV_MAX_BYTES)
+            .run(&reaper)
+            .await
+            .expect("the environment is captured");
+        assert_eq!(
+            vars.get("PATH"),
+            Some(path.as_os_str()),
+            "a banner before the marker does not corrupt the first variable"
+        );
+        assert!(
+            vars.get("RUST_LOG").is_none(),
+            "the shell got no daemon variables"
+        );
+        assert!(vars.get("NOTIFY_SOCKET").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_login_shell_is_a_login_shell_and_not_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_file = dir.path().join("args");
+        let shell = shell_script(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > {}\n{MARKED_ENVIRONMENT}",
+                args_file.display()
+            ),
+        );
+        let reaper = Arc::new(ChildReaper::new());
+        capture(
+            shell,
+            EnvVars::new(),
+            LOGIN_ENV_TIMEOUT,
+            LOGIN_ENV_MAX_BYTES,
+        )
+        .run(&reaper)
+        .await
+        .expect("the environment is captured");
+        let args = std::fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            &args[..2],
+            ["-l", "-c"],
+            "a login, non-interactive shell: {args:?}"
+        );
+        assert!(!args.contains(&"-i"), "{args:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stuck_login_shell_is_killed_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        // A job of its own, waited for: killing only the shell would leave it running.
+        let shell = shell_script(
+            dir.path(),
+            &format!("sleep 30 & echo $! > {}\nwait", pid_file.display()),
+        );
+        let reaper = Arc::new(ChildReaper::new());
+        let started = std::time::Instant::now();
+        let vars = capture(
+            shell,
+            EnvVars::new(),
+            Duration::from_millis(300),
+            LOGIN_ENV_MAX_BYTES,
+        )
+        .run(&reaper)
+        .await;
+        assert!(vars.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded by the deadline: {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_gone(pid);
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_keeps_running_without_output_does_not_hold_the_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its stdout closes at once, but the process runs on: the cleanup is bounded too.
+        let shell = shell_script(dir.path(), "exec 1>&-\nsleep 30");
+        let reaper = Arc::new(ChildReaper::new());
+        let started = std::time::Instant::now();
+        let vars = capture(
+            shell,
+            EnvVars::new(),
+            LOGIN_ENV_TIMEOUT,
+            LOGIN_ENV_MAX_BYTES,
+        )
+        .run(&reaper)
+        .await;
+        assert!(vars.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "reading and cleanup share the bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_job_does_not_defeat_the_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let shell = shell_script(
+            dir.path(),
+            &format!(
+                "sleep 30 & echo $! > {}\n{MARKED_ENVIRONMENT}",
+                pid_file.display()
+            ),
+        );
+        let reaper = Arc::new(ChildReaper::new());
+        let started = std::time::Instant::now();
+        let vars = capture(
+            shell,
+            EnvVars::new(),
+            LOGIN_ENV_TIMEOUT,
+            LOGIN_ENV_MAX_BYTES,
+        )
+        .run(&reaper)
+        .await;
+        assert!(
+            vars.is_some(),
+            "the end marker ends the read, not the pipe closing"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_gone(pid);
+    }
+
+    #[tokio::test]
+    async fn too_much_output_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_script(
+            dir.path(),
+            "printf 'SIMMR-ENV-BEGIN-TESTTAG\\n'\nyes x | head -c 4096\nprintf 'SIMMR-ENV-END-TESTTAG'",
+        );
+        let reaper = Arc::new(ChildReaper::new());
+        let vars = capture(shell, EnvVars::new(), LOGIN_ENV_TIMEOUT, 1024)
+            .run(&reaper)
+            .await;
+        assert!(vars.is_none(), "the output bound refuses it");
+    }
+
+    #[tokio::test]
+    async fn an_empty_login_output_falls_back_to_the_daemon_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_script(dir.path(), "true");
+        let reaper = Arc::new(ChildReaper::new());
+        let captured = capture(
+            shell,
+            EnvVars::new(),
+            LOGIN_ENV_TIMEOUT,
+            LOGIN_ENV_MAX_BYTES,
+        )
+        .run(&reaper)
+        .await;
+        assert!(captured.is_none());
+        let vars = agent_environment(captured);
+        assert!(vars.get("PATH").is_some(), "the daemon's own environment");
+    }
+
+    #[test]
+    fn the_agent_binary_comes_from_the_captured_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        std::fs::write(&binary, "").unwrap();
+        std::fs::set_permissions(&binary, Permissions::from_mode(0o755)).unwrap();
+        let vars: EnvVars = [("PATH", dir.path().as_os_str())].into_iter().collect();
+        let agents = default_agents(Arc::new(ChildReaper::new()), vars);
+        assert_eq!(agents[0].env.binary, binary);
+        let agents = default_agents(Arc::new(ChildReaper::new()), EnvVars::new());
+        assert_eq!(agents[0].env.binary, PathBuf::from("claude"));
     }
 
     #[test]

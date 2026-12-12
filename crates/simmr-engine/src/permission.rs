@@ -159,10 +159,10 @@ pub fn default_matcher(tool: &ToolKind, subject: &str) -> Option<RuleMatcher> {
 /// # Errors
 ///
 /// [`EngineError::AnswerMismatch`] for an answer of another kind, the wrong number of
-/// question answers, a choice out of range, several choices for a single-choice
-/// question, or an "always" matcher that does not cover the request it answers;
-/// [`EngineError::ModeRefused`] for a plan approved into an unsupported mode;
-/// [`EngineError::Unsupported`] for a password.
+/// question answers, a choice out of range or given twice, several choices for a
+/// single-choice question, or an "always" matcher that does not cover the request it
+/// answers; [`EngineError::ModeRefused`] for a plan approved into an unsupported mode;
+/// [`EngineError::Unsupported`] for a password, and for full access as a plan's next mode.
 pub fn check_answer(
     kind: &NeedsYouKind,
     answer: &RecordedAnswer,
@@ -194,6 +194,12 @@ pub fn check_answer(
                                 "a question takes one choice unless it is multi-select",
                             ));
                         }
+                        let mut unique = choices.clone();
+                        unique.sort_unstable();
+                        unique.dedup();
+                        if unique.len() != choices.len() {
+                            return Err(EngineError::AnswerMismatch("a choice given twice"));
+                        }
                         let count = question.options.len();
                         if choices
                             .iter()
@@ -213,6 +219,13 @@ pub fn check_answer(
         }
         (NeedsYouKind::Plan { .. }, RecordedAnswer::Plan(decision)) => {
             if decision.approve {
+                if decision.then_mode == PermissionMode::FullAccess {
+                    // Full access restarts the agent, and the agent refuses that inside
+                    // an answer to its plan request.
+                    return Err(EngineError::Unsupported(
+                        "full access as a plan's next mode; it needs a restart",
+                    ));
+                }
                 check_mode(decision.then_mode, caps)
             } else {
                 Ok(())
@@ -471,7 +484,16 @@ mod tests {
         assert!(check_answer(&question(true), &pick(vec![0, 1]), &caps).is_ok());
         assert!(check_answer(&question(true), &pick(vec![2]), &caps).is_err());
         assert!(check_answer(&question(true), &pick(vec![]), &caps).is_err());
+        assert!(
+            check_answer(&question(true), &pick(vec![0, 0]), &caps).is_err(),
+            "a choice given twice"
+        );
         assert!(check_answer(&question(false), &RecordedAnswer::Question(vec![]), &caps).is_err());
+        let blank = RecordedAnswer::Question(vec![QuestionAnswer::Text("  ".to_owned())]);
+        assert!(
+            check_answer(&question(false), &blank, &caps).is_err(),
+            "free text must not be empty"
+        );
 
         let password = RecordedAnswer::Password {
             scope: SecretScope::ThisCommand,
@@ -498,10 +520,17 @@ mod tests {
         };
         assert!(check_answer(&plan, &decide(true, PermissionMode::AskFirst), &caps).is_ok());
         assert!(matches!(
-            check_answer(&plan, &decide(true, PermissionMode::FullAccess), &caps),
+            check_answer(&plan, &decide(true, PermissionMode::AcceptEdits), &caps),
             Err(EngineError::ModeRefused { .. })
         ));
         assert!(check_answer(&plan, &decide(false, PermissionMode::FullAccess), &caps).is_ok());
+        assert!(
+            matches!(
+                check_answer(&plan, &decide(true, PermissionMode::FullAccess), &caps),
+                Err(EngineError::Unsupported(_))
+            ),
+            "approving into full access is refused: it needs a restart"
+        );
         assert!(check_mode(PermissionMode::AcceptEdits, &caps).is_err());
     }
 

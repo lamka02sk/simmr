@@ -48,7 +48,7 @@ use simmr_driver::{
     SpawnedChild, TurnInput, Unavailable, VersionSupport, WindowKind,
 };
 use simmr_proto::{
-    AgentKind, ContextUse, MessagePart, ModelId, ModelInfo, PermissionMode, Timestamp,
+    AgentKind, ContextUse, Effort, MessagePart, ModelId, ModelInfo, PermissionMode, Timestamp,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
@@ -202,9 +202,25 @@ async fn probe(env: &HostEnv, spawner: &dyn ProcessSpawner) -> DriverResult<Agen
         version: Some(version),
         support: POLICY.support(version),
         account: AccountKind::Unknown,
-        models: Vec::new(),
+        models: static_models(),
         caps: capabilities(),
     })
+}
+
+/// The models the CLI takes by alias, reported until a session's handshake lists the
+/// real ones: the chat box menu before the first session. The first entry is the one the
+/// menu preselects. The effort levels are the ones the CLI documents.
+fn static_models() -> Vec<ModelInfo> {
+    let efforts = vec![Effort::Low, Effort::Medium, Effort::High];
+    [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")]
+        .into_iter()
+        .map(|(id, name)| ModelInfo {
+            id: ModelId(id.to_owned()),
+            display_name: name.to_owned(),
+            efforts: efforts.clone(),
+            context_window: None,
+        })
+        .collect()
 }
 
 /// How long `claude --version` may take.
@@ -2188,6 +2204,31 @@ while read -r line; do :; done
         assert_eq!(probe.version, None);
         assert_eq!(probe.support, VersionSupport::TooOld);
         assert!(probe.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_probe_lists_the_documented_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = fake(dir.path(), "echo '2.1.346 (Claude Code)'\n");
+        let env = probe_env(&fake_binary(), dir.path(), Some(&scenario));
+        let probe = ClaudeDriver::new().probe(&env).await.unwrap();
+        let ids: Vec<&str> = probe
+            .models
+            .iter()
+            .map(|model| model.id.0.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["sonnet", "opus", "haiku"],
+            "the CLI's aliases, the menu's default first"
+        );
+        assert!(
+            probe
+                .models
+                .iter()
+                .all(|model| model.efforts.contains(&Effort::High)),
+            "each with its effort levels"
+        );
     }
 
     #[tokio::test]

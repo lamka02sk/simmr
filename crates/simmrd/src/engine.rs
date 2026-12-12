@@ -145,10 +145,10 @@ mod tests {
         let error = router.route(compact(), desktop).await.unwrap_err();
         assert_eq!(
             error.code,
-            ErrorCode::Unsupported,
-            "the unfinished engine refuses"
+            ErrorCode::NotFound,
+            "the engine answers, and the chat does not exist"
         );
-        assert!(error.message.contains("Compact"));
+        assert!(error.message.contains("no chat"));
 
         let phone = Caller::new(ClientRole::Phone);
         let error = router.route(compact(), phone).await.unwrap_err();

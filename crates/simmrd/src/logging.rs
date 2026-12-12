@@ -46,7 +46,10 @@ pub fn init(log_dir: &Path) -> Result<(), crate::error::DaemonError> {
     tracing_subscriber::registry()
         .with(file_layer)
         .with(stderr_layer)
-        .init();
+        // A second call, as a test that starts the daemon twice in one process makes,
+        // keeps the first subscriber instead of panicking.
+        .try_init()
+        .ok();
     Ok(())
 }
 

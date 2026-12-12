@@ -358,6 +358,8 @@ pub enum Plan {
     /// The fake replays its script, and the session's `interrupt` call panics in the
     /// session's actor.
     PanicsOnInterrupt(FakeScript),
+    /// As [`Plan::Run`], recording in the flag that the session was shut down.
+    RecordsShutdown(FakeScript, Arc<std::sync::atomic::AtomicBool>),
     /// The session's start panics in the session's actor.
     PanicsOnStart,
 }
@@ -369,6 +371,7 @@ enum Prepared {
         delay: Option<Duration>,
         close_after: Option<usize>,
         panic_on_interrupt: bool,
+        record_shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
     },
     Fail(DriverError, Option<Duration>),
     /// The start panics inside the session's actor.
@@ -385,6 +388,7 @@ pub struct SessionsDriver {
     probe: FakeDriver,
     probe_delay: Option<Duration>,
     probe_panics: bool,
+    probe_models: Vec<simmr_proto::ModelInfo>,
 }
 
 impl SessionsDriver {
@@ -414,12 +418,14 @@ impl SessionsDriver {
                     delay: None,
                     close_after: None,
                     panic_on_interrupt: false,
+                    record_shutdown: None,
                 },
                 Plan::Slow(script, delay) => Prepared::Fake {
                     fake: fake(script),
                     delay: Some(delay),
                     close_after: None,
                     panic_on_interrupt: false,
+                    record_shutdown: None,
                 },
                 Plan::Fails(error) => Prepared::Fail(error, None),
                 Plan::SlowFails(error, delay) => Prepared::Fail(error, Some(delay)),
@@ -428,12 +434,21 @@ impl SessionsDriver {
                     delay: None,
                     close_after: Some(events),
                     panic_on_interrupt: false,
+                    record_shutdown: None,
                 },
                 Plan::PanicsOnInterrupt(script) => Prepared::Fake {
                     fake: fake(script),
                     delay: None,
                     close_after: None,
                     panic_on_interrupt: true,
+                    record_shutdown: None,
+                },
+                Plan::RecordsShutdown(script, stopped) => Prepared::Fake {
+                    fake: fake(script),
+                    delay: None,
+                    close_after: None,
+                    panic_on_interrupt: false,
+                    record_shutdown: Some(stopped),
                 },
                 Plan::PanicsOnStart => Prepared::Panic,
             })
@@ -446,7 +461,14 @@ impl SessionsDriver {
             probe,
             probe_delay: None,
             probe_panics: false,
+            probe_models: Vec::new(),
         }
+    }
+
+    /// The same driver, whose probe reports `models`.
+    pub fn with_probe_models(mut self, models: Vec<simmr_proto::ModelInfo>) -> Self {
+        self.probe_models = models;
+        self
     }
 
     /// The same driver, whose probe takes `delay` before it answers.
@@ -464,6 +486,15 @@ impl SessionsDriver {
     /// The specs sessions were started with, in order.
     pub fn specs(&self) -> Vec<SessionSpec> {
         lock(&self.specs).clone()
+    }
+
+    /// What the started fakes still expect or failed, without panicking: empty once they
+    /// all finished as scripted.
+    pub fn problems(&self) -> Vec<String> {
+        lock(&self.started)
+            .iter()
+            .flat_map(FakeDriver::problems)
+            .collect()
     }
 
     /// Fails the test unless every started session went as scripted and every script was
@@ -496,7 +527,11 @@ impl Driver for SessionsDriver {
                 tokio::time::sleep(delay).await;
             }
             assert!(!self.probe_panics, "a scripted panic in the agent's probe");
-            self.probe.probe(env).await
+            let mut found = self.probe.probe(env).await?;
+            if !self.probe_models.is_empty() {
+                found.models = self.probe_models.clone();
+            }
+            Ok(found)
         })
     }
 
@@ -504,7 +539,7 @@ impl Driver for SessionsDriver {
         lock(&self.specs).push(spec.clone());
         let next = lock(&self.plans).pop_front();
         Box::pin(async move {
-            let (fake, delay, close_after, panic_on_interrupt) = match next {
+            let (fake, delay, close_after, panic_on_interrupt, record_shutdown) = match next {
                 None => {
                     return Err(DriverError::Script {
                         line: 0,
@@ -523,7 +558,14 @@ impl Driver for SessionsDriver {
                     delay,
                     close_after,
                     panic_on_interrupt,
-                }) => (fake, delay, close_after, panic_on_interrupt),
+                    record_shutdown,
+                }) => (
+                    fake,
+                    delay,
+                    close_after,
+                    panic_on_interrupt,
+                    record_shutdown,
+                ),
             };
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
@@ -535,6 +577,9 @@ impl Driver for SessionsDriver {
             }
             if panic_on_interrupt {
                 session.control = Box::new(PanicsOnInterrupt(session.control));
+            }
+            if let Some(stopped) = record_shutdown {
+                session.control = Box::new(RecordsShutdown(session.control, stopped));
             }
             Ok(session)
         })
@@ -593,6 +638,45 @@ impl SessionControl for PanicsOnInterrupt {
     }
 
     fn shutdown(self: Box<Self>, how: Shutdown) -> BoxFuture<'static, DriverResult<ExitInfo>> {
+        self.0.shutdown(how)
+    }
+}
+
+/// A session control that records that it was shut down; every other call goes to the
+/// fake.
+struct RecordsShutdown(Box<dyn SessionControl>, Arc<std::sync::atomic::AtomicBool>);
+
+impl SessionControl for RecordsShutdown {
+    fn send(&mut self, input: TurnInput) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.send(input)
+    }
+
+    fn respond(
+        &mut self,
+        req: AgentRequestId,
+        reply: AgentReply,
+    ) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.respond(req, reply)
+    }
+
+    fn interrupt(&mut self) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.interrupt()
+    }
+
+    fn configure(&mut self, change: SessionChange) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.configure(change)
+    }
+
+    fn compact(&mut self) -> BoxFuture<'_, DriverResult<()>> {
+        self.0.compact()
+    }
+
+    fn query(&mut self, query: SessionQuery) -> BoxFuture<'_, DriverResult<QueryReply>> {
+        self.0.query(query)
+    }
+
+    fn shutdown(self: Box<Self>, how: Shutdown) -> BoxFuture<'static, DriverResult<ExitInfo>> {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
         self.0.shutdown(how)
     }
 }
