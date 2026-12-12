@@ -45,7 +45,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    simmr_desktop::run(args.appearance, runtime.handle().clone(), client, socket);
+    simmr_desktop::run(
+        args.appearance,
+        runtime.handle().clone(),
+        client.clone(),
+        socket,
+    );
+    simmr_desktop::shutdown(runtime, client);
     Ok(())
 }
 

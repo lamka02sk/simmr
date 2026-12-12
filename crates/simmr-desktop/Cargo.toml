@@ -30,7 +30,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-simmrd = { path = "../simmrd" }
+simmrd.workspace = true
 simmr-store.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

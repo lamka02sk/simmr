@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let at = Timestamp::new(now_ms());
     let config = SessionConfig {
         agent: AgentKind::ClaudeCode,
-        model: ModelId("opus".to_owned()),
+        model: ModelId("model-one".to_owned()),
         effort: None,
         mode: PermissionMode::AskFirst,
     };
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 host: HostId::LOCAL,
                 config: SessionConfig {
                     agent: AgentKind::ClaudeCode,
-                    model: ModelId("opus".to_owned()),
+                    model: ModelId("model-one".to_owned()),
                     effort: None,
                     mode: PermissionMode::AskFirst,
                 },

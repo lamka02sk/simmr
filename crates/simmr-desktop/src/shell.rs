@@ -11,13 +11,14 @@ use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
     KeyBinding, Render, Role, Subscription, TestSupportExt as _, Window, div, px,
 };
-use simmr_proto::{ChatId, EndReason, ItemBody, TranscriptItem};
+use simmr_proto::{ChatId, EndReason};
 use simmr_ui::components::{Button, Chip, ChipTone, ListRow};
 use simmr_ui::theme::tokens;
 use simmr_ui::{Appearance, FONT_BODY, FONT_DISPLAY, FONT_MONO, palette, set_appearance};
 
+use crate::args::serve_command;
 use crate::bridge::{ConnectionState, DaemonModel};
-use crate::models::{ChatModel, TranscriptModel};
+use crate::models::{ChatModel, TranscriptModel, TranscriptRow};
 
 /// Opens the new-chat surface; bound to Ctrl N.
 #[derive(Clone, Copy, Debug, Default, PartialEq, gpui_kit::Action)]
@@ -117,10 +118,7 @@ fn new_chat(cx: &mut App) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .rounded(tokens::RADIUS.chat)
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.panel)
-                .text_size(px(13.))
+                .text_size(tokens::INTERFACE_TEXT.size)
                 .text_color(palette.muted)
                 .child("the chat box goes here"),
         )
@@ -150,13 +148,13 @@ fn transcript(context: &MainContext, cx: &mut App) -> AnyElement {
     if transcript.has_more_before() {
         rows = rows.child(quiet_line("older items exist", cx));
     }
-    if transcript.items().is_empty() {
+    if transcript.rows().is_empty() {
         rows = rows.child(quiet_line("no items yet", cx));
     }
     if let Some(reason) = transcript.ended() {
         rows = rows.child(quiet_line(ended_line(reason), cx));
     }
-    rows = rows.children(transcript.items().iter().map(|item| item_row(item, cx)));
+    rows = rows.children(transcript.rows().iter().map(|row| item_row(row, cx)));
     div()
         .id("transcript")
         .flex_1()
@@ -167,14 +165,13 @@ fn transcript(context: &MainContext, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-/// One transcript item as its kind and text.
-fn item_row(item: &TranscriptItem, cx: &App) -> AnyElement {
+/// One transcript row as its kind and text.
+fn item_row(row: &TranscriptRow, cx: &App) -> AnyElement {
     let palette = palette(cx);
-    let text = item_text(item);
     h_flex()
-        .id(("transcript-row", item.idx.get()))
+        .id(("transcript-row", row.item.idx.get()))
         .test_support()
-        .aria_label(text.clone())
+        .aria_label(row.text.clone())
         .items_start()
         .gap_2()
         .py_1()
@@ -185,7 +182,7 @@ fn item_row(item: &TranscriptItem, cx: &App) -> AnyElement {
                 .font_family(FONT_MONO)
                 .text_size(tokens::META.size)
                 .text_color(palette.muted)
-                .child(item_kind(item)),
+                .child(row.kind()),
         )
         .child(
             div()
@@ -193,46 +190,9 @@ fn item_row(item: &TranscriptItem, cx: &App) -> AnyElement {
                 .min_w_0()
                 .text_size(tokens::CHAT_TEXT.size)
                 .text_color(palette.ink)
-                .child(text),
+                .child(row.text.clone()),
         )
         .into_any_element()
-}
-
-/// The short name of an item's kind.
-fn item_kind(item: &TranscriptItem) -> &'static str {
-    match &item.body {
-        ItemBody::User { .. } => "you",
-        ItemBody::Assistant { .. } => "tofu",
-        ItemBody::Thinking { .. } => "thinking",
-        ItemBody::ToolCall(_) => "tool",
-        ItemBody::NeedsYou(_) => "needs you",
-        ItemBody::Marker(_) => "marker",
-        ItemBody::Error { .. } => "error",
-    }
-}
-
-/// The text an item shows in the placeholder.
-fn item_text(item: &TranscriptItem) -> String {
-    match &item.body {
-        ItemBody::User { message, .. } => message
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                simmr_proto::MessagePart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        ItemBody::Assistant { text } => text.clone(),
-        ItemBody::Thinking { text } => text.clone().unwrap_or_else(|| "…".to_owned()),
-        ItemBody::ToolCall(call) => match &call.subject {
-            Some(subject) => format!("{}: {subject}", call.title),
-            None => call.title.clone(),
-        },
-        ItemBody::NeedsYou(item) => format!("{} asks for your answer", item.asker),
-        ItemBody::Marker(_) => "·".to_owned(),
-        ItemBody::Error { message } => message.clone(),
-    }
 }
 
 /// A centered line for an empty main area.
@@ -243,7 +203,7 @@ fn empty_line(text: &'static str, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
+        .text_size(tokens::INTERFACE_TEXT.size)
         .text_color(palette.muted)
         .child(text)
         .into_any_element()
@@ -263,7 +223,6 @@ fn quiet_line(text: &'static str, cx: &App) -> AnyElement {
 /// The window's root view.
 pub struct Shell {
     daemon: Entity<DaemonModel>,
-    route: AppRoute,
     appearance: Appearance,
     main: Box<dyn MainSurface>,
     focus_handle: FocusHandle,
@@ -273,11 +232,14 @@ pub struct Shell {
 impl Shell {
     /// Binds the shell's shortcuts: Ctrl N for a new chat, Ctrl Up and Ctrl
     /// Down through the chat list.
+    ///
+    /// The chat-list keys carry `!Input`, so a text field added later keeps
+    /// its own Ctrl Up and Ctrl Down (word and paragraph movement).
     pub fn bind_keys(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewChat, None),
-            KeyBinding::new("ctrl-down", NextChat, None),
-            KeyBinding::new("ctrl-up", PreviousChat, None),
+            KeyBinding::new("ctrl-down", NextChat, Some("!Input")),
+            KeyBinding::new("ctrl-up", PreviousChat, Some("!Input")),
         ]);
     }
 
@@ -303,9 +265,11 @@ impl Shell {
             }
         }));
         set_appearance(appearance, Some(window), cx);
+        // The shortcuts are global to the shell, so it must hold focus from
+        // the first frame, before any click.
+        window.focus(&focus_handle, cx);
         Self {
             daemon,
-            route: AppRoute::NewChat,
             appearance,
             main: Box::new(Placeholder),
             focus_handle,
@@ -319,9 +283,15 @@ impl Shell {
         self
     }
 
-    /// The surface the main area shows.
-    pub fn route(&self) -> AppRoute {
-        self.route
+    /// The surface the main area shows, derived from the open chat.
+    ///
+    /// The selection lives in [`DaemonModel`] alone, so a chat opened by a
+    /// command and one opened by a click show the same route.
+    pub fn route(&self, cx: &App) -> AppRoute {
+        match self.daemon.read(cx).selected() {
+            Some(chat) => AppRoute::Chat(chat),
+            None => AppRoute::NewChat,
+        }
     }
 
     /// Which appearance the shell shows.
@@ -354,7 +324,6 @@ impl Shell {
                 .daemon
                 .update(cx, |daemon, cx| daemon.select_chat(chat, cx)),
         }
-        self.route = route;
         cx.notify();
     }
 
@@ -373,7 +342,7 @@ impl Shell {
         if ids.is_empty() {
             return;
         }
-        let current = match self.route {
+        let current = match self.route(cx) {
             AppRoute::Chat(chat) => ids.iter().position(|id| *id == chat),
             AppRoute::NewChat => None,
         };
@@ -399,7 +368,7 @@ impl Shell {
 
     /// The title of the main header.
     fn title(&self, cx: &App) -> gpui_kit::SharedString {
-        match self.route {
+        match self.route(cx) {
             AppRoute::NewChat => "New chat".into(),
             AppRoute::Chat(_) => self
                 .daemon
@@ -414,7 +383,7 @@ impl Shell {
     fn main_context(&self, cx: &App) -> MainContext {
         let daemon = self.daemon.read(cx);
         MainContext {
-            route: self.route,
+            route: self.route(cx),
             connection: daemon.connection(),
             chat: daemon.chat().cloned(),
             transcript: daemon.transcript().cloned(),
@@ -424,7 +393,7 @@ impl Shell {
     /// The sidebar column: wordmark, new chat, the recent chats and the limits slot.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = palette(cx);
-        let selected = match self.route {
+        let selected = match self.route(cx) {
             AppRoute::Chat(chat) => Some(chat),
             AppRoute::NewChat => None,
         };
@@ -461,24 +430,36 @@ impl Shell {
             .pb_2()
             .bg(palette.sidebar)
             .child(
-                h_flex().px_1().child(
-                    div()
-                        .font_family(FONT_DISPLAY)
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_size(tokens::WORDMARK.size)
-                        .line_height(tokens::WORDMARK.line_height)
-                        .child(
-                            h_flex()
-                                .child("simm")
-                                .child(div().text_color(palette.brand).child("r")),
-                        ),
-                ),
+                // The logo tile beside the wordmark is the app icon, whose
+                // artwork is not in the repository; the row keeps the board's
+                // 28px height so the column below lines up. GPUI has no
+                // letter-spacing at this pin, so the wordmark's tracking is
+                // not applied.
+                h_flex()
+                    .id("wordmark")
+                    .h(tokens::CONTROL.control)
+                    .items_center()
+                    .px_1()
+                    .child(
+                        div()
+                            .font_family(FONT_DISPLAY)
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_size(tokens::WORDMARK.size)
+                            .line_height(tokens::WORDMARK.line_height)
+                            .child(
+                                h_flex()
+                                    .child("simm")
+                                    .child(div().text_color(palette.brand).child("r")),
+                            ),
+                    ),
             )
             .child(
                 Button::new("new-chat")
                     .secondary()
+                    .height(tokens::CONTROL.search)
                     .label("New chat")
                     .icon_before(IconName::Plus)
+                    .accessibility_label("New chat (Ctrl N)")
                     .on_click(cx.listener(|shell, _, _, cx| {
                         shell.open_route(AppRoute::NewChat, cx);
                     })),
@@ -486,7 +467,10 @@ impl Shell {
             .child(
                 v_flex()
                     .id("chat-list")
-                    .gap_0p5()
+                    .role(Role::List)
+                    .test_support()
+                    .aria_label("Recent chats; Ctrl Up and Ctrl Down move through them")
+                    .gap(px(1.))
                     .children(rows)
                     .when(empty, |list| {
                         list.child(
@@ -501,25 +485,22 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(
+                // The slot the limits row will fill: the board's 8px gap over
+                // a 28px row.
                 div()
                     .id("limits-slot")
                     .flex_none()
-                    .h(tokens::CONTROL.control)
                     .border_t_1()
                     .border_color(palette.border)
-                    .pt_2(),
+                    .pt_2()
+                    .child(div().h(tokens::CONTROL.control)),
             )
             .into_any_element()
     }
 
     /// The main area's header: the route's title and the connection state.
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let connection = self.daemon.read(cx).connection();
-        let (label, tone) = match connection {
-            ConnectionState::Connected => ("connected", ChipTone::Running),
-            ConnectionState::Reconnecting => ("reconnecting", ChipTone::Neutral),
-            ConnectionState::Unavailable => ("offline", ChipTone::Muted),
-        };
+        let connected = self.daemon.read(cx).connection() == ConnectionState::Connected;
         h_flex()
             .id("main-header")
             .items_center()
@@ -532,29 +513,38 @@ impl Shell {
                     .min_w_0()
                     .font_family(FONT_DISPLAY)
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(16.))
-                    .line_height(px(20.))
+                    .text_size(tokens::TITLE.size)
+                    .line_height(tokens::TITLE.line_height)
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(self.title(cx)),
             )
-            .child(Chip::new("connection-state", label).tone(tone).dot())
+            // While the daemon is away the banner says it, so the chip only
+            // marks the good state and never repeats it.
+            .when(connected, |row| {
+                row.child(
+                    Chip::new("connection-state", "connected")
+                        .tone(ChipTone::Running)
+                        .dot(),
+                )
+            })
             .into_any_element()
     }
 
-    /// The calm strip shown while the daemon is away, and nothing while it is here.
-    fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let connection = self.daemon.read(cx).connection();
-        let line = connection.banner()?;
+    /// The failed command's line, until another command replaces it.
+    fn render_command_status(&self, cx: &App) -> Option<AnyElement> {
+        let daemon = self.daemon.read(cx);
+        let crate::bridge::CommandOutcome::Failed { error, .. } = daemon.command()? else {
+            return None;
+        };
         let palette = palette(cx);
-        let socket = (connection == ConnectionState::Unavailable)
-            .then(|| self.daemon.read(cx).socket().display().to_string());
+        let message = format!("could not start the chat: {error}");
         Some(
             h_flex()
-                .id("daemon-banner")
-                .role(Role::Status)
+                .id("command-status")
+                .role(Role::Alert)
                 .test_support()
-                .aria_label(line)
+                .aria_label(message.clone())
                 .w_full()
                 .items_center()
                 .gap_2()
@@ -563,23 +553,58 @@ impl Shell {
                 .bg(palette.quiet)
                 .border_b_1()
                 .border_color(palette.hairline)
-                .text_size(px(12.))
+                .text_size(tokens::META.size)
+                .child(div().text_color(palette.accent).child("command failed"))
+                .child(div().text_color(palette.muted).child(message))
+                .into_any_element(),
+        )
+    }
+
+    /// The calm strip shown while the daemon is away, and nothing while it is here.
+    fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let connection = self.daemon.read(cx).connection();
+        let line = connection.banner()?;
+        let palette = palette(cx);
+        let daemon = self.daemon.read(cx);
+        let command = serve_command(daemon.socket());
+        let socket = format!("socket {}", daemon.socket().display());
+        Some(
+            v_flex()
+                .id("daemon-banner")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(line)
+                .w_full()
+                .gap_1()
+                .px_4()
+                .py_2()
+                .bg(palette.quiet)
+                .border_b_1()
+                .border_color(palette.hairline)
+                .text_size(tokens::META.size)
                 .child(div().text_color(palette.ink).child(line))
-                .when_some(connection.hint(), |row, hint| {
-                    row.child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_color(palette.muted)
-                            .child(hint),
-                    )
-                })
-                .when_some(socket, |row, socket| {
-                    row.child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_color(palette.off)
-                            .child(socket),
-                    )
+                .when(connection == ConnectionState::Unavailable, |banner| {
+                    banner
+                        .child(
+                            div()
+                                .id("daemon-command")
+                                .role(Role::Label)
+                                .test_support()
+                                .aria_label(command.clone())
+                                .font_family(FONT_MONO)
+                                .text_color(palette.muted)
+                                .child(command),
+                        )
+                        .child(
+                            div()
+                                .id("daemon-socket")
+                                .role(Role::Label)
+                                .test_support()
+                                .aria_label(socket.clone())
+                                .font_family(FONT_MONO)
+                                .text_color(palette.muted)
+                                .child(socket),
+                        )
                 })
                 .into_any_element(),
         )
@@ -596,6 +621,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
         let banner = self.render_banner(cx);
+        let command = self.render_command_status(cx);
         let context = self.main_context(cx);
         let content = self.main.render(&context, window, cx);
         h_flex()
@@ -605,7 +631,7 @@ impl Render for Shell {
             .bg(palette.ground)
             .text_color(palette.ink)
             .font_family(FONT_BODY)
-            .text_size(px(13.))
+            .text_size(tokens::INTERFACE_TEXT.size)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_chat))
             .on_action(cx.listener(Self::on_next_chat))
@@ -618,6 +644,7 @@ impl Render for Shell {
                     .h_full()
                     .child(self.render_header(cx))
                     .children(banner)
+                    .children(command)
                     .child(content),
             )
     }
@@ -625,19 +652,22 @@ impl Render for Shell {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use gpui_kit::component::{ActiveTheme as _, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, TestAppContext};
     use simmr_client::SubscriptionEvent;
     use simmr_proto::{
-        ItemIdx, ItemState, JournalPos, SidebarView, Timestamp, Topic, TopicSnapshot,
-        TranscriptView, TurnIdx,
+        CommandId, ItemBody, ItemIdx, ItemState, JournalPos, Message, SidebarView, Timestamp,
+        Topic, TopicSnapshot, TranscriptItem, TranscriptView, TurnIdx,
     };
 
     use super::*;
-    use crate::bridge::TRANSCRIPT_TAIL;
+    use crate::bridge::CommandOutcome;
+    use crate::models::TRANSCRIPT_TAIL;
     use crate::models::TopicModel as _;
-    use crate::testing::{self, TestDaemon};
+    use crate::testing::{self, RecordingRouter, TestDaemon};
 
     /// Polls a task the executor has already run to completion.
     fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
@@ -706,31 +736,38 @@ mod tests {
             });
         });
         let (window, shell) = open(cx, Appearance::Light, daemon);
-        let focus = cx.update(|cx| shell.read(cx).focus_handle(cx));
 
+        // The shell focused itself on open, so the keys work before any click.
         cx.update_window(window, |_, window, cx| {
-            window.focus(&focus, cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("new-chat-greeting").label(),
                 Some("what do you need.")
             );
-            window.click(ElementId::from(*first.as_uuid()), cx);
         })
         .expect("the window renders");
-        cx.update(|cx| assert_eq!(shell.read(cx).route(), AppRoute::Chat(first)));
+        cx.update_window(window, |_, window, cx| window.press("ctrl-down", cx))
+            .expect("the window renders");
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::Chat(first)));
 
         cx.update_window(window, |_, window, cx| window.press("ctrl-down", cx))
             .expect("the window renders");
-        cx.update(|cx| assert_eq!(shell.read(cx).route(), AppRoute::Chat(second)));
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::Chat(second)));
 
         cx.update_window(window, |_, window, cx| window.press("ctrl-up", cx))
             .expect("the window renders");
-        cx.update(|cx| assert_eq!(shell.read(cx).route(), AppRoute::Chat(first)));
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::Chat(first)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::from(*second.as_uuid()), cx);
+        })
+        .expect("the window renders");
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::Chat(second)));
 
         cx.update_window(window, |_, window, cx| window.press("ctrl-n", cx))
             .expect("the window renders");
-        cx.update(|cx| assert_eq!(shell.read(cx).route(), AppRoute::NewChat));
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::NewChat));
     }
 
     #[gpui_kit::test]
@@ -745,6 +782,14 @@ mod tests {
                 window.find("daemon-banner").label(),
                 Some("daemon is not running")
             );
+            assert_eq!(
+                window.find("daemon-command").label(),
+                Some("simmrd --socket /tmp/simmr.sock serve")
+            );
+            assert_eq!(
+                window.find("daemon-socket").label(),
+                Some("socket /tmp/simmr.sock")
+            );
         })
         .expect("the window renders");
 
@@ -757,6 +802,7 @@ mod tests {
                 window.find("daemon-banner").label(),
                 Some("reconnecting to the daemon…")
             );
+            assert!(window.try_find("daemon-command").is_none());
         })
         .expect("the window renders");
 
@@ -766,6 +812,129 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("daemon-banner").is_none());
+        })
+        .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn the_banner_leaves_out_the_default_socket(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let daemon = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(runtime.handle().clone(), None, crate::default_socket(), cx)
+            })
+        });
+        let (window, _shell) = open(cx, Appearance::Light, daemon);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("daemon-command").label(), Some("simmrd serve"));
+        })
+        .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_are_announced(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let daemon = offline(cx, &runtime);
+        let (window, _shell) = open(cx, Appearance::Light, daemon);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("new-chat").label(), Some("New chat (Ctrl N)"));
+            assert_eq!(
+                window.find("chat-list").label(),
+                Some("Recent chats; Ctrl Up and Ctrl Down move through them")
+            );
+        })
+        .expect("the window renders");
+    }
+
+    #[gpui_kit::test]
+    fn a_chat_started_by_a_command_becomes_the_route(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon = TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router);
+        let created = testing::created_chat();
+        daemon
+            .source
+            .set_view(
+                Topic::Chat(created),
+                TopicSnapshot::Chat(testing::chat_view(created, None)),
+            )
+            .unwrap();
+        let client = daemon.connect(&runtime);
+        let daemon_model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+        let (_window, shell) = open(cx, Appearance::Light, daemon_model.clone());
+
+        cx.update(|cx| assert_eq!(shell.read(cx).route(cx), AppRoute::NewChat));
+        daemon_model.update(cx, |daemon, cx| {
+            daemon.start_chat(
+                CommandId::generate(),
+                testing::config(),
+                Message::text("hello"),
+                cx,
+            );
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| shell.read(cx).route(cx) == AppRoute::Chat(created))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_command_shows_in_the_window(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        router.refuse_start(true);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon = TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router);
+        let client = daemon.connect(&runtime);
+        let daemon_model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+        let (window, _shell) = open(cx, Appearance::Light, daemon_model.clone());
+
+        daemon_model.update(cx, |daemon, cx| {
+            daemon.start_chat(
+                CommandId::generate(),
+                testing::config(),
+                Message::text("hello"),
+                cx,
+            );
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    daemon_model.read(cx).command(),
+                    Some(CommandOutcome::Failed { .. })
+                )
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let status = window.find("command-status");
+            let label = status.label();
+            assert!(
+                label.is_some_and(|label| label.contains("no agent is running")),
+                "{label:?}"
+            );
         })
         .expect("the window renders");
     }

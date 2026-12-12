@@ -18,6 +18,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::ThemeMode;
 use gpui_kit::prelude::*;
@@ -33,8 +34,10 @@ pub mod shell;
 pub(crate) mod testing;
 
 pub use args::{Args, ArgsError, Invocation, USAGE, default_socket};
-pub use bridge::{ConnectionState, DaemonHandle, DaemonModel, TRANSCRIPT_TAIL};
-pub use models::{ChatModel, SidebarModel, TopicModel, TranscriptModel};
+pub use bridge::{CommandOutcome, ConnectionState, DaemonHandle, DaemonModel, UI_EVENTS};
+pub use models::{
+    ChatModel, SidebarModel, TRANSCRIPT_TAIL, TopicModel, TranscriptModel, TranscriptRow,
+};
 pub use shell::{AppRoute, MainContext, MainSurface, Placeholder, Shell};
 
 /// The window's title.
@@ -45,6 +48,12 @@ const WINDOW_SIZE: (f32, f32) = (1200., 800.);
 
 /// The smallest the window may be made, in pixels.
 const WINDOW_MIN_SIZE: (f32, f32) = (720., 480.);
+
+/// How long the client gets to close cleanly when the window exits.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the runtime gets to wind down after that.
+const RUNTIME_GRACE: Duration = Duration::from_secs(1);
 
 /// The tokio runtime the daemon client runs on: two worker threads, named.
 ///
@@ -57,6 +66,21 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .thread_name("simmr-client")
         .enable_all()
         .build()
+}
+
+/// Closes the daemon connection if this is its last handle, then stops the runtime.
+///
+/// Closing before the runtime stops lets the client say goodbye to the daemon;
+/// the timeouts keep a wedged task from hanging the process on exit.
+pub fn shutdown(runtime: tokio::runtime::Runtime, client: Option<Arc<Client>>) {
+    if let Some(client) = client.and_then(|client| Arc::try_unwrap(client).ok()) {
+        let closed =
+            runtime.block_on(async { tokio::time::timeout(CLOSE_TIMEOUT, client.close()).await });
+        if closed.is_err() {
+            tracing::warn!("the daemon client did not close in time");
+        }
+    }
+    runtime.shutdown_timeout(RUNTIME_GRACE);
 }
 
 /// Opens the window against the daemon at `socket`.
@@ -105,4 +129,44 @@ pub fn run(
             opening.detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runtime with a task that never finishes.
+    fn stuck_runtime() -> tokio::runtime::Runtime {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime starts");
+        runtime.spawn(async { std::future::pending::<()>().await });
+        runtime
+    }
+
+    #[test]
+    fn shutdown_gives_a_stuck_task_its_grace_then_stops() {
+        let started = std::time::Instant::now();
+        shutdown(stuck_runtime(), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "shutdown returned after its grace period"
+        );
+    }
+
+    #[test]
+    fn shutdown_closes_the_last_client() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime starts");
+        let daemon = crate::testing::TestDaemon::start(&runtime);
+        let client = daemon.connect(&runtime);
+        // Nothing observable survives the runtime; the test is that the close
+        // path runs and returns.
+        let started = std::time::Instant::now();
+        shutdown(runtime, Some(client));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

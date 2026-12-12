@@ -103,6 +103,24 @@ pub fn default_socket() -> PathBuf {
     )
 }
 
+/// The command that starts the daemon for `socket`, as the window's banner
+/// shows it.
+///
+/// The default socket is left out, so the usual line is just `simmrd serve`.
+pub fn serve_command(socket: &std::path::Path) -> String {
+    serve_command_for(socket, &default_socket())
+}
+
+/// [`serve_command`] over explicit paths, so it is testable without the
+/// environment.
+fn serve_command_for(socket: &std::path::Path, default: &std::path::Path) -> String {
+    if socket == default {
+        "simmrd serve".to_owned()
+    } else {
+        format!("simmrd --socket {} serve", socket.display())
+    }
+}
+
 /// That rule over explicit values, so it is testable without the environment.
 fn socket_from(home: Option<PathBuf>, runtime: Option<PathBuf>, state: Option<PathBuf>) -> PathBuf {
     let home = home.unwrap_or_default();
@@ -161,6 +179,20 @@ mod tests {
         assert_eq!(
             parse(&["--appearance", "sepia"]),
             Err(ArgsError::Appearance("sepia".into()))
+        );
+    }
+
+    #[test]
+    fn the_banner_names_the_socket_only_when_it_is_not_the_default() {
+        let default = PathBuf::from("/run/user/1/simmr/simmrd.sock");
+        assert_eq!(
+            serve_command_for(&default, &default),
+            "simmrd serve",
+            "the default socket needs no argument"
+        );
+        assert_eq!(
+            serve_command_for(&PathBuf::from("/tmp/x.sock"), &default),
+            "simmrd --socket /tmp/x.sock serve"
         );
     }
 

@@ -2,37 +2,42 @@
 //!
 //! The [`Client`](simmr_client::Client) runs on a tokio runtime handed in from
 //! outside. Each subscription gets a tokio task that reads it and forwards its
-//! events into a channel, and a GPUI task that awaits the channel and applies
-//! each batch to an entity. GPUI code never awaits socket I/O, and the client
-//! never touches GPUI state: the channel is the only thing they share.
+//! events into a bounded channel, and a GPUI task that awaits the channel and
+//! applies each batch to an entity. GPUI code never awaits socket I/O, and the
+//! client never touches GPUI state: the channel is the only thing they share.
 //!
 //! Commands go the other way through the same pattern: [`DaemonHandle`]
 //! dispatches a request on the runtime and returns a receiver that a GPUI task
-//! awaits.
+//! awaits, and [`DaemonModel`] keeps the typed outcome so the chat box can show
+//! it and retry with the same command id.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, Subscription, Task};
+use gpui_kit::{App, Context, Entity, Subscription, Task, WeakEntity};
 use simmr_client::{
-    Client, ConnectionState as ClientConnection, RequestError, Subscription as TopicSubscription,
+    Client, ClientConfig, ConnectionState as ClientConnection, ReconnectPolicy, RequestError,
     SubscriptionEvent,
 };
 use simmr_proto::{
-    AnyId, ChatId, CommandId, HostId, Message, Reply, Request, SessionConfig, SessionRef,
-    StartChat, Topic,
+    AnyId, ChatId, ClientRole, CommandId, EndReason, HostId, Message, Reply, Request,
+    SessionConfig, SessionRef, StartChat, Topic,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
 
 use crate::models::{ChatModel, SidebarModel, TopicModel, TranscriptModel};
 
-/// How many of the newest transcript items a chat subscribes to.
+/// How many topic events may wait for the UI before the reader waits.
 ///
-/// The view scrolls this window; older items are read with a request by the
-/// transcript view that will replace the placeholder.
-pub const TRANSCRIPT_TAIL: u32 = 200;
+/// The same as the client's subscription buffer: a stalled UI then lets the
+/// subscription lag, and the client resubscribes with a fresh snapshot,
+/// instead of the channel growing without bound.
+pub const UI_EVENTS: usize = 64;
+
+/// The longest wait between attempts to reach the daemon.
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 
 /// What the window shows about its link to the daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,19 +71,46 @@ impl ConnectionState {
             Self::Unavailable => Some("daemon is not running"),
         }
     }
+}
 
-    /// The quiet line under the banner's main line.
-    pub fn hint(self) -> Option<&'static str> {
+/// What became of a command sent to the daemon.
+///
+/// Kept on the [`DaemonModel`] after the reply arrives, so the chat box can
+/// show a failure and send the same request again with the same id.
+#[derive(Debug)]
+pub enum CommandOutcome {
+    /// Sent; the daemon has not answered yet.
+    Pending(CommandId),
+    /// The daemon answered.
+    Accepted {
+        /// The command's id.
+        command: CommandId,
+        /// What it replied.
+        reply: Reply,
+    },
+    /// It failed. Sending the same request again with the same id is safe.
+    Failed {
+        /// The command's id.
+        command: CommandId,
+        /// Why it failed.
+        error: RequestError,
+    },
+}
+
+impl CommandOutcome {
+    /// The id of the command this is about.
+    pub fn command(&self) -> CommandId {
         match self {
-            Self::Unavailable => Some("start it with simmrd serve"),
-            _ => None,
+            Self::Pending(command)
+            | Self::Accepted { command, .. }
+            | Self::Failed { command, .. } => *command,
         }
     }
 }
 
 /// The two tasks of one subscription: the tokio reader and the GPUI applier.
 struct TopicTask {
-    reader: JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
     /// Kept only to be cancelled on drop.
     _applier: Task<()>,
 }
@@ -92,15 +124,77 @@ impl Drop for TopicTask {
     }
 }
 
-/// Reads a subscription on the tokio runtime and forwards its events to the UI.
-async fn read_subscription(
-    mut subscription: TopicSubscription,
-    events: mpsc::UnboundedSender<SubscriptionEvent>,
-) {
-    while let Some(event) = subscription.next().await {
-        if events.send(event).is_err() {
-            tracing::debug!("the topic model is gone; ending the subscription");
+/// Whether an ended subscription is opened again.
+///
+/// A topic the daemon closed (or ended because it lagged) is worth another
+/// try; a missing or forbidden one is not until the route changes.
+fn should_resubscribe(reason: EndReason) -> bool {
+    matches!(reason, EndReason::Closed | EndReason::Lagging)
+}
+
+/// The wait before attempt `attempt` (from 1): 100 ms doubling up to 2 s.
+fn retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(5);
+    Duration::from_millis(100 * (1 << shift)).min(RETRY_MAX_DELAY)
+}
+
+/// Reads a topic on the tokio runtime and forwards its events to the UI.
+///
+/// The send waits when the UI is behind, so a stalled window makes the
+/// subscription lag rather than the channel grow. A subscription the daemon
+/// closes is opened again after a backoff.
+async fn read_topic(client: Arc<Client>, topic: Topic, events: mpsc::Sender<SubscriptionEvent>) {
+    let mut attempt = 0;
+    loop {
+        let mut subscription = client.subscribe(topic.clone());
+        let mut retry = false;
+        while let Some(event) = subscription.next().await {
+            retry = matches!(&event, SubscriptionEvent::Ended { reason } if should_resubscribe(*reason));
+            if events.send(event).await.is_err() {
+                tracing::debug!("the topic model is gone; ending the subscription");
+                return;
+            }
+            if retry {
+                break;
+            }
+        }
+        if !retry {
             return;
+        }
+        attempt += 1;
+        let delay = retry_delay(attempt);
+        tracing::debug!(
+            ?topic,
+            ?delay,
+            "the daemon closed the subscription; subscribing again"
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Connects to the daemon, retrying with a backoff until it answers.
+///
+/// The app may start before the daemon, so the first attempt is not the last.
+/// The connected client is sent once; the task then ends.
+async fn connect_with_retry(socket: PathBuf, clients: mpsc::UnboundedSender<Arc<Client>>) {
+    let mut policy = ReconnectPolicy::default();
+    policy.jitter = 0;
+    policy.max = RETRY_MAX_DELAY;
+    let mut attempt = 0;
+    loop {
+        match Client::connect(&socket, ClientConfig::new(ClientRole::Desktop)).await {
+            Ok(client) => {
+                if clients.send(Arc::new(client)).is_err() {
+                    tracing::debug!("the window is gone; dropping the connection");
+                }
+                return;
+            }
+            Err(error) => {
+                attempt += 1;
+                let delay = policy.delay(attempt, 0);
+                tracing::debug!(%error, ?delay, "the daemon is not there yet; retrying");
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 }
@@ -111,8 +205,8 @@ async fn read_subscription(
 /// deltas costs one notification and one render instead of one per delta.
 fn spawn_applier<M: TopicModel>(
     cx: &mut App,
-    mut events: mpsc::UnboundedReceiver<SubscriptionEvent>,
-    model: gpui_kit::WeakEntity<M>,
+    mut events: mpsc::Receiver<SubscriptionEvent>,
+    model: WeakEntity<M>,
 ) -> Task<()> {
     cx.spawn(async move |cx| {
         let mut batch = Vec::new();
@@ -170,8 +264,9 @@ impl DaemonHandle {
 
 /// Owns the daemon connection and one entity per live subscription topic.
 ///
-/// The sidebar, the open chat and its transcript are entities this model keeps.
-/// Dropping the model drops its tasks, which unsubscribes from the daemon.
+/// The sidebar, the open chat and its transcript are entities this model keeps,
+/// and its `selected` chat is the one place the open route lives. Dropping the
+/// model drops its tasks, which unsubscribes from the daemon.
 pub struct DaemonModel {
     socket: PathBuf,
     client: Option<Arc<Client>>,
@@ -183,10 +278,12 @@ pub struct DaemonModel {
     transcript_session: Option<SessionRef>,
     selected: Option<ChatId>,
     commands: Option<DaemonHandle>,
+    command: Option<CommandOutcome>,
     sidebar_task: Option<TopicTask>,
     chat_task: Option<TopicTask>,
     transcript_task: Option<TopicTask>,
     connection_task: Option<TopicTask>,
+    connect_task: Option<TopicTask>,
     /// Kept so a change in a topic entity re-notifies the daemon model, which
     /// is the only entity the shell observes.
     _sidebar_observer: Subscription,
@@ -196,6 +293,9 @@ pub struct DaemonModel {
 
 impl DaemonModel {
     /// A model for the daemon at `socket`, connected when `client` is.
+    ///
+    /// Without a client it keeps trying to connect in the background, so a
+    /// daemon started after the app is still found.
     pub fn new(
         runtime: tokio::runtime::Handle,
         client: Option<Arc<Client>>,
@@ -211,7 +311,7 @@ impl DaemonModel {
         let sidebar_observer = cx.observe(&sidebar, |_, _, cx| cx.notify());
         let mut model = Self {
             socket,
-            client,
+            client: None,
             runtime,
             connection,
             sidebar,
@@ -220,18 +320,19 @@ impl DaemonModel {
             transcript_session: None,
             selected: None,
             commands: None,
+            command: None,
             sidebar_task: None,
             chat_task: None,
             transcript_task: None,
             connection_task: None,
+            connect_task: None,
             _sidebar_observer: sidebar_observer,
             chat_observer: None,
             transcript_observer: None,
         };
-        if let Some(client) = &model.client {
-            model.commands = Some(DaemonHandle::new(Arc::clone(client), model.runtime.clone()));
-            model.subscribe_sidebar(cx);
-            model.watch_connection(cx);
+        match client {
+            Some(client) => model.connected(client, cx),
+            None => model.connect(cx),
         }
         model
     }
@@ -261,7 +362,7 @@ impl DaemonModel {
         self.transcript.as_ref()
     }
 
-    /// The chat the window has open.
+    /// The chat the window has open, which is what the route shows.
     pub fn selected(&self) -> Option<ChatId> {
         self.selected
     }
@@ -269,6 +370,11 @@ impl DaemonModel {
     /// The commands sent to the daemon, once connected.
     pub fn commands(&self) -> Option<&DaemonHandle> {
         self.commands.as_ref()
+    }
+
+    /// The last command's outcome, for a view that shows or retries it.
+    pub fn command(&self) -> Option<&CommandOutcome> {
+        self.command.as_ref()
     }
 
     /// Opens `chat`: subscribes to its topic and drops the previous one.
@@ -285,11 +391,8 @@ impl DaemonModel {
             daemon.sync_transcript(chat, cx);
             cx.notify();
         }));
-        if let Some(client) = &self.client {
-            let task = self.subscribe(client, Topic::Chat(chat), entity.clone(), cx);
-            self.chat_task = Some(task);
-        }
         self.chat = Some(entity);
+        self.subscribe_chat(cx);
         cx.notify();
     }
 
@@ -305,35 +408,36 @@ impl DaemonModel {
 
     /// Starts a chat with its first message and opens it when the daemon answers.
     ///
-    /// This is the command half of the bridge: the request runs on the tokio
-    /// runtime and its reply arrives through a channel in a GPUI task.
-    pub fn start_chat(&mut self, config: SessionConfig, message: Message, cx: &mut Context<Self>) {
+    /// `command` is the caller's idempotency key: a retry after a failure sends
+    /// the same request with the same id. The outcome is kept in
+    /// [`DaemonModel::command`].
+    pub fn start_chat(
+        &mut self,
+        command: CommandId,
+        config: SessionConfig,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
         let Some(commands) = self.commands.clone() else {
             return;
         };
         let request = Request::StartChat(StartChat {
-            command: CommandId::generate(),
+            command,
             host: HostId::LOCAL,
             config,
             message,
         });
         let reply = commands.dispatch(request);
+        self.command = Some(CommandOutcome::Pending(command));
+        cx.notify();
         cx.spawn(async move |daemon, cx| {
             let Ok(result) = reply.await else {
                 return;
             };
-            match result {
-                Ok(Reply::Created {
-                    id: AnyId::Chat(chat),
-                    ..
-                }) => {
-                    if let Err(error) = daemon.update(cx, |daemon, cx| daemon.select_chat(chat, cx))
-                    {
-                        tracing::debug!(%error, "the window closed before the chat opened");
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "starting a chat failed"),
+            if let Err(error) = daemon.update(cx, |daemon, cx| {
+                daemon.finish_command(command, result, cx);
+            }) {
+                tracing::debug!(%error, "the window closed before the reply arrived");
             }
         })
         .detach();
@@ -348,10 +452,36 @@ impl DaemonModel {
         cx.notify();
     }
 
+    /// Records a command's reply and opens the chat it created.
+    fn finish_command(
+        &mut self,
+        command: CommandId,
+        result: Result<Reply, RequestError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(reply) => {
+                if let Reply::Created {
+                    id: AnyId::Chat(chat),
+                    ..
+                } = &reply
+                {
+                    self.select_chat(*chat, cx);
+                }
+                self.command = Some(CommandOutcome::Accepted { command, reply });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a command failed");
+                self.command = Some(CommandOutcome::Failed { command, error });
+            }
+        }
+        cx.notify();
+    }
+
     /// Drops the chat, its transcript and their tasks.
     ///
-    /// The tasks go first: the appliers hold their entities, so clearing them
-    /// is what lets the entities drop.
+    /// The tasks go first: the appliers hold only weak handles, but the tasks
+    /// are what keep the subscriptions open, so clearing them unsubscribes.
     fn drop_chat(&mut self) {
         self.chat_observer = None;
         self.transcript_observer = None;
@@ -360,6 +490,19 @@ impl DaemonModel {
         self.chat = None;
         self.transcript = None;
         self.transcript_session = None;
+    }
+
+    /// Starts the open chat's subscription, if there is a client.
+    fn subscribe_chat(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some(chat), Some(entity)) = (&self.client, self.selected, &self.chat)
+        else {
+            return;
+        };
+        if self.chat_task.is_some() {
+            return;
+        }
+        let task = self.subscribe(client, Topic::Chat(chat), entity.clone(), cx);
+        self.chat_task = Some(task);
     }
 
     /// Follows the session named by `chat`, replacing the transcript topic when it changes.
@@ -380,7 +523,7 @@ impl DaemonModel {
                     client,
                     Topic::Transcript {
                         session,
-                        tail: TRANSCRIPT_TAIL,
+                        tail: crate::models::TRANSCRIPT_TAIL,
                     },
                     entity.clone(),
                     cx,
@@ -395,14 +538,15 @@ impl DaemonModel {
     /// Subscribes to `topic` and feeds its events into `model`.
     fn subscribe<M: TopicModel>(
         &self,
-        client: &Client,
+        client: &Arc<Client>,
         topic: Topic,
         model: Entity<M>,
         cx: &mut Context<Self>,
     ) -> TopicTask {
-        let subscription = client.subscribe(topic);
-        let (events, receiver) = mpsc::unbounded_channel();
-        let reader = self.runtime.spawn(read_subscription(subscription, events));
+        let (events, receiver) = mpsc::channel(UI_EVENTS);
+        let reader = self
+            .runtime
+            .spawn(read_topic(Arc::clone(client), topic, events));
         let applier = spawn_applier(cx, receiver, model.downgrade());
         TopicTask {
             reader,
@@ -440,10 +584,22 @@ impl DaemonModel {
         let applier = cx.spawn(async move |daemon, cx| {
             while let Some(state) = receiver.recv().await {
                 let connection = ConnectionState::from_client(&state);
+                let gave_up = connection == ConnectionState::Unavailable;
                 if daemon
                     .update(cx, |daemon, cx| daemon.set_connection(connection, cx))
                     .is_err()
                 {
+                    return;
+                }
+                if gave_up {
+                    // The client stopped: look for the daemon again from
+                    // scratch, in case it comes back.
+                    if daemon
+                        .update(cx, |daemon, cx| daemon.reconnect(cx))
+                        .is_err()
+                    {
+                        return;
+                    }
                     return;
                 }
             }
@@ -453,23 +609,67 @@ impl DaemonModel {
             _applier: applier,
         });
     }
+
+    /// Forgets a dead client and starts looking for the daemon again.
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.client = None;
+        self.commands = None;
+        self.connect_task = None;
+        self.connect(cx);
+    }
+
+    /// Starts the connect task, which retries until the daemon answers.
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let (clients, mut receiver) = mpsc::unbounded_channel();
+        let reader = self
+            .runtime
+            .spawn(connect_with_retry(self.socket.clone(), clients));
+        let applier = cx.spawn(async move |daemon, cx| {
+            if let Some(client) = receiver.recv().await
+                && let Err(error) = daemon.update(cx, |daemon, cx| daemon.connected(client, cx))
+            {
+                tracing::debug!(%error, "the window closed before the daemon connected");
+            }
+        });
+        self.connect_task = Some(TopicTask {
+            reader,
+            _applier: applier,
+        });
+    }
+
+    /// Installs a connected client and starts its subscriptions.
+    fn connected(&mut self, client: Arc<Client>, cx: &mut Context<Self>) {
+        if self.client.is_some() {
+            return;
+        }
+        self.commands = Some(DaemonHandle::new(Arc::clone(&client), self.runtime.clone()));
+        self.client = Some(client);
+        self.set_connection(ConnectionState::Connected, cx);
+        self.subscribe_sidebar(cx);
+        self.watch_connection(cx);
+        if self.chat.is_some() {
+            // The old topics died with the old connection; start them again.
+            self.transcript_task = None;
+            self.transcript = None;
+            self.transcript_session = None;
+            self.subscribe_chat(cx);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use gpui_kit::TestAppContext;
     use simmr_client::DisconnectReason;
     use simmr_proto::{
-        ErrorCode, JournalPos, ProtoError, SidebarDelta, SidebarView, TopicDelta, TopicSnapshot,
-        TranscriptView,
+        ChatDelta, JournalPos, SidebarDelta, SidebarView, TopicDelta, TopicSnapshot, TranscriptView,
     };
 
     use super::*;
-    use crate::testing::{self, TestDaemon};
+    use crate::testing::{self, RecordingRouter, TestDaemon};
 
     /// One sidebar delta as the client would deliver it.
     fn sidebar_event(seq: u64, delta: SidebarDelta) -> SubscriptionEvent {
@@ -480,28 +680,29 @@ mod tests {
         }
     }
 
-    /// The fixed chat a recording router creates.
-    fn created_chat() -> ChatId {
-        ChatId::from_uuid(uuid::Uuid::from_u128(42))
-    }
-
-    /// A router that records every request and creates [`created_chat`].
-    #[derive(Default)]
-    struct RecordingRouter {
-        requests: Mutex<Vec<Request>>,
-    }
-
-    impl simmrd::server::RequestRouter for RecordingRouter {
-        fn route(&self, request: &Request) -> Result<Reply, ProtoError> {
-            self.requests.lock().unwrap().push(request.clone());
-            match request {
-                Request::StartChat(_) => Ok(Reply::Created {
-                    id: AnyId::Chat(created_chat()),
-                    pos: JournalPos::new(1),
+    /// Serves `chat`'s view and the transcript of the session it names.
+    fn serve_chat(daemon: &TestDaemon, chat: ChatId, session: SessionRef) {
+        daemon
+            .source
+            .set_view(
+                Topic::Chat(chat),
+                TopicSnapshot::Chat(testing::chat_view(chat, Some(session))),
+            )
+            .unwrap();
+        daemon
+            .source
+            .set_view(
+                Topic::Transcript {
+                    session,
+                    tail: crate::models::TRANSCRIPT_TAIL,
+                },
+                TopicSnapshot::Transcript(TranscriptView {
+                    session,
+                    items: Vec::new(),
+                    more_before: false,
                 }),
-                _ => Err(ProtoError::new(ErrorCode::Unsupported, "not served")),
-            }
-        }
+            )
+            .unwrap();
     }
 
     #[gpui_kit::test]
@@ -538,34 +739,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn selecting_a_chat_swaps_its_subscriptions(cx: &mut TestAppContext) {
+    fn topics_are_unsubscribed_when_they_are_dropped(cx: &mut TestAppContext) {
         let runtime = testing::runtime();
         let daemon = TestDaemon::start(&runtime);
         let (first, second) = (ChatId::generate(), ChatId::generate());
         let (first_session, second_session) = (testing::session(), testing::session());
-        for (chat, session) in [(first, first_session), (second, second_session)] {
-            daemon
-                .source
-                .set_view(
-                    Topic::Chat(chat),
-                    TopicSnapshot::Chat(testing::chat_view(chat, Some(session))),
-                )
-                .unwrap();
-            daemon
-                .source
-                .set_view(
-                    Topic::Transcript {
-                        session,
-                        tail: TRANSCRIPT_TAIL,
-                    },
-                    TopicSnapshot::Transcript(TranscriptView {
-                        session,
-                        items: Vec::new(),
-                        more_before: false,
-                    }),
-                )
-                .unwrap();
-        }
+        serve_chat(&daemon, first, first_session);
+        serve_chat(&daemon, second, second_session);
         let client = daemon.connect(&runtime);
         let model = cx.update(|cx| {
             cx.new(|cx| {
@@ -578,53 +758,33 @@ mod tests {
             })
         });
 
-        let chat = model
-            .update(cx, |model, cx| {
-                model.select_chat(first, cx);
-                model.chat().cloned()
-            })
-            .expect("the chat model");
-        testing::settle(&runtime, cx, |cx| {
-            cx.update(|cx| {
-                chat.read(cx).is_loaded()
-                    && model
-                        .read(cx)
-                        .transcript()
-                        .is_some_and(|transcript| transcript.read(cx).is_loaded())
-            })
-        });
-        let old_chat = chat.downgrade();
-        drop(chat);
-        let old_transcript = cx.update(|cx| {
-            model
-                .read(cx)
-                .transcript()
-                .expect("the transcript model")
-                .downgrade()
-        });
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 1); // the sidebar
+        model.update(cx, |model, cx| model.select_chat(first, cx));
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 3); // chat and transcript
 
+        // The previous chat's two topics are gone, not added to.
         model.update(cx, |model, cx| model.select_chat(second, cx));
-        cx.run_until_parked();
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 3);
 
-        assert!(
-            old_chat.upgrade().is_none(),
-            "the previous chat entity was dropped"
-        );
-        assert!(
-            old_transcript.upgrade().is_none(),
-            "the previous transcript entity was dropped"
-        );
-        testing::settle(&runtime, cx, |cx| {
-            cx.update(|cx| {
-                model
-                    .read(cx)
-                    .chat()
-                    .is_some_and(|chat| chat.read(cx).is_loaded())
-                    && model.read(cx).transcript().is_some_and(|transcript| {
-                        transcript.read(cx).session() == Some(second_session)
-                    })
-            })
-        });
+        // A session that goes away drops the transcript topic.
+        daemon
+            .source
+            .publish(
+                Topic::Chat(second),
+                TopicDelta::Chat(ChatDelta::SessionChanged(None)),
+            )
+            .unwrap();
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 2);
+
+        // Deselecting closes the chat too.
+        model.update(cx, |model, cx| model.deselect(cx));
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 1);
+
+        // Dropping the model closes everything.
+        model.update(cx, |model, cx| model.select_chat(first, cx));
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 3);
+        drop(model);
+        testing::expect_subscriptions(&runtime, cx, &daemon.source, 0);
     }
 
     #[test]
@@ -632,9 +792,8 @@ mod tests {
         let runtime = testing::runtime();
         let daemon = TestDaemon::start(&runtime);
         let client = daemon.connect(&runtime);
-        let subscription = client.subscribe(Topic::Sidebar);
-        let (events, receiver) = mpsc::unbounded_channel();
-        let reader = runtime.spawn(read_subscription(subscription, events));
+        let (events, receiver) = mpsc::channel(UI_EVENTS);
+        let reader = runtime.spawn(read_topic(Arc::clone(&client), Topic::Sidebar, events));
         drop(receiver);
 
         for _ in 0..200 {
@@ -652,6 +811,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_stalled_window_lags_instead_of_growing(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let daemon = TestDaemon::start(&runtime);
+        let client = daemon.connect(&runtime);
+        let model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).sidebar().read(cx).is_loaded())
+        });
+
+        // More rows than the client's buffer, while only tokio runs: the GPUI
+        // applier cannot consume, so a bounded channel must make the
+        // subscription lag and resubscribe.
+        for _ in 0..300 {
+            daemon
+                .source
+                .publish(
+                    Topic::Sidebar,
+                    TopicDelta::Sidebar(SidebarDelta::ChatUpserted(testing::chat_row(
+                        ChatId::generate(),
+                        "row",
+                        1,
+                    ))),
+                )
+                .expect("the delta is published");
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+
+        // Now the window catches up. With a bounded channel it drains the old
+        // backlog and then applies the fresh snapshot, which resets the list to
+        // the daemon's view (empty). An unbounded channel would keep all 300.
+        for _ in 0..20 {
+            testing::pump(&runtime, cx);
+        }
+        cx.update(|cx| {
+            assert!(
+                model.read(cx).sidebar().read(cx).chats().is_empty(),
+                "the model resynced instead of buffering every delta"
+            )
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_delta_burst_notifies_once(cx: &mut TestAppContext) {
         let model = cx.update(|cx| cx.new(|_| SidebarModel::default()));
         let notifications = Rc::new(std::cell::Cell::new(0));
@@ -661,15 +871,15 @@ mod tests {
                 .detach();
         });
 
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(UI_EVENTS);
         cx.update(|cx| spawn_applier(cx, receiver, model.downgrade()).detach());
         for (seq, title) in [(1, "one"), (2, "two"), (3, "three")] {
             events
-                .send(sidebar_event(
+                .try_send(sidebar_event(
                     seq,
                     SidebarDelta::ChatUpserted(testing::chat_row(ChatId::generate(), title, 0)),
                 ))
-                .unwrap();
+                .expect("the channel has room");
         }
         cx.run_until_parked();
 
@@ -679,6 +889,35 @@ mod tests {
             "one notification for the whole burst"
         );
         cx.update(|cx| assert_eq!(model.read(cx).chats().len(), 3));
+    }
+
+    #[gpui_kit::test]
+    fn the_applier_stops_when_its_entity_is_gone(cx: &mut TestAppContext) {
+        let model = cx.update(|cx| cx.new(|_| SidebarModel::default()));
+        let (events, receiver) = mpsc::channel(UI_EVENTS);
+        let applier = cx.update(|cx| spawn_applier(cx, receiver, model.downgrade()));
+        drop(model);
+
+        events
+            .try_send(sidebar_event(
+                1,
+                SidebarDelta::ChatRemoved(ChatId::generate()),
+            ))
+            .expect("the channel has room");
+        cx.run_until_parked();
+
+        assert!(is_finished(applier), "the applier returned");
+    }
+
+    /// Polls a task once to see whether it has completed.
+    fn is_finished<T: 'static>(task: Task<T>) -> bool {
+        use std::future::Future as _;
+        let mut task = std::pin::pin!(task);
+        matches!(
+            task.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop())),
+            std::task::Poll::Ready(_)
+        )
     }
 
     #[gpui_kit::test]
@@ -743,10 +982,44 @@ mod tests {
             ConnectionState::Unavailable.banner(),
             Some("daemon is not running")
         );
-        assert_eq!(
-            ConnectionState::Unavailable.hint(),
-            Some("start it with simmrd serve")
-        );
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_chat_ends_with_not_found(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let daemon = TestDaemon::start(&runtime);
+        let client = daemon.connect(&runtime);
+        let model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+
+        model.update(cx, |model, cx| model.select_chat(ChatId::generate(), cx));
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                model
+                    .read(cx)
+                    .chat()
+                    .is_some_and(|chat| chat.read(cx).ended() == Some(EndReason::NotFound))
+            })
+        });
+    }
+
+    #[test]
+    fn only_a_closed_subscription_is_opened_again() {
+        assert!(should_resubscribe(EndReason::Closed));
+        assert!(should_resubscribe(EndReason::Lagging));
+        assert!(!should_resubscribe(EndReason::Forbidden));
+        assert!(!should_resubscribe(EndReason::NotFound));
+        assert_eq!(retry_delay(1), Duration::from_millis(100));
+        assert_eq!(retry_delay(5), Duration::from_millis(1600));
+        assert_eq!(retry_delay(50), RETRY_MAX_DELAY);
     }
 
     #[gpui_kit::test]
@@ -773,15 +1046,51 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_daemon_started_later_is_picked_up(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let socket = dir.path().join("simmrd.sock");
+        let model = cx.update(|cx| {
+            cx.new(|cx| DaemonModel::new(runtime.handle().clone(), None, socket.clone(), cx))
+        });
+        cx.update(|cx| assert_eq!(model.read(cx).connection(), ConnectionState::Unavailable));
+
+        let daemon = TestDaemon::start_at(&runtime, socket);
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).connection() == ConnectionState::Connected)
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).sidebar().read(cx).is_loaded())
+        });
+        daemon
+            .source
+            .publish(
+                Topic::Sidebar,
+                TopicDelta::Sidebar(SidebarDelta::ChatUpserted(testing::chat_row(
+                    ChatId::generate(),
+                    "late",
+                    1,
+                ))),
+            )
+            .expect("the delta is published");
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).sidebar().read(cx).chats().len() == 1)
+        });
+    }
+
+    #[gpui_kit::test]
     fn starting_a_chat_runs_the_command_and_opens_the_new_chat(cx: &mut TestAppContext) {
         let runtime = testing::runtime();
         let router = Arc::new(RecordingRouter::default());
-        let daemon = TestDaemon::start_with(&runtime, router.clone());
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon =
+            TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router.clone());
+        let created = testing::created_chat();
         daemon
             .source
             .set_view(
-                Topic::Chat(created_chat()),
-                TopicSnapshot::Chat(testing::chat_view(created_chat(), None)),
+                Topic::Chat(created),
+                TopicSnapshot::Chat(testing::chat_view(created, None)),
             )
             .unwrap();
         let client = daemon.connect(&runtime);
@@ -796,16 +1105,77 @@ mod tests {
             })
         });
 
+        let command = CommandId::generate();
         model.update(cx, |model, cx| {
-            model.start_chat(testing::config(), Message::text("hello"), cx);
+            model.start_chat(command, testing::config(), Message::text("hello"), cx);
         });
         testing::settle(&runtime, cx, |cx| {
-            cx.update(|cx| model.read(cx).selected() == Some(created_chat()))
+            cx.update(|cx| model.read(cx).selected() == Some(created))
         });
-        let requests = router.requests.lock().unwrap();
-        assert!(
-            matches!(requests.first(), Some(Request::StartChat(_))),
-            "{requests:?}"
-        );
+        cx.update(|cx| {
+            let outcome = model.read(cx).command().expect("an outcome");
+            assert_eq!(outcome.command(), command);
+            assert!(matches!(outcome, CommandOutcome::Accepted { .. }));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_command_is_kept_for_a_retry(cx: &mut TestAppContext) {
+        let runtime = testing::runtime();
+        let router = Arc::new(RecordingRouter::default());
+        router.refuse_start(true);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let daemon =
+            TestDaemon::start_with(&runtime, dir.path().join("simmrd.sock"), router.clone());
+        let created = testing::created_chat();
+        daemon
+            .source
+            .set_view(
+                Topic::Chat(created),
+                TopicSnapshot::Chat(testing::chat_view(created, None)),
+            )
+            .unwrap();
+        let client = daemon.connect(&runtime);
+        let model = cx.update(|cx| {
+            cx.new(|cx| {
+                DaemonModel::new(
+                    runtime.handle().clone(),
+                    Some(client),
+                    daemon.socket().to_path_buf(),
+                    cx,
+                )
+            })
+        });
+
+        let command = CommandId::generate();
+        model.update(cx, |model, cx| {
+            model.start_chat(command, testing::config(), Message::text("hello"), cx);
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| {
+                matches!(
+                    model.read(cx).command(),
+                    Some(CommandOutcome::Failed { .. })
+                )
+            })
+        });
+
+        // A retry sends the same id again, so the daemon applies it once.
+        router.refuse_start(false);
+        model.update(cx, |model, cx| {
+            model.start_chat(command, testing::config(), Message::text("hello"), cx);
+        });
+        testing::settle(&runtime, cx, |cx| {
+            cx.update(|cx| model.read(cx).selected() == Some(created))
+        });
+        let ids: Vec<_> = router
+            .requests()
+            .iter()
+            .filter_map(|request| match request {
+                Request::StartChat(start) => Some(start.command),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [command, command], "the retry reuses the command id");
     }
 }

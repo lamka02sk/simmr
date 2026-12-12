@@ -4,11 +4,18 @@
 //! everything a model held; a delta changes it. The bridge in [`crate::bridge`]
 //! feeds these models from the daemon and the shell renders them.
 
+use gpui_kit::SharedString;
 use simmr_client::SubscriptionEvent;
 use simmr_proto::{
     ChatDelta, ChatId, ChatRow, ChatView, EndReason, ItemBody, ItemIdx, SessionRef, SidebarDelta,
     SidebarView, TopicDelta, TopicSnapshot, TranscriptDelta, TranscriptItem, TranscriptView,
 };
+
+/// How many of the newest transcript items a chat keeps.
+///
+/// Appending past it drops the oldest and marks the transcript as having more
+/// before. The real chat view reads older pages with a request.
+pub const TRANSCRIPT_TAIL: u32 = 200;
 
 /// A topic view kept by the window: it replaces its state from a snapshot and
 /// applies every delta to it.
@@ -47,6 +54,7 @@ impl SidebarModel {
 
     fn snapshot(&mut self, view: SidebarView) {
         self.loaded = true;
+        self.ended = None;
         self.chats = view.chats;
         self.chats
             .sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
@@ -144,7 +152,11 @@ impl ChatModel {
             ChatDelta::ConfigChanged(config) => view.config = config,
             ChatDelta::StatsChanged(stats) => view.stats = stats,
             ChatDelta::NeedsYouOpened(item) => {
-                view.needs_you.push(item);
+                // The daemon may repeat an item; upsert by its id, not by index.
+                match view.needs_you.iter_mut().find(|open| open.id == item.id) {
+                    Some(existing) => *existing = item,
+                    None => view.needs_you.push(item),
+                }
                 view.needs_you.sort_by_key(|open| open.raised_at);
             }
             ChatDelta::NeedsYouClosed(item) => {
@@ -162,6 +174,7 @@ impl TopicModel for ChatModel {
                 ..
             } => {
                 self.chat = Some(view.header.id);
+                self.ended = None;
                 self.view = Some(view);
             }
             SubscriptionEvent::Delta {
@@ -174,19 +187,81 @@ impl TopicModel for ChatModel {
     }
 }
 
+/// One item of the transcript and the plain text the placeholder shows.
+///
+/// The text is derived once per change, not once per frame: the view clones the
+/// [`SharedString`], which only bumps its refcount, however long the text is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscriptRow {
+    /// The item as the daemon sent it.
+    pub item: TranscriptItem,
+    /// Its display text.
+    pub text: SharedString,
+}
+
+impl TranscriptRow {
+    /// A row for `item`, with its text derived.
+    fn new(item: TranscriptItem) -> Self {
+        let text = item_text(&item).into();
+        Self { item, text }
+    }
+
+    /// The short name of the item's kind.
+    pub fn kind(&self) -> &'static str {
+        match &self.item.body {
+            ItemBody::User { .. } => "you",
+            ItemBody::Assistant { .. } => "tofu",
+            ItemBody::Thinking { .. } => "thinking",
+            ItemBody::ToolCall(_) => "tool",
+            ItemBody::NeedsYou(_) => "needs you",
+            ItemBody::Marker(_) => "marker",
+            ItemBody::Error { .. } => "error",
+        }
+    }
+
+    /// Derives the text again after its item changed.
+    fn refresh(&mut self) {
+        self.text = item_text(&self.item).into();
+    }
+}
+
+/// The text an item shows in the placeholder.
+fn item_text(item: &TranscriptItem) -> String {
+    match &item.body {
+        ItemBody::User { message, .. } => message
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                simmr_proto::MessagePart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        ItemBody::Assistant { text } => text.clone(),
+        ItemBody::Thinking { text } => text.clone().unwrap_or_else(|| "…".to_owned()),
+        ItemBody::ToolCall(call) => match &call.subject {
+            Some(subject) => format!("{}: {subject}", call.title),
+            None => call.title.clone(),
+        },
+        ItemBody::NeedsYou(item) => format!("{} asks for your answer", item.asker),
+        ItemBody::Marker(_) => "·".to_owned(),
+        ItemBody::Error { message } => message.clone(),
+    }
+}
+
 /// The items of the selected session, oldest first.
 #[derive(Debug, Default)]
 pub struct TranscriptModel {
     session: Option<SessionRef>,
-    items: Vec<TranscriptItem>,
+    rows: Vec<TranscriptRow>,
     more_before: bool,
     ended: Option<EndReason>,
 }
 
 impl TranscriptModel {
-    /// The items held, ordered by their stable index.
-    pub fn items(&self) -> &[TranscriptItem] {
-        &self.items
+    /// The rows held, ordered by their stable index.
+    pub fn rows(&self) -> &[TranscriptRow] {
+        &self.rows
     }
 
     /// The session the items belong to.
@@ -199,7 +274,7 @@ impl TranscriptModel {
         self.session.is_some()
     }
 
-    /// Whether the daemon holds older items than the ones subscribed to.
+    /// Whether the daemon holds older items than the ones held here.
     pub fn has_more_before(&self) -> bool {
         self.more_before
     }
@@ -211,23 +286,34 @@ impl TranscriptModel {
 
     fn snapshot(&mut self, view: TranscriptView) {
         self.session = Some(view.session);
-        self.items = view.items;
+        self.ended = None;
+        self.rows = view.items.into_iter().map(TranscriptRow::new).collect();
         self.more_before = view.more_before;
     }
 
     fn delta(&mut self, delta: TranscriptDelta) {
         match delta {
             TranscriptDelta::ItemAppended(item) => {
-                match self.items.binary_search_by_key(&item.idx, |row| row.idx) {
-                    Ok(ix) => self.items[ix] = item,
-                    Err(ix) => self.items.insert(ix, item),
+                // An item older than the tail is not shown: it would arrive
+                // without the items before it, the same policy as updates.
+                if self.rows.first().is_some_and(|row| item.idx < row.item.idx) {
+                    return;
                 }
+                match self
+                    .rows
+                    .binary_search_by_key(&item.idx, |row| row.item.idx)
+                {
+                    Ok(ix) => self.rows[ix] = TranscriptRow::new(item),
+                    Err(ix) => self.rows.insert(ix, TranscriptRow::new(item)),
+                }
+                self.trim();
             }
             TranscriptDelta::ItemUpdated(item) => {
-                // An item older than the subscribed tail is not held; adding it
-                // here would show it without the items before it.
-                if let Ok(ix) = self.items.binary_search_by_key(&item.idx, |row| row.idx) {
-                    self.items[ix] = item;
+                if let Ok(ix) = self
+                    .rows
+                    .binary_search_by_key(&item.idx, |row| row.item.idx)
+                {
+                    self.rows[ix] = TranscriptRow::new(item);
                 }
             }
             TranscriptDelta::TextDelta { item, text } => self.append_text(item, &text),
@@ -239,18 +325,29 @@ impl TranscriptModel {
         }
     }
 
+    /// Drops the oldest rows past [`TRANSCRIPT_TAIL`].
+    fn trim(&mut self) {
+        let excess = self.rows.len().saturating_sub(TRANSCRIPT_TAIL as usize);
+        if excess > 0 {
+            self.rows.drain(..excess);
+            self.more_before = true;
+        }
+    }
+
     /// Appends streamed text to the item at `idx`, if that item is held.
     fn append_text(&mut self, idx: ItemIdx, text: &str) {
-        let Ok(ix) = self.items.binary_search_by_key(&idx, |row| row.idx) else {
+        let Ok(ix) = self.rows.binary_search_by_key(&idx, |row| row.item.idx) else {
             return;
         };
-        match &mut self.items[ix].body {
+        let row = &mut self.rows[ix];
+        match &mut row.item.body {
             ItemBody::Assistant { text: body } => body.push_str(text),
             ItemBody::Thinking { text: body } => {
                 body.get_or_insert_with(String::new).push_str(text);
             }
-            _ => {}
+            _ => return,
         }
+        row.refresh();
     }
 }
 
@@ -312,14 +409,6 @@ mod tests {
         }
     }
 
-    fn text(item: &TranscriptItem) -> &str {
-        match &item.body {
-            ItemBody::Assistant { text } => text,
-            ItemBody::Thinking { text } => text.as_deref().unwrap_or_default(),
-            other => panic!("no text in {other:?}"),
-        }
-    }
-
     #[test]
     fn a_sidebar_snapshot_then_deltas_keep_the_list_ordered() {
         let mut model = SidebarModel::default();
@@ -350,6 +439,14 @@ mod tests {
             reason: EndReason::NotFound,
         });
         assert_eq!(model.ended(), Some(EndReason::NotFound));
+
+        // A fresh snapshot replaces the list instead of extending it, and
+        // clears the ended state.
+        model.apply(snapshot(TopicSnapshot::Sidebar(SidebarView {
+            chats: vec![b.clone()],
+        })));
+        assert_eq!(model.chats(), [b]);
+        assert_eq!(model.ended(), None);
     }
 
     #[test]
@@ -409,7 +506,20 @@ mod tests {
             5,
             TopicDelta::Chat(ChatDelta::NeedsYouClosed(earlier)),
         ));
-        assert_eq!(model.view().unwrap().needs_you, [later]);
+        assert_eq!(
+            model.view().unwrap().needs_you.as_slice(),
+            std::slice::from_ref(&later)
+        );
+
+        // The same item opened again is upserted by id, not appended twice.
+        let mut repeated = later;
+        repeated.asker = "implementer".to_owned();
+        model.apply(delta(
+            6,
+            TopicDelta::Chat(ChatDelta::NeedsYouOpened(repeated)),
+        ));
+        assert_eq!(model.view().unwrap().needs_you.len(), 1);
+        assert_eq!(model.view().unwrap().needs_you[0].asker, "implementer");
 
         // A fresh snapshot replaces everything, including the open items.
         model.apply(snapshot(TopicSnapshot::Chat(chat_view(chat, None))));
@@ -443,7 +553,7 @@ mod tests {
         ]));
         assert!(model.is_loaded());
         assert!(model.has_more_before());
-        assert_eq!(model.items().len(), 2, "a tail snapshot keeps its indices");
+        assert_eq!(model.rows().len(), 2, "a tail snapshot keeps its indices");
 
         model.apply(delta(
             1,
@@ -454,9 +564,9 @@ mod tests {
         ));
         assert_eq!(
             model
-                .items()
+                .rows()
                 .iter()
-                .map(|row| row.idx.get())
+                .map(|row| row.item.idx.get())
                 .collect::<Vec<_>>(),
             [2, 3, 4]
         );
@@ -468,7 +578,7 @@ mod tests {
                 text: " two".to_owned(),
             }),
         ));
-        assert_eq!(text(&model.items()[1]), "one two");
+        assert_eq!(model.rows()[1].text.as_ref(), "one two");
 
         model.apply(delta(
             3,
@@ -478,7 +588,7 @@ mod tests {
                 estimated_tokens: Some(3),
             }),
         ));
-        assert_eq!(text(&model.items()[0]), "hmm more");
+        assert_eq!(model.rows()[0].text.as_ref(), "hmm more");
 
         model.apply(delta(
             4,
@@ -489,7 +599,7 @@ mod tests {
                 },
             ))),
         ));
-        assert_eq!(text(&model.items()[1]), "replaced");
+        assert_eq!(model.rows()[1].text.as_ref(), "replaced");
 
         // Items outside the subscribed tail are ignored, not inserted.
         model.apply(delta(
@@ -508,8 +618,21 @@ mod tests {
                 },
             ))),
         ));
-        assert_eq!(model.items().len(), 3);
-        assert_eq!(model.items()[0].idx.get(), 2);
+        model.apply(delta(
+            7,
+            TopicDelta::Transcript(TranscriptDelta::ItemAppended(item(
+                1,
+                ItemBody::Assistant {
+                    text: "older".to_owned(),
+                },
+            ))),
+        ));
+        assert_eq!(model.rows().len(), 3);
+        assert_eq!(
+            model.rows()[0].item.idx.get(),
+            2,
+            "an item before the tail is ignored"
+        );
 
         // A fresh snapshot resets the list.
         model.apply(view(vec![item(
@@ -518,8 +641,48 @@ mod tests {
                 message: "boom".to_owned(),
             },
         )]));
-        assert_eq!(model.items().len(), 1);
-        assert_eq!(model.items()[0].idx.get(), 9);
+        assert_eq!(model.rows().len(), 1);
+        assert_eq!(model.rows()[0].item.idx.get(), 9);
+    }
+
+    #[test]
+    fn a_transcript_drops_the_oldest_items_past_the_tail() {
+        let session_ref = session();
+        let items = (0..TRANSCRIPT_TAIL)
+            .map(|idx| {
+                item(
+                    idx,
+                    ItemBody::Assistant {
+                        text: format!("row {idx}"),
+                    },
+                )
+            })
+            .collect();
+        let mut model = TranscriptModel::default();
+        model.apply(snapshot(TopicSnapshot::Transcript(TranscriptView {
+            session: session_ref,
+            items,
+            more_before: false,
+        })));
+        assert_eq!(model.rows().len(), TRANSCRIPT_TAIL as usize);
+        assert!(!model.has_more_before());
+
+        model.apply(delta(
+            1,
+            TopicDelta::Transcript(TranscriptDelta::ItemAppended(item(
+                TRANSCRIPT_TAIL,
+                ItemBody::Assistant {
+                    text: "new".to_owned(),
+                },
+            ))),
+        ));
+        assert_eq!(model.rows().len(), TRANSCRIPT_TAIL as usize);
+        assert_eq!(
+            model.rows()[0].item.idx.get(),
+            1,
+            "the oldest row was dropped"
+        );
+        assert!(model.has_more_before());
     }
 
     #[test]

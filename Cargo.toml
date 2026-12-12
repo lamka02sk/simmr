@@ -29,6 +29,7 @@ simmr-driver = { path = "crates/simmr-driver" }
 simmr-proto = { path = "crates/simmr-proto" }
 simmr-store = { path = "crates/simmr-store" }
 simmr-ui = { path = "crates/simmr-ui" }
+simmrd = { path = "crates/simmrd" }
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"

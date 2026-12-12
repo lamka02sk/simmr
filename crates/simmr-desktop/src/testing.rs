@@ -6,20 +6,25 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::TestAppContext;
 use simmr_client::{Client, ClientConfig};
 use simmr_proto::{
-    AgentKind, BuildId, ChatActivity, ChatHeader, ChatId, ChatRow, ChatSession, ChatStats,
-    ChatView, ClientRole, DaemonId, HostId, ModelId, PermissionMode, SessionConfig, SessionId,
-    SessionRef, SessionState, Sha256Digest, SidebarView, Timestamp, Topic, TopicSnapshot, Usage,
+    AgentKind, AnyId, BuildId, ChatActivity, ChatHeader, ChatId, ChatRow, ChatSession, ChatStats,
+    ChatView, ClientRole, DaemonId, ErrorCode, HostId, JournalPos, ModelId, PermissionMode,
+    ProtoError, Reply, Request, SessionConfig, SessionId, SessionRef, SessionState, Sha256Digest,
+    SidebarView, Timestamp, Topic, TopicDelta, TopicSnapshot, Usage,
 };
 use simmrd::server::{HeadlessRouter, Identity, Limits, RequestRouter, Server};
 use simmrd::shutdown::Shutdown;
-use simmrd::source::MemorySource;
+use simmrd::source::{
+    CHANGE_BUFFER, Delta, MemorySource, Snapshot, SourceError, SourceEvent, TopicSource,
+};
 use tokio::net::UnixListener;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 /// A current-thread runtime, so tokio wakes come from the test thread.
@@ -32,27 +37,143 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .expect("the test runtime starts")
 }
 
+/// A topic source that reports how many subscriptions are open.
+///
+/// It owns the broadcast channel it hands to subscribers and forwards the
+/// inner source's changes into it, so `receiver_count` is exactly the number
+/// of subscriptions the daemon holds.
+pub struct CountingSource {
+    inner: Arc<MemorySource>,
+    events: broadcast::Sender<SourceEvent>,
+}
+
+impl CountingSource {
+    /// Wraps a fresh memory source; the forwarder runs on `runtime`.
+    pub fn new(runtime: &tokio::runtime::Runtime) -> Arc<Self> {
+        let inner = Arc::new(MemorySource::new());
+        let (events, _) = broadcast::channel(CHANGE_BUFFER);
+        let forwarder = Arc::clone(&inner);
+        let sender = events.clone();
+        runtime.spawn(async move {
+            let mut changes = forwarder.subscribe();
+            while let Ok(event) = changes.recv().await {
+                let _ = sender.send(event);
+            }
+        });
+        Arc::new(Self { inner, events })
+    }
+
+    /// Sets the view a snapshot of `topic` returns.
+    pub fn set_view(&self, topic: Topic, view: TopicSnapshot) -> Result<(), SourceError> {
+        self.inner.set_view(topic, view)
+    }
+
+    /// Publishes a live delta.
+    pub fn publish(&self, topic: Topic, delta: TopicDelta) -> Result<JournalPos, SourceError> {
+        self.inner.publish(topic, delta)
+    }
+
+    /// How many subscriptions are open right now.
+    pub fn live_subscriptions(&self) -> usize {
+        self.events.receiver_count()
+    }
+}
+
+impl TopicSource for CountingSource {
+    fn snapshot(
+        &self,
+        topic: &Topic,
+        resume: Option<simmr_proto::Resume>,
+    ) -> Result<Snapshot, SourceError> {
+        self.inner.snapshot(topic, resume)
+    }
+
+    fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Arc<[Delta]>, SourceError> {
+        self.inner.deltas(topic, event)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<SourceEvent> {
+        self.events.subscribe()
+    }
+}
+
+/// The fixed chat a [`RecordingRouter`] creates.
+pub fn created_chat() -> ChatId {
+    ChatId::from_uuid(uuid::Uuid::from_u128(42))
+}
+
+/// A router that records every request and can refuse to start chats.
+#[derive(Default)]
+pub struct RecordingRouter {
+    requests: Mutex<Vec<Request>>,
+    refuse_start: AtomicBool,
+}
+
+impl RecordingRouter {
+    /// The requests the daemon routed, in order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().expect("the request log").clone()
+    }
+
+    /// Makes `StartChat` fail while `refuse` is set.
+    pub fn refuse_start(&self, refuse: bool) {
+        self.refuse_start.store(refuse, Ordering::SeqCst);
+    }
+}
+
+impl RequestRouter for RecordingRouter {
+    fn route(&self, request: &Request) -> Result<Reply, ProtoError> {
+        self.requests
+            .lock()
+            .expect("the request log")
+            .push(request.clone());
+        match request {
+            Request::StartChat(_) if self.refuse_start.load(Ordering::SeqCst) => Err(
+                ProtoError::new(ErrorCode::Unsupported, "no agent is running"),
+            ),
+            Request::StartChat(_) => Ok(Reply::Created {
+                id: AnyId::Chat(created_chat()),
+                pos: JournalPos::new(1),
+            }),
+            _ => Err(ProtoError::new(ErrorCode::Unsupported, "not served")),
+        }
+    }
+}
+
 /// A daemon in this process, on a private socket.
 pub struct TestDaemon {
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     socket: PathBuf,
-    /// The topics it serves; tests set views and publish deltas here.
-    pub source: Arc<MemorySource>,
+    /// The topics it serves; tests set views, publish deltas and read the
+    /// number of live subscriptions here.
+    pub source: Arc<CountingSource>,
     shutdown: Shutdown,
     task: JoinHandle<Result<(), std::io::Error>>,
 }
 
 impl TestDaemon {
-    /// Starts the daemon with the headless router.
+    /// Starts the daemon on a socket in a fresh temp dir, with the headless router.
     pub fn start(runtime: &tokio::runtime::Runtime) -> Self {
-        Self::start_with(runtime, Arc::new(HeadlessRouter))
-    }
-
-    /// Starts the daemon with `router`, which tests use to record requests.
-    pub fn start_with(runtime: &tokio::runtime::Runtime, router: Arc<dyn RequestRouter>) -> Self {
         let dir = tempfile::tempdir().expect("a temp dir");
         let socket = dir.path().join("simmrd.sock");
-        let source = Arc::new(MemorySource::new());
+        let mut daemon = Self::start_at(runtime, socket);
+        daemon._dir = Some(dir);
+        daemon
+    }
+
+    /// Starts the daemon on `socket` with the headless router.
+    pub fn start_at(runtime: &tokio::runtime::Runtime, socket: PathBuf) -> Self {
+        Self::start_with(runtime, socket, Arc::new(HeadlessRouter))
+    }
+
+    /// Starts the daemon on `socket` with `router`, which tests use to record
+    /// requests.
+    pub fn start_with(
+        runtime: &tokio::runtime::Runtime,
+        socket: PathBuf,
+        router: Arc<dyn RequestRouter>,
+    ) -> Self {
+        let source = CountingSource::new(runtime);
         source
             .set_view(
                 Topic::Sidebar,
@@ -72,7 +193,7 @@ impl TestDaemon {
         );
         let task = runtime.spawn(server.run(shutdown.clone()));
         Self {
-            _dir: dir,
+            _dir: None,
             socket,
             source,
             shutdown,
@@ -128,6 +249,8 @@ fn identity() -> Identity {
 pub fn pump(runtime: &tokio::runtime::Runtime, cx: &mut TestAppContext) {
     runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
     cx.run_until_parked();
+    // An update flushes GPUI's deferred effects, including entity releases.
+    cx.update(|_| {});
 }
 
 /// Pumps until `check` holds, failing the test after about a second.
@@ -143,6 +266,32 @@ pub fn settle(
         pump(runtime, cx);
     }
     panic!("the bridge did not settle");
+}
+
+/// Pumps until the daemon's subscription count holds still, then asserts it.
+///
+/// The count settles only after every unsubscribe round-trip, so a leaked
+/// subscription task shows up as a larger number.
+pub fn expect_subscriptions(
+    runtime: &tokio::runtime::Runtime,
+    cx: &mut TestAppContext,
+    source: &CountingSource,
+    want: usize,
+) {
+    let mut last = source.live_subscriptions();
+    let mut stable = 0;
+    // Wait until the count has held still for a while: an unsubscribe goes
+    // through the client's manager and the daemon's hub before it lands.
+    for _ in 0..200 {
+        if stable >= 10 {
+            break;
+        }
+        pump(runtime, cx);
+        let now = source.live_subscriptions();
+        stable = if now == last { stable + 1 } else { 0 };
+        last = now;
+    }
+    assert_eq!(last, want, "live subscriptions after settling");
 }
 
 /// A chat view with `session`, if any.
@@ -188,7 +337,7 @@ pub fn session() -> SessionRef {
 pub fn config() -> SessionConfig {
     SessionConfig {
         agent: AgentKind::ClaudeCode,
-        model: ModelId("model".to_owned()),
+        model: ModelId("model-one".to_owned()),
         effort: None,
         mode: PermissionMode::AskFirst,
     }
