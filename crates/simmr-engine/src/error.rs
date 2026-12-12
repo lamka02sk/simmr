@@ -92,6 +92,9 @@ pub enum EngineError {
     /// The store failed. Nothing of the input was kept.
     #[error("the journal could not be written or read")]
     Store(#[from] StoreError),
+    /// A thread the engine needs could not be started.
+    #[error("the engine could not start a thread")]
+    Thread(#[source] std::io::Error),
     /// The engine is shutting down and takes no new commands.
     #[error("the engine is shutting down")]
     ShuttingDown,
@@ -148,7 +151,7 @@ impl EngineError {
             },
             Self::ShuttingDown | Self::Stopped => ErrorCode::ShuttingDown,
             Self::Busy => ErrorCode::Busy,
-            Self::Store(_) | Self::ChatDirectory(_) => ErrorCode::Internal,
+            Self::Store(_) | Self::ChatDirectory(_) | Self::Thread(_) => ErrorCode::Internal,
         }
     }
 
@@ -178,6 +181,11 @@ impl EngineError {
                     incident = %incident,
                     io_error = %source.kind(),
                     "a command failed: the chat's directory could not be prepared"
+                ),
+                Self::Thread(source) => tracing::warn!(
+                    incident = %incident,
+                    io_error = %source.kind(),
+                    "the engine could not start a thread"
                 ),
                 _ => tracing::warn!(
                     incident = %incident,

@@ -1,4 +1,4 @@
-//! A chat driven through an in-process daemon with a fake agent and the real client:
+//! A chat driven through the daemon's own `serve`, with a fake agent and the real client:
 //! create a chat, send a message, watch the transcript stream.
 
 #![allow(
@@ -7,6 +7,7 @@
     reason = "tests panic on failure by design"
 )]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,20 +18,14 @@ use simmr_driver::{
     AgentVersion, BlockBody, DriverEvent, EnvVars, FakeDriver, HostEnv, InputId, ItemKey, TurnCost,
     TurnEnd, VersionPolicy,
 };
-use simmr_engine::{
-    AgentSetup, ChangeSink, Engine, EngineConfig, EngineParts, NoHooks, SystemClock,
-};
+use simmr_engine::AgentSetup;
 use simmr_proto::{
-    AgentKind, BuildId, ClientRole, CommandId, DaemonId, HostId, ItemBody, ItemState, Message,
-    ModelId, PermissionMode, Reply, Request, SendMessage, SessionConfig, StartChat, Topic,
+    AgentKind, ClientRole, CommandId, HostId, ItemBody, ItemState, Message, ModelId,
+    PermissionMode, Reply, Request, SendMessage, SessionConfig, Shutdown, StartChat, Topic,
     TopicDelta, TopicSnapshot, TranscriptDelta, Usage,
 };
-use simmr_store::Store;
-use simmrd::engine::EngineRouter;
-use simmrd::server::{Identity, Limits, Server};
-use simmrd::shutdown::Shutdown;
-use simmrd::source::StoreSource;
-use tokio::net::UnixListener;
+use simmrd::cli::ServeOptions;
+use simmrd::daemon::{Activation, AgentFactory, serve_with};
 use uuid::Uuid;
 
 fn input(n: u128) -> InputId {
@@ -96,18 +91,21 @@ fn script() -> FakeScript {
     FakeScript::from_steps(steps)
 }
 
-fn agent() -> AgentSetup {
-    AgentSetup {
-        driver: Arc::new(FakeDriver::new(script())),
-        env: HostEnv {
-            binary: PathBuf::from("/usr/bin/fake-agent"),
-            vars: EnvVars::new(),
-        },
-        policy: VersionPolicy {
-            floor: AgentVersion::new(0, 0, 0),
-            highest_tested: AgentVersion::new(0, 0, 0),
-        },
-    }
+fn agents() -> AgentFactory {
+    let fake = FakeDriver::new(script());
+    Arc::new(move || {
+        vec![AgentSetup {
+            driver: Arc::new(fake.clone()),
+            env: HostEnv {
+                binary: PathBuf::from("/usr/bin/fake-agent"),
+                vars: EnvVars::new(),
+            },
+            policy: VersionPolicy {
+                floor: AgentVersion::new(0, 0, 0),
+                highest_tested: AgentVersion::new(0, 0, 0),
+            },
+        }]
+    })
 }
 
 fn config() -> SessionConfig {
@@ -116,18 +114,6 @@ fn config() -> SessionConfig {
         model: ModelId("claude-test-model".to_owned()),
         effort: None,
         mode: PermissionMode::AskFirst,
-    }
-}
-
-fn identity() -> Identity {
-    Identity {
-        daemon: DaemonId::from_uuid(Uuid::from_u128(1)),
-        host_name: "test".to_owned(),
-        app_version: "0.0.0-test".to_owned(),
-        build: BuildId {
-            git_sha: "test".to_owned(),
-            sha256: simmr_proto::Sha256Digest::from_bytes([0; 32]),
-        },
     }
 }
 
@@ -142,33 +128,26 @@ async fn next(sub: &mut Subscription) -> SubscriptionEvent {
 #[tokio::test]
 async fn a_client_creates_a_chat_sends_a_message_and_watches_it_stream() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("simmr.db")).unwrap();
-    let reader = store.reader().unwrap();
-    let sink = Arc::new(simmrd::engine::SourceSink::pending());
-    let (engine, handle) = Engine::new(EngineParts {
-        store,
-        agents: vec![agent()],
-        sink: sink.clone() as Arc<dyn ChangeSink>,
-        config: EngineConfig::new("test", dir.path().join("chats")),
-        hooks: Arc::new(NoHooks),
-        clock: Arc::new(SystemClock),
-    });
-    let source = Arc::new(StoreSource::with_live(reader, handle.live().clone()));
-    sink.connect(Arc::clone(&source));
-    let engine_task = tokio::spawn(engine.run());
-    handle.ready().await.unwrap();
-
+    // `serve` refuses a socket directory others can reach.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.path().join("simmrd.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let shutdown = Shutdown::new();
-    let server = Server::new(
-        listener,
-        source,
-        Arc::new(EngineRouter::new(handle.clone())),
-        identity(),
-        Limits::default(),
-    );
-    let server_task = tokio::spawn(server.run(shutdown.clone()));
+    let options = ServeOptions {
+        data_dir: Some(dir.path().join("data")),
+    };
+    let daemon = tokio::spawn(serve_with(
+        options,
+        Some(socket.clone()),
+        Activation::default(),
+        agents(),
+        Some(dir.path().join("logs")),
+    ));
+    for _ in 0..500 {
+        if socket.exists() {
+            break;
+        }
+        assert!(!daemon.is_finished(), "serve ended early");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let client = Client::connect(&socket, ClientConfig::new(ClientRole::Desktop))
         .await
@@ -258,9 +237,9 @@ async fn a_client_creates_a_chat_sends_a_message_and_watches_it_stream() {
     assert_eq!(completed.as_deref(), Some("Streamed"));
     assert!(streamed.contains("Stre"), "the text streamed: {streamed:?}");
 
-    handle.shutdown().await.unwrap();
-    engine_task.await.unwrap().unwrap();
-    shutdown.trigger();
-    server_task.await.unwrap().unwrap();
-    drop(client);
+    client
+        .request(Request::Shutdown(Shutdown { restart: false }))
+        .await
+        .unwrap();
+    daemon.await.unwrap().unwrap();
 }

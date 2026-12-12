@@ -356,6 +356,8 @@ pub enum Plan {
     /// The fake replays its script, and the session's `interrupt` call panics in the
     /// session's actor.
     PanicsOnInterrupt(FakeScript),
+    /// The session's start panics in the session's actor.
+    PanicsOnStart,
 }
 
 /// What [`SessionsDriver`] does at one start, prepared when the driver is built.
@@ -367,6 +369,8 @@ enum Prepared {
         panic_on_interrupt: bool,
     },
     Fail(DriverError),
+    /// The start panics inside the session's actor.
+    Panic,
 }
 
 /// A driver that hands each session start to the next plan in its list, and records the
@@ -426,6 +430,7 @@ impl SessionsDriver {
                     close_after: None,
                     panic_on_interrupt: true,
                 },
+                Plan::PanicsOnStart => Prepared::Panic,
             })
             .collect();
         let probe = FakeDriver::new(FakeScript::default()).with_caps(caps);
@@ -482,6 +487,7 @@ impl Driver for SessionsDriver {
                     });
                 }
                 Some(Prepared::Fail(error)) => return Err(error),
+                Some(Prepared::Panic) => panic!("a scripted panic in the session's start"),
                 Some(Prepared::Fake {
                     fake,
                     delay,
@@ -956,6 +962,37 @@ impl Harness {
         assert_eq!(items.len(), 1, "one open item expected: {items:?}");
         items[0].id
     }
+}
+
+/// Appends one event to the journal behind the running engine's back, as another writer
+/// would: the engine's next commit on that aggregate then fails its version check.
+pub fn plant_event(dir: &Path, aggregate: simmr_store::Aggregate, event: simmr_store::Event) {
+    use simmr_store::{AggSeq, Commit, NewEvent};
+    let path = db_path(dir);
+    let current = Reader::open(&path)
+        .expect("a reader opens")
+        .events_after(JournalPos::new(0), 100_000)
+        .expect("the journal reads")
+        .iter()
+        .filter(|stored| stored.envelope.aggregate == aggregate)
+        .map(|stored| stored.envelope.agg_seq.get())
+        .max()
+        .unwrap_or(0);
+    let mut store = Store::open(&path).expect("a second store opens");
+    store
+        .append(&Commit {
+            events: vec![NewEvent {
+                event_id: simmr_proto::EventId::generate(),
+                at: simmr_proto::Timestamp::new(1_765_000_000_000),
+                aggregate,
+                agg_seq: AggSeq::new(current + 1),
+                actor: simmr_store::Actor::Engine,
+                cause: None,
+                event,
+            }],
+            applied: None,
+        })
+        .expect("the planted event is appended");
 }
 
 /// The events of `kind` in `journal`, in order.

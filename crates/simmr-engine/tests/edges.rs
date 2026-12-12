@@ -15,11 +15,13 @@ use std::time::Duration;
 
 use common::*;
 use simmr_driver::fake::ReplyKind;
-use simmr_driver::{DriverError, DriverEvent, ExitInfo, InterruptCause, NativeStart, TurnEnd};
+use simmr_driver::{
+    DriverError, DriverEvent, ExitInfo, FakeScript, InterruptCause, NativeStart, TurnEnd,
+};
 use simmr_engine::live::transcript_topic;
 use simmr_engine::{ChatCommand, EngineError, RenameChat, StaleState, TOOL_OUTPUT_INLINE};
 use simmr_proto::{
-    Answer, AnswerItem, ChatActivity, CommandId, ErrorCode, ItemBody, ItemIdx, Marker,
+    Answer, AnswerItem, ChatActivity, CommandId, ErrorCode, ItemBody, ItemIdx, Marker, Message,
     PermissionDecision, Reply, Retry, SessionState, ToolKind, ToolOutcome, TopicDelta,
     TranscriptDelta, TurnIdx, VoidReason,
 };
@@ -158,7 +160,6 @@ async fn two_chats_at_once_keep_their_deltas_apart() {
 /// Scenario: two answers to one request sent at the same time: the first one queued wins,
 /// the second is stale, and the agent hears one answer.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_duplicate_answer_sent_concurrently() {
     let h = Harness::start([paused_turn("alpha").build()]).await;
     let chat = h.start_chat("Build").await;
@@ -217,7 +218,6 @@ async fn a_duplicate_command_id_in_flight_gets_the_same_reply() {
 /// Scenario: the user interrupts as the agent finishes. The marker is journaled, the turn
 /// keeps the reason the agent gave, and nothing fails.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn an_interrupt_racing_the_turn_s_end() {
     let script = Script::new()
         .expect_send()
@@ -253,7 +253,6 @@ async fn an_interrupt_racing_the_turn_s_end() {
 /// inputs were sent and not taken, so a turn counts as running: the marker is journaled
 /// in the turn the input starts, and the agent is interrupted.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn an_interrupt_before_the_turn_starts() {
     let script = Script::new()
         .expect_send()
@@ -350,7 +349,6 @@ async fn tool_output_over_16_kib_is_cut() {
 /// its open items voided, the session ended, in the archive's commit; the session is shut
 /// down and nothing it sends afterwards is journaled. The chat's directory stays.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn archiving_a_chat_while_its_agent_works() {
     let script = Script::new()
         .expect_send()
@@ -451,7 +449,6 @@ async fn archiving_while_the_session_starts_is_refused() {
 /// Scenario: the agent refuses to resume (its conversation is gone): the old session is
 /// ended, a fresh one starts with a fixed error item, and the message goes to it.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn a_resume_the_agent_refuses_starts_a_fresh_session() {
     let driver = SessionsDriver::planned([
         Plan::Run(turn_then_exit().build()),
@@ -511,6 +508,242 @@ async fn a_chat_directory_replaced_by_a_link_is_refused() {
     assert_eq!(h.last_pos(), before);
     assert_eq!(h.driver.specs().len(), 1, "no session was started");
     h.driver.assert_finished();
+}
+
+/// Scenario: a refused resume whose fresh start also fails leaves the chat usable: the
+/// old session is still there to resume, and the next message answers.
+#[tokio::test]
+async fn a_failed_fresh_start_leaves_the_chat_usable() {
+    let driver = SessionsDriver::planned([
+        Plan::Run(turn_then_exit().build()),
+        Plan::Fails(DriverError::Refused("gone".to_owned())),
+        Plan::Fails(DriverError::Refused("still gone".to_owned())),
+        Plan::Run(one_turn(("Back", " again")).build()),
+    ]);
+    let h = Harness::on(tempfile::tempdir().unwrap(), driver).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    let failed = h.send(chat, "Still there?").await.unwrap_err();
+    assert!(matches!(failed, EngineError::Driver { .. }), "{failed:?}");
+
+    let again = tokio::time::timeout(Duration::from_secs(5), h.send(chat, "Again"))
+        .await
+        .expect("the chat answers after the failed start");
+    again.expect("the second message is accepted");
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+    h.archive(chat).await.expect("the chat can be archived");
+}
+
+/// Scenario: a command whose commit fails changes nothing in memory either: the next
+/// attempt decides again and journals.
+#[tokio::test]
+async fn a_command_that_cannot_be_journaled_changes_nothing() {
+    let h = Harness::start([FakeScript::default()]).await;
+    let chat = h.start_chat("Hello").await;
+    plant_event(
+        h.dir.path(),
+        simmr_store::Aggregate::Chat(chat),
+        Event::ChatRenamed(simmr_store::payload::ChatRenamed {
+            title: "planted".to_owned(),
+        }),
+    );
+    let rename = |title: &str| {
+        ChatCommand::Rename(RenameChat {
+            command: CommandId::generate(),
+            chat,
+            title: title.to_owned(),
+        })
+    };
+    let failed = h.run(rename("First try")).await.unwrap_err();
+    assert!(matches!(failed, EngineError::Store(_)), "{failed:?}");
+    assert_eq!(
+        h.chat(chat).header.title,
+        "planted",
+        "the failed command journaled nothing"
+    );
+
+    h.run(rename("First try")).await.unwrap();
+    assert_eq!(
+        h.chat(chat).header.title,
+        "First try",
+        "the retry decides again from the journal, not from changed memory"
+    );
+}
+
+/// Scenario: a driver event whose commit fails does not wedge its session: it is
+/// journaled lost on the next commit that works, and the next message resumes it.
+#[tokio::test]
+async fn a_driver_event_that_cannot_be_journaled_loses_its_session() {
+    let first = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .expect_send()
+        .turn_ended(&[1, 2], TurnEnd::Completed);
+    let second = Script::new()
+        .expect_send()
+        .turn_started(&[1])
+        .text("m2", &["Back", "."])
+        .turn_ended(&[1], TurnEnd::Completed);
+    let driver = SessionsDriver::planned([Plan::Run(first.build()), Plan::Run(second.build())]);
+    let h = Harness::on(tempfile::tempdir().unwrap(), driver).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnStarted, 1).await;
+    let session = h.session(chat);
+    plant_event(
+        h.dir.path(),
+        simmr_store::Aggregate::Session(session.id),
+        Event::LimitsObserved(simmr_store::payload::LimitsObserved {
+            reading: simmr_store::payload::LimitsReading::Unknown,
+        }),
+    );
+    // The turn's end commit now conflicts with the planted event.
+    h.send(chat, "Go on").await.unwrap();
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    h.send(chat, "Again").await.unwrap();
+    h.wait_for_count(EventKind::TurnEnded, 2).await;
+    h.driver.assert_finished();
+}
+
+/// Scenario: an actor that panics while its session starts: the start fails with an
+/// error reply, nothing is journaled, and the engine keeps serving.
+#[tokio::test]
+async fn a_start_whose_actor_panics_replies_and_journals_nothing() {
+    let driver = SessionsDriver::planned([
+        Plan::PanicsOnStart,
+        Plan::Run(one_turn(("Back", " again")).build()),
+    ]);
+    let h = Harness::on(tempfile::tempdir().unwrap(), driver).await;
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.run(start_chat(CommandId::generate(), "Hello")),
+    )
+    .await
+    .expect("the start is answered")
+    .unwrap_err();
+    assert!(matches!(failed, EngineError::Driver { .. }), "{failed:?}");
+    assert!(h.kinds().is_empty(), "journal: {:?}", h.kinds());
+
+    let chat = h.start_chat("Again").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+    h.archive(chat).await.unwrap();
+}
+
+/// Scenario: a message sent just before the agent dies is journaled, not left streaming
+/// in the live view forever.
+#[tokio::test]
+async fn a_message_sent_before_the_session_dies_is_journaled() {
+    let script = Script::new().expect_send().session_ended(ExitInfo {
+        code: Some(0),
+        signal: None,
+    });
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::SessionLost, 1).await;
+
+    let session = h.session(chat);
+    // The journal row lands before the engine applies it, so wait for the overlay.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let live = h.handle.live().transcript(session).items;
+        if live.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "nothing stays streaming: {live:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let items = h.transcript(session).items;
+    assert!(
+        items.iter().any(|item| body_text(item) == Some("Hello")),
+        "the sent message is in the transcript: {items:?}"
+    );
+}
+
+/// Scenario: a user message reaches the overlay only after its commit.
+#[tokio::test]
+async fn a_user_message_is_shown_only_after_it_is_journaled() {
+    let script = one_turn(("Ok", ".")).expect_send();
+    let h = Harness::start([script.build()]).await;
+    let chat = h.start_chat("Hello").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    h.send(chat, "Second").await.unwrap();
+    let session = h.session(chat);
+    let sent = nth(&h.journal(), EventKind::MessageSent, 1).envelope.pos;
+    let shown = h
+        .sink
+        .live_on(&transcript_topic(session))
+        .into_iter()
+        .rfind(|delta| {
+            matches!(&delta.delta,
+                TopicDelta::Transcript(TranscriptDelta::ItemAppended(item))
+                    if matches!(&item.body, ItemBody::User { message, .. } if *message == Message::text("Second")))
+        })
+        .expect("the user message was shown live");
+    assert!(
+        shown.as_of >= sent,
+        "the overlay came before its commit: {} < {sent}",
+        shown.as_of
+    );
+}
+
+/// Scenario: thinking deltas are coalesced like text ones.
+#[tokio::test]
+async fn thinking_deltas_are_coalesced() {
+    let pieces: Vec<String> = (0..100).map(|n| format!("{} ", n % 10)).collect();
+    let mut script = Script::new().expect_send().turn_started(&[1]);
+    for piece in &pieces {
+        script = script.emit(DriverEvent::ThinkingDelta {
+            item: block("m1", 0),
+            text: Some(piece.clone()),
+            estimated_tokens: None,
+            parent: None,
+        });
+    }
+    let h = Harness::start([script.turn_ended(&[1], TurnEnd::Completed).build()]).await;
+    let chat = h.start_chat("Think").await;
+    h.wait_for_count(EventKind::TurnEnded, 1).await;
+
+    let session = h.session(chat);
+    let deltas: Vec<_> = h
+        .sink
+        .live_on(&transcript_topic(session))
+        .into_iter()
+        .filter(|delta| {
+            matches!(
+                delta.delta,
+                TopicDelta::Transcript(TranscriptDelta::ThinkingDelta { .. })
+            )
+        })
+        .collect();
+    assert!(
+        deltas.len() < pieces.len() - 1,
+        "{} thinking deltas for {} pieces",
+        deltas.len(),
+        pieces.len()
+    );
+    // The first piece is the item's first appearance; the rest come as deltas.
+    let mut joined = String::new();
+    for delta in h.sink.live_on(&transcript_topic(session)) {
+        match delta.delta {
+            TopicDelta::Transcript(TranscriptDelta::ItemAppended(item)) => {
+                if let ItemBody::Thinking { text: Some(text) } = item.body {
+                    joined.push_str(&text);
+                }
+            }
+            TopicDelta::Transcript(TranscriptDelta::ThinkingDelta {
+                text: Some(text), ..
+            }) => {
+                joined.push_str(&text);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(joined, pieces.concat());
 }
 
 /// Scenario: a session's actor panics. The engine handles it as the session's end with an
@@ -588,7 +821,6 @@ async fn the_driver_s_event_channel_closes_without_session_ended() {
 /// actor engine and no applied command, then refuses the answer; a retry of the same
 /// command is refused again rather than given a recorded reply.
 #[tokio::test]
-#[ignore = "the engine loop is not built yet"]
 async fn an_answer_to_an_item_whose_session_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let item = seed_open_item_of_a_lost_session(dir.path());

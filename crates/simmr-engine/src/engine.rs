@@ -12,7 +12,7 @@ use simmr_driver::{
     AgentError, AgentReply, AgentRequestId, BlockBody, BusyInput, Capabilities, Driver,
     DriverError, DriverEvent, EnvVars, ExitInfo, HostEnv, InputId, ItemKey, McpServerSpec,
     NativeSessionId, NativeStart, Session, SessionChange, SessionInfo, Shutdown, ThinkingDisplay,
-    TurnCost, TurnEnd, TurnInput, Unavailable, VersionPolicy,
+    TurnCost, TurnEnd, TurnInput, VersionPolicy,
 };
 use simmr_proto::{
     AgentEntry, AgentKind, AgentsDelta, AnswerItem, ChatId, CommandId, ContextUse, Effort, EventId,
@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::command::{ChatCommand, Origin};
-use crate::error::EngineError;
+use crate::error::{EngineError, StaleState};
 use crate::lifecycle::{self, Liveness, SpecInput, build_spec};
 use crate::live::{ChangeSink, LiveDelta, LiveView, LiveWriter, transcript_topic};
 use crate::permission::RuleSet;
@@ -232,6 +232,11 @@ pub(crate) enum Input {
     CallDone { session: SessionId, done: CallDone },
     /// A session's actor ended without the driver's event channel saying why.
     ActorGone { session: SessionId },
+    /// An agent's probe answered.
+    AgentProbed {
+        agent: AgentKind,
+        record: crate::agents::AgentRecord,
+    },
     /// Probe every agent again.
     RefreshAgents {
         done: oneshot::Sender<Result<(), EngineError>>,
@@ -401,7 +406,7 @@ impl Engine {
         } = self;
         let reader = store.reader()?;
         let pos = reader.last_pos()?;
-        let (store_tx, store_join) = spawn_store_thread(store);
+        let (store_tx, store_join) = spawn_store_thread(store)?;
         let mut running = Running {
             store: store_tx,
             agents,
@@ -417,6 +422,7 @@ impl Engine {
             chats: HashMap::new(),
             sessions: HashMap::new(),
             items: HashMap::new(),
+            closed: ClosedItems::default(),
             rules: RuleSet::new(),
             pending: HashMap::new(),
             seqs: HashMap::new(),
@@ -425,13 +431,16 @@ impl Engine {
             actor_ids: HashMap::new(),
             shutting_down: false,
             dirty: HashSet::new(),
+            probing: HashSet::new(),
+            deferred_starts: Vec::new(),
+            refresh_waiters: Vec::new(),
         };
         let recovered = running.recover(&reader);
         drop(reader);
         let outcome = match recovered {
             Ok(()) => {
                 let _ = running.ready.send(true);
-                running.probe_all().await;
+                running.probe_all();
                 running.serve().await
             }
             Err(err) => Err(err),
@@ -590,6 +599,7 @@ struct Running {
     chats: HashMap<ChatId, Chat>,
     sessions: HashMap<SessionId, SessionRun>,
     items: HashMap<NeedsYouId, OpenItem>,
+    closed: ClosedItems,
     rules: RuleSet,
     pending: HashMap<CommandId, Vec<oneshot::Sender<Result<Reply, EngineError>>>>,
     seqs: HashMap<Aggregate, AggSeq>,
@@ -600,6 +610,53 @@ struct Running {
     /// Sessions whose last driver event could not be journaled; they are journaled lost on
     /// the next commit that works.
     dirty: HashSet<SessionId>,
+    /// Agents whose probe is still running.
+    probing: HashSet<AgentKind>,
+    /// Starts waiting for their agent's probe.
+    deferred_starts: Vec<(simmr_proto::StartChat, Origin)>,
+    /// Callers waiting for a refresh of every agent.
+    refresh_waiters: Vec<oneshot::Sender<Result<(), EngineError>>>,
+}
+
+/// How many closed needs-you items per chat are kept, so a late answer gets `Stale`
+/// instead of `UnknownItem`.
+const CLOSED_ITEMS_PER_CHAT: usize = 256;
+
+/// The needs-you items that are closed, per chat, oldest first, with how each closed.
+///
+/// Bounded: a chat that asks thousands of times keeps its newest items only, and an
+/// answer to a forgotten one is `UnknownItem` again, as after a restart.
+#[derive(Default)]
+struct ClosedItems {
+    per_chat: HashMap<ChatId, VecDeque<NeedsYouId>>,
+    states: HashMap<NeedsYouId, StaleState>,
+}
+
+impl ClosedItems {
+    fn remember(&mut self, chat: ChatId, item: NeedsYouId, state: StaleState) {
+        if self.states.insert(item, state).is_some() {
+            return;
+        }
+        let queue = self.per_chat.entry(chat).or_default();
+        queue.push_back(item);
+        while queue.len() > CLOSED_ITEMS_PER_CHAT {
+            if let Some(old) = queue.pop_front() {
+                self.states.remove(&old);
+            }
+        }
+    }
+
+    fn state(&self, item: NeedsYouId) -> Option<StaleState> {
+        self.states.get(&item).copied()
+    }
+
+    fn forget_chat(&mut self, chat: ChatId) {
+        if let Some(queue) = self.per_chat.remove(&chat) {
+            for item in queue {
+                self.states.remove(&item);
+            }
+        }
+    }
 }
 
 /// A chat as the engine keeps it.
@@ -608,6 +665,8 @@ struct Chat {
     config: SessionConfig,
     archived: bool,
     session: Option<SessionId>,
+    /// A session being started for it, which becomes `session` once its start is journaled.
+    starting: Option<SessionId>,
 }
 
 /// A session as the engine keeps it.
@@ -849,6 +908,20 @@ struct TurnClose {
     void: VoidReason,
     /// Only items of this turn are voided; every item of the session when absent.
     only_turn: Option<TurnIdx>,
+    /// Whether inputs sent but never taken by a turn are journaled with this close: yes
+    /// when the session goes away, no for a turn's own end.
+    close_inputs: bool,
+}
+
+/// What closing a turn decided to write, applied to memory once its commit returned.
+#[derive(Default)]
+struct TurnClosed {
+    /// Live items whose commits returned; they leave the overlay.
+    live: Vec<(SessionId, ItemKey, ItemIdx)>,
+    /// Needs-you items closed with the session's end.
+    items: Vec<NeedsYouId>,
+    /// Inputs journaled by the close.
+    inputs: Vec<InputId>,
 }
 
 impl Running {
@@ -901,7 +974,21 @@ impl Running {
         };
         let (tx, rx) = oneshot::channel();
         self.send_store(StoreRequest::Append(commit, tx))?;
-        let appended = rx.await.map_err(|_| EngineError::Stopped)??;
+        let appended = match rx.await.map_err(|_| EngineError::Stopped)? {
+            Ok(appended) => appended,
+            Err(err) => {
+                // A version conflict means another writer reached the aggregate first:
+                // take its version so the next attempt starts from the journal, not from
+                // what this loop remembered.
+                if let StoreError::SeqConflict {
+                    aggregate, current, ..
+                } = &err
+                {
+                    self.seqs.insert(*aggregate, *current);
+                }
+                return Err(EngineError::Store(err));
+            }
+        };
         if let Some(last) = appended.positions.last() {
             self.pos = self.pos.max(*last);
         }
@@ -937,7 +1024,7 @@ impl Running {
         let dirty: Vec<SessionId> = self.dirty.drain().collect();
         for session in dirty {
             if self.sessions.contains_key(&session) {
-                self.lose_session(session, false).await;
+                self.lose_session(session, true).await;
             }
         }
     }
@@ -981,6 +1068,65 @@ impl Running {
             as_of: pos,
             live_seq: seq,
         });
+    }
+
+    /// Applies what a successful turn-closing commit wrote: the items leave the overlay
+    /// and the open set, and their ids are remembered as voided for a late answer.
+    fn apply_closed(&mut self, session: SessionId, closed: TurnClosed) {
+        for (session_id, key, idx) in closed.live {
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                run.live.remove(&key);
+            }
+            self.remove_live_item(session_id, idx);
+        }
+        for id in closed.items {
+            if let Some(open) = self.items.remove(&id) {
+                self.closed.remember(open.chat, id, StaleState::Voided);
+            }
+        }
+        let mut journaled = Vec::new();
+        if let Some(run) = self.sessions.get_mut(&session) {
+            for id in closed.inputs {
+                if let Some(record) = run.inputs.remove(&id) {
+                    journaled.push(record.idx);
+                }
+                run.sent.retain(|sent| *sent != id);
+                run.held.retain(|held| *held != id);
+            }
+        }
+        for idx in journaled {
+            self.remove_live_item(session, idx);
+        }
+    }
+
+    /// When the oldest unpublished delta is due, for the loop's timer.
+    fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.sessions
+            .values()
+            .flat_map(|run| run.live.values())
+            .filter(|item| !item.pending.is_empty())
+            .map(|item| tokio::time::Instant::from_std(item.last + TEXT_DELTA_INTERVAL))
+            .min()
+    }
+
+    /// Publishes every delta whose interval has passed. Without it the last piece of a
+    /// stream would wait for the next delta or the item's commit.
+    fn flush_due(&mut self) {
+        let due: Vec<(SessionId, ItemKey)> = self
+            .sessions
+            .iter()
+            .flat_map(|(id, run)| {
+                run.live
+                    .iter()
+                    .filter(|(_, item)| {
+                        !item.pending.is_empty() && item.last.elapsed() >= TEXT_DELTA_INTERVAL
+                    })
+                    .map(|(key, _)| (*id, key.clone()))
+            })
+            .collect();
+        for (session_id, key) in due {
+            self.flush_live(session_id, &key);
+        }
     }
 
     /// Publishes everything pending for one session, before a commit that touches it.
@@ -1064,9 +1210,9 @@ fn copy_error(err: &EngineError) -> EngineError {
             reason: reason.clone(),
         },
         EngineError::SignedOut(agent) => EngineError::SignedOut(*agent),
-        EngineError::Driver { context, .. } => EngineError::Driver {
+        EngineError::Driver { context, source } => EngineError::Driver {
             context,
-            source: DriverError::WrongState("the command failed; see the daemon log"),
+            source: copy_driver_error(source),
         },
         EngineError::ChatDirectory(source) => {
             EngineError::ChatDirectory(std::io::Error::from(source.kind()))
@@ -1074,28 +1220,80 @@ fn copy_error(err: &EngineError) -> EngineError {
         EngineError::Store(_) => {
             EngineError::Store(StoreError::NotImplemented("the command's journal write"))
         }
+        EngineError::Thread(source) => EngineError::Thread(std::io::Error::from(source.kind())),
         EngineError::ShuttingDown => EngineError::ShuttingDown,
         EngineError::Stopped => EngineError::Stopped,
         EngineError::NotImplemented(what) => EngineError::NotImplemented(what),
     }
 }
 
+/// A second copy of a driver error, for a second waiter of one command: the same variant,
+/// with the same text where the text is the driver's own and never the agent's stderr.
+fn copy_driver_error(err: &DriverError) -> DriverError {
+    match err {
+        DriverError::NotImplemented { what } => DriverError::NotImplemented { what },
+        DriverError::Unavailable(reason) => DriverError::Unavailable(reason.clone()),
+        DriverError::Unsupported(what) => DriverError::Unsupported(what),
+        DriverError::UnknownRequest(req) => DriverError::UnknownRequest(req.clone()),
+        DriverError::ReplyMismatch(text) => DriverError::ReplyMismatch(text.clone()),
+        DriverError::WrongState(what) => DriverError::WrongState(what),
+        DriverError::SessionEnded => DriverError::SessionEnded,
+        DriverError::Protocol(text) => DriverError::Protocol(text.clone()),
+        DriverError::StartFailed { reason, .. } => DriverError::StartFailed {
+            reason,
+            // The agent's stderr is shown to the user on purpose, never copied around.
+            stderr_tail: simmr_driver::AgentOutput::default(),
+        },
+        DriverError::Refused(text) => DriverError::Refused(text.clone()),
+        DriverError::Io { context, source } => DriverError::Io {
+            context,
+            source: std::io::Error::from(source.kind()),
+        },
+        DriverError::Script { line, message } => DriverError::Script {
+            line: *line,
+            message: message.clone(),
+        },
+        _ => DriverError::WrongState("the command failed; see the daemon log"),
+    }
+}
+
+/// Milliseconds the store thread waits before its next append, set by a test.
+#[cfg(test)]
+static STORE_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the store thread is inside that wait, for a test's heartbeat.
+#[cfg(test)]
+static STORE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Starts the thread that owns the write connection.
 fn spawn_store_thread(
     mut store: Store,
-) -> (
-    std::sync::mpsc::Sender<StoreRequest>,
-    std::thread::JoinHandle<Store>,
-) {
+) -> Result<
+    (
+        std::sync::mpsc::Sender<StoreRequest>,
+        std::thread::JoinHandle<Store>,
+    ),
+    EngineError,
+> {
     let (tx, rx) = std::sync::mpsc::channel();
-    #[expect(
-        clippy::expect_used,
-        reason = "a daemon that cannot start one thread cannot run; the failure is fatal"
-    )]
     let join = std::thread::Builder::new()
         .name("simmr-engine-store".to_owned())
         .spawn(move || {
             while let Ok(request) = rx.recv() {
+                #[cfg(test)]
+                {
+                    // Lets a test make one commit slow and prove the loop yields meanwhile.
+                    let delay = if matches!(request, StoreRequest::Append(..)) {
+                        STORE_DELAY_MS.swap(0, std::sync::atomic::Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    if delay > 0 {
+                        STORE_BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(delay));
+                        STORE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
                 match request {
                     StoreRequest::Append(commit, done) => {
                         let _ = done.send(store.append(&commit));
@@ -1107,8 +1305,8 @@ fn spawn_store_thread(
             }
             store
         })
-        .expect("spawning the store thread");
-    (tx, join)
+        .map_err(EngineError::Thread)?;
+    Ok((tx, join))
 }
 
 /// Runs one session's actor: the start, then its driver calls and events.
@@ -1209,10 +1407,31 @@ async fn session_actor(
 
 impl Running {
     /// Runs until shutdown, keeping the journal and the memory in step.
+    ///
+    /// The select only picks the next thing; handling it runs outside, so a commit or a
+    /// start in progress is never cancelled by another branch becoming ready.
     async fn serve(&mut self) -> Result<(), EngineError> {
+        enum Next {
+            Flush,
+            Joined(Option<Result<(tokio::task::Id, ()), tokio::task::JoinError>>),
+            Input(Input),
+            Closed,
+        }
         loop {
-            tokio::select! {
-                joined = self.actors.join_next_with_id(), if !self.actors.is_empty() => {
+            let deadline = self
+                .flush_deadline()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+            let next = tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if self.flush_deadline().is_some() => Next::Flush,
+                joined = self.actors.join_next_with_id(), if !self.actors.is_empty() => Next::Joined(joined),
+                input = self.inputs.recv() => match input {
+                    Some(input) => Next::Input(input),
+                    None => Next::Closed,
+                },
+            };
+            match next {
+                Next::Flush => self.flush_due(),
+                Next::Joined(joined) => {
                     if let Some(joined) = joined {
                         let id = match &joined {
                             Ok((id, ())) => *id,
@@ -1223,12 +1442,27 @@ impl Running {
                             && let Err(err) = joined
                             && err.is_panic()
                         {
-                            self.actor_gone(session).await;
+                            let starting = self
+                                .sessions
+                                .get_mut(&session)
+                                .and_then(|run| run.start.take());
+                            match starting {
+                                // A start that never finished is a start failure: nothing
+                                // was journaled for it.
+                                Some(start) => {
+                                    self.start_failed(
+                                        session,
+                                        start,
+                                        DriverError::WrongState("the start did not finish"),
+                                    )
+                                    .await;
+                                }
+                                None => self.actor_gone(session).await,
+                            }
                         }
                     }
                 }
-                input = self.inputs.recv() => {
-                    let Some(input) = input else { return Ok(()) };
+                Next::Input(input) => {
                     if let Input::Shutdown { done } = input {
                         self.shutdown(done).await;
                         return Ok(());
@@ -1236,6 +1470,7 @@ impl Running {
                     self.handle(input).await;
                     self.lose_dirty().await;
                 }
+                Next::Closed => return Ok(()),
             }
         }
     }
@@ -1251,9 +1486,10 @@ impl Running {
             Input::Started { session, info } => self.started(session, info).await,
             Input::CallDone { session, done } => self.call_done(session, done).await,
             Input::ActorGone { session } => self.actor_gone(session).await,
+            Input::AgentProbed { agent, record } => self.agent_probed(agent, record).await,
             Input::RefreshAgents { done } => {
-                self.probe_all().await;
-                let _ = done.send(Ok(()));
+                self.refresh_waiters.push(done);
+                self.probe_all();
             }
             Input::Shutdown { done } => {
                 // A second shutdown request while one runs: it is already stopping.
@@ -1303,6 +1539,7 @@ impl Running {
                         config: created.config.clone(),
                         archived: false,
                         session: None,
+                        starting: None,
                     },
                 );
             }
@@ -1454,7 +1691,7 @@ impl Running {
     // ---- agents -----------------------------------------------------------------------
 
     /// Probes every agent and updates the Agents topic.
-    async fn probe_all(&mut self) {
+    fn probe_all(&mut self) {
         let agents: Vec<(Arc<dyn Driver>, HostEnv, VersionPolicy)> = self
             .agents
             .iter()
@@ -1463,22 +1700,42 @@ impl Running {
         for (driver, env, policy) in agents {
             let agent = driver.kind();
             self.publish_agent(crate::agents::probing(agent));
-            match driver.probe(&env).await {
-                Ok(probe) => {
-                    let record = crate::agents::from_probe(agent, &probe, &policy);
-                    self.publish_agent(record.entry.clone());
-                    self.records.insert(agent, record);
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        agent = ?agent,
-                        driver_error = crate::driver_error_kind(&err),
-                        "probing an agent failed"
-                    );
-                    let record = crate::agents::probe_failed(agent, &err);
-                    self.publish_agent(record.entry.clone());
-                    self.records.insert(agent, record);
-                }
+            self.probing.insert(agent);
+            let inputs = self.inputs_tx.clone();
+            // The probe runs off the loop: a slow agent binary must not hold every chat.
+            tokio::spawn(async move {
+                let record = match driver.probe(&env).await {
+                    Ok(probe) => crate::agents::from_probe(agent, &probe, &policy),
+                    Err(err) => {
+                        tracing::debug!(
+                            agent = ?agent,
+                            driver_error = crate::driver_error_kind(&err),
+                            "probing an agent failed"
+                        );
+                        crate::agents::probe_failed(agent, &err)
+                    }
+                };
+                let _ = inputs.send(Input::AgentProbed { agent, record }).await;
+            });
+        }
+    }
+
+    /// Takes a probe's record: the commands that waited for it are decided now.
+    async fn agent_probed(&mut self, agent: AgentKind, record: crate::agents::AgentRecord) {
+        self.publish_agent(record.entry.clone());
+        self.records.insert(agent, record);
+        self.probing.remove(&agent);
+        let waiting = std::mem::take(&mut self.deferred_starts);
+        let (mine, rest): (Vec<_>, Vec<_>) = waiting
+            .into_iter()
+            .partition(|(start, _)| start.config.agent == agent);
+        self.deferred_starts = rest;
+        for (start, origin) in mine {
+            self.begin_start(start, origin).await;
+        }
+        if self.probing.is_empty() {
+            for done in self.refresh_waiters.drain(..) {
+                let _ = done.send(Ok(()));
             }
         }
     }
@@ -1595,6 +1852,15 @@ impl Running {
     }
 
     async fn start_chat(&mut self, start: simmr_proto::StartChat, origin: Origin) {
+        if self.probing.contains(&start.config.agent) {
+            // The mode check needs the agent's capabilities: decide once the probe is in.
+            self.deferred_starts.push((start, origin));
+            return;
+        }
+        self.begin_start(start, origin).await;
+    }
+
+    async fn begin_start(&mut self, start: simmr_proto::StartChat, origin: Origin) {
         let command = start.command;
         if let Err(err) = self.check_start(&start) {
             self.finish(command, Err(err));
@@ -1652,6 +1918,12 @@ impl Running {
             message: send.message,
             origin,
         };
+        if let Some(starting) = chat.starting {
+            if let Some(run) = self.sessions.get_mut(&starting) {
+                run.waiting.push_back(waiting);
+            }
+            return;
+        }
         let Some(session_id) = chat.session else {
             self.start_for_send(chat_id, waiting, None).await;
             return;
@@ -1854,12 +2126,11 @@ impl Running {
             ended: old,
             failed_resume: false,
         });
-        if let Some(old) = old {
-            self.sessions.remove(&old);
-        }
         self.sessions.insert(session_id, run);
         if let Some(chat) = self.chats.get_mut(&chat) {
-            chat.session = Some(session_id);
+            // The session becomes the chat's only once its start is journaled; until then
+            // the chat keeps the old one and knows a start is pending.
+            chat.starting = Some(session_id);
         }
         self.spawn_actor(session_id, spec);
     }
@@ -2043,11 +2314,12 @@ impl Running {
             return;
         }
         let session_id = chat.session;
-        if let Some(session_id) = session_id
-            && self
-                .sessions
-                .get(&session_id)
-                .is_some_and(|run| run.liveness == Liveness::Starting)
+        if chat.starting.is_some()
+            || session_id.is_some_and(|session_id| {
+                self.sessions
+                    .get(&session_id)
+                    .is_some_and(|run| run.liveness == Liveness::Starting)
+            })
         {
             self.finish(command, Err(EngineError::NotIdle(chat_id)));
             return;
@@ -2062,16 +2334,15 @@ impl Running {
             p::ChatArchived {},
         );
         let mut stop = false;
-        let mut removed = Vec::new();
+        let mut closed = TurnClosed::default();
         if let Some(session_id) = session_id
-            && let Some(run) = self.sessions.get_mut(&session_id)
+            && let Some(run) = self.sessions.get(&session_id)
         {
             match run.liveness {
                 Liveness::Live => {
                     stop = true;
-                    let turn = run.turn.take().map(|turn| turn.idx);
                     let end = TurnClose {
-                        turn,
+                        turn: run.turn.as_ref().map(|turn| turn.idx),
                         reason: p::TurnEndReason::Interrupted,
                         usage: Usage::default(),
                         cost: p::TurnCost::Lost,
@@ -2079,15 +2350,16 @@ impl Running {
                         duration_ms: 0,
                         void: VoidReason::SessionLost,
                         only_turn: None,
+                        close_inputs: true,
                     };
-                    removed.extend(close_turn_into(
+                    closed = close_turn_into(
                         &mut pending,
                         &self.seqs,
                         session_id,
                         run,
-                        &mut self.items,
+                        &self.items,
                         end,
-                    ));
+                    );
                     pending.push(
                         &self.seqs,
                         Aggregate::Session(session_id),
@@ -2116,6 +2388,7 @@ impl Running {
                     chat.archived = true;
                 }
                 self.rules.remove_chat(chat_id);
+                self.closed.forget_chat(chat_id);
                 if let Some(session_id) = session_id
                     && let Some(run) = self.sessions.get_mut(&session_id)
                 {
@@ -2124,9 +2397,7 @@ impl Running {
                     run.ended_by_engine = true;
                 }
                 if let Some(session_id) = session_id {
-                    for idx in removed {
-                        self.remove_live_item(session_id, idx);
-                    }
+                    self.apply_closed(session_id, closed);
                 }
                 self.finish(command, Ok(reply));
                 if stop && let Some(session_id) = session_id {
@@ -2203,7 +2474,7 @@ impl Running {
             let Some(run) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            let idx = reserve(run);
+            let idx = ItemIdx::new(run.next_item);
             let turn = run.current_turn();
             pending.push(
                 &self.seqs,
@@ -2223,6 +2494,9 @@ impl Running {
         );
         match self.commit(pending, Some(applied)).await {
             Ok(Some(reply)) => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.next_item += 1;
+                }
                 self.finish(command, Ok(reply));
                 self.send_call(session_id, ActorCall::Interrupt);
             }
@@ -2239,7 +2513,14 @@ impl Running {
         drop(secret);
         let item_ref = answer.item;
         let Some(open) = self.items.get(&item_ref.id) else {
-            self.finish(command, Err(EngineError::UnknownItem(item_ref)));
+            let error = match self.closed.state(item_ref.id) {
+                Some(state) => EngineError::Stale {
+                    item: item_ref,
+                    state,
+                },
+                None => EngineError::UnknownItem(item_ref),
+            };
+            self.finish(command, Err(error));
             return;
         };
         let (chat, session_id, kind, req) =
@@ -2258,15 +2539,20 @@ impl Running {
                     reason: VoidReason::SessionLost,
                 },
             );
-            let _ = self.commit(pending, None).await;
-            self.items.remove(&item_ref.id);
-            self.finish(
-                command,
-                Err(EngineError::Stale {
-                    item: item_ref,
-                    state: crate::error::StaleState::Voided,
-                }),
-            );
+            match self.commit(pending, None).await {
+                Ok(_) => {
+                    self.items.remove(&item_ref.id);
+                    self.closed.remember(chat, item_ref.id, StaleState::Voided);
+                    self.finish(
+                        command,
+                        Err(EngineError::Stale {
+                            item: item_ref,
+                            state: StaleState::Voided,
+                        }),
+                    );
+                }
+                Err(err) => self.finish(command, Err(err)),
+            }
             return;
         }
         let caps = session_id
@@ -2305,6 +2591,8 @@ impl Running {
         match self.commit(pending, Some(applied)).await {
             Ok(Some(reply)) => {
                 self.items.remove(&item_ref.id);
+                self.closed
+                    .remember(chat, item_ref.id, StaleState::Answered);
                 if let (
                     Some(created_by),
                     simmr_proto::RecordedAnswer::Permission(
@@ -2473,14 +2761,16 @@ impl Running {
     ) {
         self.flush_session(session_id);
         let mut pending = Pending::new(at, None);
-        let mut removed = Vec::new();
+        let mut taken = Vec::new();
+        let closed;
+        let turn;
         {
-            let Some(run) = self.sessions.get_mut(&session_id) else {
+            let Some(run) = self.sessions.get(&session_id) else {
                 return;
             };
-            if run.turn.is_some() {
+            closed = if run.turn.is_some() {
                 let end = TurnClose {
-                    turn: run.turn.take().map(|turn| turn.idx),
+                    turn: run.turn.as_ref().map(|turn| turn.idx),
                     reason: p::TurnEndReason::Failed,
                     usage: Usage::default(),
                     cost: p::TurnCost::Lost,
@@ -2488,18 +2778,13 @@ impl Running {
                     duration_ms: 0,
                     void: VoidReason::SessionLost,
                     only_turn: None,
+                    close_inputs: true,
                 };
-                removed.extend(close_turn_into(
-                    &mut pending,
-                    &self.seqs,
-                    session_id,
-                    run,
-                    &mut self.items,
-                    end,
-                ));
-            }
-            let turn = TurnIdx::new(run.next_turn);
-            run.next_turn += 1;
+                close_turn_into(&mut pending, &self.seqs, session_id, run, &self.items, end)
+            } else {
+                TurnClosed::default()
+            };
+            turn = TurnIdx::new(run.next_turn);
             pending.push(
                 &self.seqs,
                 Aggregate::Session(session_id),
@@ -2507,7 +2792,7 @@ impl Running {
                 p::TurnStarted { turn },
             );
             for input in &inputs {
-                let Some(record) = run.inputs.get_mut(input) else {
+                let Some(record) = run.inputs.get(input) else {
                     tracing::debug!(input = %input, "a turn named an input this engine did not send");
                     continue;
                 };
@@ -2528,16 +2813,24 @@ impl Running {
                         },
                     },
                 );
-                record.journaled = true;
-                removed.push(record.idx);
+                taken.push((*input, record.idx));
             }
-            run.sent.retain(|id| !inputs.contains(id));
-            run.turn = Some(Turn { idx: turn });
         }
         if self.commit_event(session_id, pending).await {
-            for idx in removed {
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                for (input, _) in &taken {
+                    if let Some(record) = run.inputs.get_mut(input) {
+                        record.journaled = true;
+                    }
+                }
+                run.sent.retain(|id| !inputs.contains(id));
+                run.next_turn = turn.get() + 1;
+                run.turn = Some(Turn { idx: turn });
+            }
+            for (_, idx) in taken {
                 self.remove_live_item(session_id, idx);
             }
+            self.apply_closed(session_id, closed);
         }
     }
 
@@ -2546,11 +2839,11 @@ impl Running {
         let mut pending = Pending::new(at, None);
         let removed;
         {
-            let Some(run) = self.sessions.get_mut(&session_id) else {
+            let Some(run) = self.sessions.get(&session_id) else {
                 return;
             };
             let turn = run.current_turn();
-            let Some(record) = run.inputs.get_mut(&input) else {
+            let Some(record) = run.inputs.get(&input) else {
                 return;
             };
             if record.journaled {
@@ -2570,11 +2863,15 @@ impl Running {
                     },
                 },
             );
-            record.journaled = true;
             removed = record.idx;
-            run.sent.retain(|id| *id != input);
         }
         if self.commit_event(session_id, pending).await {
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                if let Some(record) = run.inputs.get_mut(&input) {
+                    record.journaled = true;
+                }
+                run.sent.retain(|id| *id != input);
+            }
             self.remove_live_item(session_id, removed);
         }
     }
@@ -3104,11 +3401,12 @@ impl Running {
     ) {
         let mut respond = false;
         let mut answer = None;
+        let mut opened = None;
         {
             let Some(run) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            let idx = reserve(run);
+            let idx = ItemIdx::new(run.next_item);
             let turn = run.current_turn();
             let id = NeedsYouId::generate();
             let place = p::ItemPlace {
@@ -3153,7 +3451,7 @@ impl Running {
                     answer = Some(req);
                 }
                 None => {
-                    self.items.insert(
+                    opened = Some((
                         id,
                         OpenItem {
                             chat,
@@ -3162,22 +3460,27 @@ impl Running {
                             kind,
                             turn,
                         },
-                    );
+                    ));
                 }
             }
         }
         let pending = pending.take();
-        if self.commit_event(session_id, pending).await
-            && respond
-            && let Some(req) = answer
-        {
-            self.send_call(
-                session_id,
-                ActorCall::Respond {
-                    req,
-                    reply: AgentReply::Allow,
-                },
-            );
+        if self.commit_event(session_id, pending).await {
+            if let Some((id, item)) = opened {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.next_item += 1;
+                }
+                self.items.insert(id, item);
+            }
+            if respond && let Some(req) = answer {
+                self.send_call(
+                    session_id,
+                    ActorCall::Respond {
+                        req,
+                        reply: AgentReply::Allow,
+                    },
+                );
+            }
         }
     }
 
@@ -3199,8 +3502,10 @@ impl Running {
                 reason: VoidReason::Withdrawn,
             },
         );
-        if self.commit_event(session_id, pending).await {
-            self.items.remove(&id);
+        if self.commit_event(session_id, pending).await
+            && let Some(open) = self.items.remove(&id)
+        {
+            self.closed.remember(open.chat, id, StaleState::Voided);
         }
     }
 
@@ -3421,14 +3726,16 @@ impl Running {
             tracing::debug!(session = %session_id, "a turn ended without one open");
             return;
         };
+        let interrupted = matches!(reason, TurnEnd::Interrupted(_));
         let mut pending = Pending::new(at, None);
-        let mut removed = Vec::new();
+        let mut taken = Vec::new();
+        let closed;
         {
-            let Some(run) = self.sessions.get_mut(&session_id) else {
+            let Some(run) = self.sessions.get(&session_id) else {
                 return;
             };
             for input in &inputs {
-                if let Some(record) = run.inputs.get_mut(input)
+                if let Some(record) = run.inputs.get(input)
                     && !record.journaled
                 {
                     pending.push(
@@ -3445,10 +3752,33 @@ impl Running {
                             },
                         },
                     );
-                    record.journaled = true;
-                    removed.push(record.idx);
+                    taken.push((*input, record.idx));
                 }
-                run.sent.retain(|id| id != input);
+            }
+            if interrupted {
+                // Inputs held for the turn's end are journaled with it, not sent.
+                for input in &run.held {
+                    if let Some(record) = run.inputs.get(input)
+                        && !record.journaled
+                        && !taken.iter().any(|(id, _)| id == input)
+                    {
+                        pending.push(
+                            &self.seqs,
+                            Aggregate::Session(session_id),
+                            record.origin.actor(),
+                            p::ItemCompleted {
+                                idx: record.idx,
+                                turn: turn_idx,
+                                at: record.at,
+                                content: ItemContent::User {
+                                    message: record.message.clone(),
+                                    whisper: true,
+                                },
+                            },
+                        );
+                        taken.push((*input, record.idx));
+                    }
+                }
             }
             let end = TurnClose {
                 turn: Some(turn_idx),
@@ -3459,23 +3789,39 @@ impl Running {
                 duration_ms,
                 void: VoidReason::Withdrawn,
                 only_turn: Some(turn_idx),
+                close_inputs: false,
             };
-            run.turn = None;
-            removed.extend(close_turn_into(
-                &mut pending,
-                &self.seqs,
-                session_id,
-                run,
-                &mut self.items,
-                end,
-            ));
+            closed = close_turn_into(&mut pending, &self.seqs, session_id, run, &self.items, end);
         }
         if self.commit_event(session_id, pending).await {
-            for idx in removed {
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                for (input, _) in &taken {
+                    if let Some(record) = run.inputs.get_mut(input) {
+                        record.journaled = true;
+                    }
+                }
+                for (input, _) in &taken {
+                    run.sent.retain(|id| id != input);
+                }
+                for input in &inputs {
+                    run.sent.retain(|id| id != input);
+                }
+                run.turn = None;
+                if interrupted {
+                    run.held.clear();
+                }
+            }
+            for (_, idx) in taken {
                 self.remove_live_item(session_id, idx);
             }
+            self.apply_closed(session_id, closed);
             self.apply_pending_config(session_id).await;
-            self.release_held(session_id);
+            if !interrupted {
+                self.release_held(session_id);
+            }
+            if let Some(run) = self.sessions.get_mut(&session_id) {
+                prune_session(run);
+            }
         }
     }
 
@@ -3500,7 +3846,8 @@ impl Running {
     }
 
     /// Ends a session that ended on its own (or whose actor went away): closes its turn,
-    /// journals what was open and `session.lost`.
+    /// journals what was open and `session.lost`. Memory changes only once the commit
+    /// returned; a failed commit retries through the dirty set.
     async fn lose_session(&mut self, session_id: SessionId, stop_actor: bool) {
         let Some(run) = self.sessions.get(&session_id) else {
             return;
@@ -3511,17 +3858,13 @@ impl Running {
         self.flush_session(session_id);
         let at = self.now();
         let mut pending = Pending::new(at, None);
-        let mut removed = Vec::new();
+        let closed;
         {
-            let Some(run) = self.sessions.get_mut(&session_id) else {
+            let Some(run) = self.sessions.get(&session_id) else {
                 return;
             };
-            run.ended = true;
-            run.liveness = Liveness::Lost;
-            run.calls = None;
-            let turn = run.turn.take().map(|turn| turn.idx);
             let end = TurnClose {
-                turn,
+                turn: run.turn.as_ref().map(|turn| turn.idx),
                 reason: p::TurnEndReason::Failed,
                 usage: Usage::default(),
                 cost: p::TurnCost::Lost,
@@ -3529,15 +3872,9 @@ impl Running {
                 duration_ms: 0,
                 void: VoidReason::SessionLost,
                 only_turn: None,
+                close_inputs: true,
             };
-            removed.extend(close_turn_into(
-                &mut pending,
-                &self.seqs,
-                session_id,
-                run,
-                &mut self.items,
-                end,
-            ));
+            closed = close_turn_into(&mut pending, &self.seqs, session_id, run, &self.items, end);
             pending.push(
                 &self.seqs,
                 Aggregate::Session(session_id),
@@ -3545,12 +3882,21 @@ impl Running {
                 p::SessionLost {},
             );
         }
-        if self.commit_event(session_id, pending).await {
-            for idx in removed {
-                self.remove_live_item(session_id, idx);
+        match self.commit(pending, None).await {
+            Ok(_) => {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.ended = true;
+                    run.liveness = Liveness::Lost;
+                    run.calls = None;
+                    run.turn = None;
+                }
+                self.apply_closed(session_id, closed);
+                if stop_actor {
+                    self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
+                }
             }
-            if stop_actor {
-                self.send_call(session_id, ActorCall::Shutdown(Shutdown::Graceful));
+            Err(_) => {
+                self.dirty.insert(session_id);
             }
         }
     }
@@ -3822,6 +4168,7 @@ impl Running {
                                 config,
                                 archived: false,
                                 session: Some(session_id),
+                                starting: None,
                             },
                         );
                         self.finish(command, Ok(reply));
@@ -3992,6 +4339,15 @@ impl Running {
                 );
                 match self.commit(pending, Some(applied)).await {
                     Ok(Some(reply)) => {
+                        if let Some(chat_row) = self.chats.get_mut(&chat) {
+                            chat_row.session = Some(session_id);
+                            chat_row.starting = None;
+                        }
+                        if let Some(ended) = ended
+                            && let Some(mut old) = self.sessions.remove(&ended)
+                        {
+                            old.liveness = Liveness::Ended;
+                        }
                         self.finish(first.command, Ok(reply));
                         self.deliver(session_id, first.message, first.origin);
                         for next in waiting {
@@ -4007,6 +4363,7 @@ impl Running {
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        self.discard_start(session_id);
                         self.finish(first.command, Err(copy_error(&err)));
                         for next in waiting {
                             self.finish(next.command, Err(copy_error(&err)));
@@ -4014,6 +4371,16 @@ impl Running {
                     }
                 }
             }
+        }
+    }
+
+    /// Drops a session that never started: its run and the chat's pending marker.
+    fn discard_start(&mut self, session_id: SessionId) {
+        if let Some(run) = self.sessions.remove(&session_id)
+            && let Some(chat) = self.chats.get_mut(&run.chat)
+            && chat.starting == Some(session_id)
+        {
+            chat.starting = None;
         }
     }
 
@@ -4043,18 +4410,14 @@ impl Running {
                         context: "resuming the session",
                         source: err,
                     };
-                    let mut waiting = waiting;
-                    if let Some(first) = waiting.pop_front() {
+                    let copies: Vec<EngineError> =
+                        (1..waiting.len()).map(|_| copy_error(&error)).collect();
+                    let mut waiting = waiting.into_iter();
+                    if let Some(first) = waiting.next() {
                         self.finish(first.command, Err(error));
                     }
-                    for next in waiting {
-                        self.finish(
-                            next.command,
-                            Err(EngineError::AgentUnavailable {
-                                agent: self.agent_of(session_id),
-                                reason: Unavailable::UnknownVersion,
-                            }),
-                        );
+                    for (next, copy) in waiting.zip(copies) {
+                        self.finish(next.command, Err(copy));
                     }
                     if let Some(run) = self.sessions.get_mut(&session_id) {
                         run.liveness = Liveness::Lost;
@@ -4078,6 +4441,16 @@ impl Running {
                     return;
                 }
                 let Some(setup) = self.setup_for(config.agent) else {
+                    let error = EngineError::UnknownAgent(config.agent);
+                    let copies: Vec<EngineError> =
+                        (1..waiting.len()).map(|_| copy_error(&error)).collect();
+                    let mut waiting = waiting.into_iter();
+                    if let Some(first) = waiting.next() {
+                        self.finish(first.command, Err(error));
+                    }
+                    for (next, copy) in waiting.zip(copies) {
+                        self.finish(next.command, Err(copy));
+                    }
                     return;
                 };
                 let new_session = SessionId::generate();
@@ -4097,10 +4470,14 @@ impl Running {
                     ended: Some(session_id),
                     failed_resume: true,
                 });
-                self.sessions.remove(&session_id);
+                // The old session stays, as the chat's, until the fresh start is
+                // journaled; a failed one leaves the chat as it was.
+                if let Some(old) = self.sessions.get_mut(&session_id) {
+                    old.liveness = Liveness::Lost;
+                }
                 self.sessions.insert(new_session, run);
                 if let Some(chat) = self.chats.get_mut(&chat) {
-                    chat.session = Some(new_session);
+                    chat.starting = Some(new_session);
                 }
                 self.spawn_actor(new_session, spec);
             }
@@ -4109,6 +4486,7 @@ impl Running {
                     Some(run) => std::mem::take(&mut run.waiting),
                     None => return,
                 };
+                self.discard_start(session_id);
                 let error = EngineError::Driver {
                     context: "starting the session",
                     source: err,
@@ -4181,13 +4559,13 @@ impl Running {
             self.flush_session(session_id);
             let at = self.now();
             let mut pending = Pending::new(at, None);
+            let closed;
             {
-                let Some(run) = self.sessions.get_mut(&session_id) else {
+                let Some(run) = self.sessions.get(&session_id) else {
                     continue;
                 };
-                let turn = run.turn.take().map(|turn| turn.idx);
                 let end = TurnClose {
-                    turn,
+                    turn: run.turn.as_ref().map(|turn| turn.idx),
                     reason: p::TurnEndReason::Interrupted,
                     usage: Usage::default(),
                     cost: p::TurnCost::Lost,
@@ -4195,17 +4573,17 @@ impl Running {
                     duration_ms: 0,
                     void: VoidReason::SessionLost,
                     only_turn: None,
+                    close_inputs: true,
                 };
-                close_turn_into(
-                    &mut pending,
-                    &self.seqs,
-                    session_id,
-                    run,
-                    &mut self.items,
-                    end,
-                );
+                closed =
+                    close_turn_into(&mut pending, &self.seqs, session_id, run, &self.items, end);
             }
-            self.commit_event(session_id, pending).await;
+            if self.commit_event(session_id, pending).await {
+                if let Some(run) = self.sessions.get_mut(&session_id) {
+                    run.turn = None;
+                }
+                self.apply_closed(session_id, closed);
+            }
         }
         // Suspend every live session in one commit, then stop it.
         let live: Vec<SessionId> = self
@@ -4276,6 +4654,17 @@ fn err_of(source: &std::io::Error) -> std::io::Error {
     std::io::Error::from(source.kind())
 }
 
+/// Drops what a finished turn no longer needs: journaled inputs, and the key and tool maps
+/// of its items. Keeps inputs still waiting for a turn.
+fn prune_session(session: &mut SessionRun) {
+    session.inputs.retain(|_, record| !record.journaled);
+    let known = &session.inputs;
+    session.sent.retain(|id| known.contains_key(id));
+    session.held.retain(|id| known.contains_key(id));
+    session.keys.clear();
+    session.tools.clear();
+}
+
 /// The next item index of a session.
 fn reserve(session: &mut SessionRun) -> ItemIdx {
     let idx = ItemIdx::new(session.next_item);
@@ -4327,16 +4716,16 @@ fn close_turn_into(
     pending: &mut Pending,
     seqs: &HashMap<Aggregate, AggSeq>,
     session_id: SessionId,
-    run: &mut SessionRun,
-    items: &mut HashMap<NeedsYouId, OpenItem>,
+    run: &SessionRun,
+    items: &HashMap<NeedsYouId, OpenItem>,
     end: TurnClose,
-) -> Vec<ItemIdx> {
+) -> TurnClosed {
     let at = pending.at;
     let turn = end.turn;
     let actor = Actor::Agent {
         session: session_id,
     };
-    let mut removed = Vec::new();
+    let mut closed = TurnClosed::default();
     let mut keys: Vec<(ItemIdx, ItemKey)> = run
         .live
         .iter()
@@ -4344,17 +4733,19 @@ fn close_turn_into(
         .collect();
     keys.sort_by_key(|(idx, _)| *idx);
     for (_, key) in keys {
-        let Some(item) = run.live.remove(&key) else {
+        let Some(item) = run.live.get(&key) else {
             continue;
         };
+        closed.live.push((session_id, key.clone(), item.idx));
         if item.journaled {
-            removed.push(item.idx);
             continue;
         }
         let content = match item.kind {
-            LiveKind::Assistant => ItemContent::Assistant { text: item.text },
+            LiveKind::Assistant => ItemContent::Assistant {
+                text: item.text.clone(),
+            },
             LiveKind::Thinking => ItemContent::Thinking {
-                text: (!item.text.is_empty()).then_some(item.text),
+                text: (!item.text.is_empty()).then(|| item.text.clone()),
             },
             LiveKind::Tool => {
                 let (tool, name, title, subject) = match run.tools.get(&key) {
@@ -4392,23 +4783,49 @@ fn close_turn_into(
                 content,
             },
         );
-        removed.push(item.idx);
     }
-    let closed: Vec<NeedsYouId> = items
+    let mut ids: Vec<NeedsYouId> = items
         .iter()
         .filter(|(_, open)| {
             open.session == Some(session_id) && end.only_turn.is_none_or(|turn| open.turn == turn)
         })
         .map(|(id, _)| *id)
         .collect();
-    for id in closed {
-        items.remove(&id);
+    ids.sort();
+    for id in ids {
         pending.push(
             seqs,
             Aggregate::NeedsYou(id),
             Actor::Engine,
             p::NeedsYouVoided { reason: end.void },
         );
+        closed.items.push(id);
+    }
+    if end.close_inputs {
+        let turn = turn.unwrap_or_else(|| run.current_turn());
+        for id in run.sent.iter().chain(run.held.iter()) {
+            let Some(record) = run.inputs.get(id) else {
+                continue;
+            };
+            if record.journaled {
+                continue;
+            }
+            pending.push(
+                seqs,
+                Aggregate::Session(session_id),
+                record.origin.actor(),
+                p::ItemCompleted {
+                    idx: record.idx,
+                    turn,
+                    at: record.at,
+                    content: ItemContent::User {
+                        message: record.message.clone(),
+                        whisper: record.whisper,
+                    },
+                },
+            );
+            closed.inputs.push(*id);
+        }
     }
     if let Some(turn) = end.turn {
         pending.push(
@@ -4433,11 +4850,12 @@ fn close_turn_into(
             },
         );
     }
-    removed
+    closed
 }
 
 #[cfg(test)]
 mod tests {
+    use simmr_driver::Unavailable;
     use simmr_proto::{CommandId, Message, Request, SendMessage};
 
     use super::*;
@@ -4452,6 +4870,145 @@ mod tests {
             hooks: Arc::new(NoHooks),
             clock: Arc::new(SystemClock),
         }
+    }
+
+    #[tokio::test]
+    async fn the_loop_keeps_running_while_the_store_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        STORE_DELAY_MS.store(200, Ordering::SeqCst);
+        let setup = AgentSetup {
+            driver: Arc::new(simmr_driver::FakeDriver::new(
+                simmr_driver::FakeScript::default(),
+            )),
+            env: simmr_driver::HostEnv {
+                binary: PathBuf::from("/usr/bin/fake-agent"),
+                vars: simmr_driver::EnvVars::new(),
+            },
+            policy: simmr_driver::VersionPolicy {
+                floor: simmr_driver::AgentVersion::new(0, 0, 0),
+                highest_tested: simmr_driver::AgentVersion::new(0, 0, 0),
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, handle) = Engine::new(EngineParts {
+            agents: vec![setup],
+            config: EngineConfig::new("laptop", dir.path().join("chats")),
+            ..parts()
+        });
+        let task = tokio::spawn(engine.run());
+        handle.ready().await.unwrap();
+
+        // A heartbeat that only succeeds if the runtime runs it while the store
+        // thread is busy: a loop that blocks the worker on the reply never lets it run.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ticking = tokio::spawn({
+            let ran = Arc::clone(&ran);
+            async move {
+                loop {
+                    if STORE_BUSY.load(Ordering::SeqCst) {
+                        ran.store(true, Ordering::SeqCst);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let start = ChatCommand::Start(simmr_proto::StartChat {
+            command: CommandId::generate(),
+            host: HostId::LOCAL,
+            config: SessionConfig {
+                agent: AgentKind::ClaudeCode,
+                model: ModelId("m".to_owned()),
+                effort: None,
+                mode: PermissionMode::AskFirst,
+            },
+            message: Message::text("hi"),
+        });
+        handle.execute(start, Origin::Desktop).await.unwrap();
+        ticking.abort();
+        let _ = ticking.await;
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "another task ran while the commit waited"
+        );
+        handle.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_copied_error_keeps_its_kind() {
+        let errors = [
+            EngineError::Driver {
+                context: "starting the session",
+                source: DriverError::Unavailable(Unavailable::NotInstalled),
+            },
+            EngineError::Driver {
+                context: "starting the session",
+                source: DriverError::StartFailed {
+                    reason: "the agent exited",
+                    stderr_tail: simmr_driver::AgentOutput::new("canary".to_owned()),
+                },
+            },
+            EngineError::ModeRefused {
+                mode: PermissionMode::FullAccess,
+            },
+        ];
+        for error in &errors {
+            let copy = copy_error(error);
+            assert_eq!(error.code(), copy.code(), "{error}");
+            let (EngineError::Driver { source: a, .. }, EngineError::Driver { source: b, .. }) =
+                (error, &copy)
+            else {
+                continue;
+            };
+            assert_eq!(crate::driver_error_kind(a), crate::driver_error_kind(b));
+            assert!(!format!("{b:?}").contains("canary"));
+        }
+    }
+
+    #[test]
+    fn a_finished_turn_prunes_what_it_journaled() {
+        let config = SessionConfig {
+            agent: AgentKind::ClaudeCode,
+            model: ModelId("m".to_owned()),
+            effort: None,
+            mode: PermissionMode::AskFirst,
+        };
+        let mut run = SessionRun::new(ChatId::generate(), AgentKind::ClaudeCode, config);
+        let origin = Origin::Desktop;
+        let at = Timestamp::new(1);
+        let input = |n: u128, journaled: bool| SentInput {
+            idx: ItemIdx::new(u32::try_from(n).unwrap()),
+            message: Message::text("hi"),
+            whisper: false,
+            journaled,
+            origin,
+            at,
+        };
+        let done = InputId::generate();
+        let waiting = InputId::generate();
+        run.inputs.insert(done, input(0, true));
+        run.inputs.insert(waiting, input(1, false));
+        run.sent.extend([done, waiting]);
+        run.keys
+            .insert(ItemKey::Tool("t".to_owned()), ItemIdx::new(0));
+        run.tools.insert(
+            ItemKey::Tool("t".to_owned()),
+            ToolState {
+                idx: ItemIdx::new(0),
+                tool: ToolKind::Run,
+                name: "Bash".to_owned(),
+                title: "Bash".to_owned(),
+                subject: None,
+                journaled: true,
+            },
+        );
+
+        prune_session(&mut run);
+
+        assert_eq!(run.inputs.keys().copied().collect::<Vec<_>>(), [waiting]);
+        assert_eq!(run.sent, [waiting]);
+        assert!(run.keys.is_empty() && run.tools.is_empty());
     }
 
     #[test]
