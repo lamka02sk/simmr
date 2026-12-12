@@ -652,19 +652,7 @@ async fn a_message_sent_before_the_session_dies_is_journaled() {
     h.wait_for_count(EventKind::SessionLost, 1).await;
 
     let session = h.session(chat);
-    // The journal row lands before the engine applies it, so wait for the overlay.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let live = h.handle.live().transcript(session).items;
-        if live.is_empty() {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "nothing stays streaming: {live:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    h.wait_for_empty_overlay(session).await;
     let items = h.transcript(session).items;
     assert!(
         items.iter().any(|item| body_text(item) == Some("Hello")),
@@ -788,7 +776,7 @@ async fn a_session_s_actor_panics() {
     };
     assert_eq!(voided.reason, VoidReason::SessionLost);
     assert_eq!(assistant_texts(&journal), ["Half"]);
-    assert!(h.handle.live().transcript(h.session(chat)).items.is_empty());
+    h.wait_for_empty_overlay(h.session(chat)).await;
 
     h.send(chat, "Try again").await.unwrap();
     h.wait_for_count(EventKind::TurnEnded, 2).await;
@@ -1505,39 +1493,44 @@ async fn a_message_held_for_a_busy_agent_is_journaled_on_interrupt_and_not_sent(
     h.driver.assert_finished();
 }
 
-/// Scenario: the agent uses an item key again in a later turn; it is a new item there,
+/// Scenario: the agent uses a tool call id again in a later turn; it is a new item there,
 /// not the earlier turn's item again.
 #[tokio::test]
-async fn an_item_key_used_again_in_a_later_turn_is_a_new_item() {
+async fn a_tool_call_id_used_again_in_a_later_turn_is_a_new_item() {
     let script = Script::new()
         .expect_send()
         .turn_started(&[1])
-        .text("m1", &["One"])
+        .tool_call("t1", ToolKind::Run, "Bash", "make")
+        .tool_finished("t1", ToolOutcome::Ok, "built")
         .turn_ended(&[1], TurnEnd::Completed)
         .expect_send()
         .turn_started(&[2])
-        .text("m1", &["Two"])
+        .tool_call("t1", ToolKind::Run, "Bash", "make test")
+        .tool_finished("t1", ToolOutcome::Ok, "passed")
         .turn_ended(&[2], TurnEnd::Completed);
     let h = Harness::start([script.build()]).await;
-    let chat = h.start_chat("First").await;
+    let chat = h.start_chat("Build").await;
     h.wait_for_count(EventKind::TurnEnded, 1).await;
-    h.send(chat, "Second").await.unwrap();
+    h.send(chat, "Test").await.unwrap();
     h.wait_for_count(EventKind::TurnEnded, 2).await;
 
     let journal = h.journal();
-    let answers: Vec<(u32, u32, String)> = events_of(&journal, EventKind::ItemCompleted)
+    let calls: Vec<(u32, u32, Option<String>)> = events_of(&journal, EventKind::ItemCompleted)
         .into_iter()
         .filter_map(|e| match item_content(&e.event) {
-            (idx, turn, ItemContent::Assistant { text }) => {
-                Some((idx.get(), turn.get(), text.clone()))
+            (idx, turn, ItemContent::ToolCall(call)) => {
+                Some((idx.get(), turn.get(), call.subject.clone()))
             }
             _ => None,
         })
         .collect();
     assert_eq!(
-        answers,
-        [(1, 0, "One".to_owned()), (3, 1, "Two".to_owned())],
-        "each turn's item has its own index"
+        calls,
+        [
+            (1, 0, Some("make".to_owned())),
+            (3, 1, Some("make test".to_owned()))
+        ],
+        "each turn's call has its own index"
     );
     h.driver.assert_finished();
 }

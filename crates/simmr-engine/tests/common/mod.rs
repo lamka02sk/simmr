@@ -950,6 +950,24 @@ impl Harness {
         }
     }
 
+    /// Waits until the live view holds no item of `session`. The journal row of a commit
+    /// is readable before the engine applies the commit to its overlay, so a test that saw
+    /// the row waits for the overlay too.
+    pub async fn wait_for_empty_overlay(&self, session: SessionRef) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let live = self.handle.live().transcript(session).items;
+            if live.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nothing stays streaming: {live:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn snapshot(&self, topic: Topic) -> TopicSnapshot {
         self.reader
             .snapshot(&topic, None)
