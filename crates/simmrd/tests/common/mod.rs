@@ -7,8 +7,8 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use simmr_proto::{
-    BuildId, ClientAuth, ClientMsg, ClientRole, DaemonId, Hello, ProtoVersion, Request, RequestId,
-    ServerMsg, Sha256Digest, Welcome, decode_frame, encode_frame, preamble,
+    BuildId, ClientAuth, ClientMsg, ClientRole, DaemonId, ErrorCode, Hello, ProtoVersion, Request,
+    RequestId, ServerMsg, Sha256Digest, Welcome, decode_frame, encode_frame, preamble,
 };
 use simmrd::server::{HeadlessRouter, Identity, Limits, Server};
 use simmrd::shutdown::Shutdown;
@@ -17,6 +17,18 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
+
+/// The daemon refused the handshake with this code.
+#[derive(Debug)]
+pub struct HandshakeRejected(pub ErrorCode);
+
+impl std::fmt::Display for HandshakeRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rejected: {:?}", self.0)
+    }
+}
+
+impl Error for HandshakeRejected {}
 
 /// A `Hello` for a role that speaks exactly `version`.
 pub fn hello(role: ClientRole, version: ProtoVersion) -> Hello {
@@ -65,16 +77,23 @@ impl Client {
         let mut pre = [0u8; simmr_proto::PREAMBLE_LEN];
         stream.read_exact(&mut pre).await?;
         let mut buffer = Vec::new();
-        write_msg(&mut stream, &ClientMsg::Hello(hello)).await?;
+        if let Err(err) = write_msg(&mut stream, &ClientMsg::Hello(hello)).await {
+            // A daemon that refuses at once may close before the Hello is written; its
+            // rejection is still queued on the read side.
+            if let Ok(Some(ServerMsg::Rejected(rejected))) =
+                read_msg::<ServerMsg, _>(&mut stream, &mut buffer).await
+            {
+                return Err(Box::new(HandshakeRejected(rejected.code)));
+            }
+            return Err(err);
+        }
         match read_msg::<ServerMsg, _>(&mut stream, &mut buffer).await? {
             Some(ServerMsg::Welcome(welcome)) => Ok(Self {
                 stream,
                 buffer,
                 welcome,
             }),
-            Some(ServerMsg::Rejected(rejected)) => {
-                Err(format!("rejected: {:?}", rejected.code).into())
-            }
+            Some(ServerMsg::Rejected(rejected)) => Err(Box::new(HandshakeRejected(rejected.code))),
             Some(other) => Err(format!("unexpected {}", other.kind()).into()),
             None => Err("closed during the handshake".into()),
         }

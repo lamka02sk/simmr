@@ -61,6 +61,33 @@ fn ctl(dir: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
     command.output().expect("ctl starts")
 }
 
+/// A `ctl` command that is killed if it does not answer in time, so a broken daemon makes
+/// the test fail instead of hang.
+fn ctl_with_timeout(
+    dir: &tempfile::TempDir,
+    args: &[&str],
+    timeout: Duration,
+) -> std::process::Output {
+    let mut command = Command::new(bin());
+    command
+        .env("HOME", dir.path().join("home"))
+        .arg("--socket")
+        .arg(socket(dir))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("ctl starts");
+    let deadline = std::time::Instant::now() + timeout;
+    while child.try_wait().expect("ctl can be checked").is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("ctl's output can be read")
+}
+
 /// A daemon child that is killed when the test ends, however it ends.
 struct Daemon {
     child: Child,
@@ -230,6 +257,25 @@ async fn socket_activation_passes_the_listening_socket() {
         .arg("--now")
         .arg("-l")
         .arg(&socket)
+        // It starts the daemon with a minimal environment, so every directory the daemon
+        // resolves is passed explicitly instead of falling back to `$HOME`.
+        .arg("-E")
+        .arg(format!("HOME={}", dir.path().join("home").display()))
+        .arg("-E")
+        .arg(format!(
+            "XDG_RUNTIME_DIR={}",
+            dir.path().join("run").display()
+        ))
+        .arg("-E")
+        .arg(format!(
+            "XDG_STATE_HOME={}",
+            dir.path().join("state").display()
+        ))
+        .arg("-E")
+        .arg(format!(
+            "XDG_DATA_HOME={}",
+            dir.path().join("data").display()
+        ))
         .arg("--")
         .arg(bin())
         .arg("serve")
@@ -238,7 +284,7 @@ async fn socket_activation_passes_the_listening_socket() {
     let mut activator = Daemon::spawn(command);
     wait_for_socket(&socket).await;
 
-    let ping = ctl(&dir, &["ctl", "ping"]);
+    let ping = ctl_with_timeout(&dir, &["ctl", "ping"], Duration::from_secs(15));
     assert!(
         ping.status.success(),
         "{}",
