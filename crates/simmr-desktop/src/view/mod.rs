@@ -128,12 +128,13 @@ impl ChatSurface {
     /// A surface that follows `daemon`.
     pub fn new(daemon: Entity<DaemonModel>, cx: &mut App) -> Self {
         let state = cx.new(|cx| ChatViewState::new(daemon.clone(), cx));
+        let placeholder = Placeholder::new(daemon.clone());
         Self {
             daemon,
             state,
             links: Arc::new(SystemLinks),
             composer: Box::new(EmptyComposer),
-            placeholder: Placeholder,
+            placeholder,
         }
     }
 
