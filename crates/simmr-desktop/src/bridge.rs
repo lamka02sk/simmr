@@ -883,55 +883,116 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    fn a_stalled_window_lags_instead_of_growing(cx: &mut TestAppContext) {
+    /// Runs the runtime until `check` holds, without waiting on the wall clock.
+    ///
+    /// Virtual time moves too, so a resubscribe's backoff can fire.
+    fn drive(runtime: &tokio::runtime::Runtime, what: &str, mut check: impl FnMut() -> bool) {
+        for _ in 0..2000 {
+            if check() {
+                return;
+            }
+            runtime.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(10)).await;
+            });
+        }
+        panic!("the runtime did not reach {what}");
+    }
+
+    #[test]
+    fn a_stalled_consumer_lags_instead_of_growing() {
         let runtime = testing::runtime();
         let daemon = TestDaemon::start(&runtime);
         let client = daemon.connect(&runtime);
-        let model = cx.update(|cx| {
-            cx.new(|cx| {
-                DaemonModel::new(
-                    runtime.handle().clone(),
-                    Some(client),
-                    daemon.socket().to_path_buf(),
-                    cx,
-                )
-            })
-        });
-        testing::settle(&runtime, cx, |cx| {
-            cx.update(|cx| model.read(cx).sidebar().read(cx).is_loaded())
+        let (events, mut receiver) = mpsc::channel(UI_EVENTS);
+        let probe = events.clone();
+        let reader = runtime.spawn(read_topic(Arc::clone(&client), Topic::Sidebar, events));
+
+        // The window is stalled: nothing reads `receiver`. Wait until the
+        // first event is queued.
+        drive(&runtime, "the first queued event", || {
+            probe.capacity() < UI_EVENTS
         });
 
-        // More rows than the client's buffer, while only tokio runs: the GPUI
-        // applier cannot consume, so a bounded channel must make the
-        // subscription lag and resubscribe.
-        for _ in 0..300 {
+        // Flood it with upserts, then make the source's next delta fail: the
+        // daemon ends the subscription, which the reader opens again. The
+        // source's view is a different, short list, so the list is the
+        // daemon's view only if that fresh snapshot was applied.
+        let rows: Vec<_> = (0..150)
+            .map(|ix| testing::chat_row(ChatId::generate(), "row", i64::from(ix)))
+            .collect();
+        for row in &rows {
             daemon
                 .source
                 .publish(
                     Topic::Sidebar,
-                    TopicDelta::Sidebar(SidebarDelta::ChatUpserted(testing::chat_row(
-                        ChatId::generate(),
-                        "row",
-                        1,
-                    ))),
+                    TopicDelta::Sidebar(SidebarDelta::ChatUpserted(row.clone())),
                 )
                 .expect("the delta is published");
         }
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        // The reader parks on the full channel instead of taking everything.
+        drive(&runtime, "a full event channel", || probe.capacity() == 0);
 
-        // Now the window catches up. With a bounded channel it drains the old
-        // backlog and then applies the fresh snapshot, which resets the list to
-        // the daemon's view (empty). An unbounded channel would keep all 300.
-        for _ in 0..20 {
-            testing::pump(&runtime, cx);
-        }
-        cx.update(|cx| {
-            assert!(
-                model.read(cx).sidebar().read(cx).chats().is_empty(),
-                "the model resynced instead of buffering every delta"
+        // Now end the subscription: a failing delta, with a different view for
+        // the snapshot that follows the resubscribe.
+        let view = vec![
+            testing::chat_row(ChatId::generate(), "view one", 2),
+            testing::chat_row(ChatId::generate(), "view two", 1),
+        ];
+        daemon
+            .source
+            .set_view(
+                Topic::Sidebar,
+                TopicSnapshot::Sidebar(SidebarView {
+                    chats: view.clone(),
+                }),
             )
-        });
+            .expect("the sidebar view is set");
+        daemon.source.fail_deltas(true);
+        daemon
+            .source
+            .publish(
+                Topic::Sidebar,
+                TopicDelta::Sidebar(SidebarDelta::ChatRemoved(ChatId::generate())),
+            )
+            .expect("the delta is published");
+
+        // Release the stall and consume as the applier does. The queue never
+        // holds more than its bound, and the reopened subscription resets the
+        // list to the daemon's view.
+        let mut model = SidebarModel::default();
+        let mut queued_max = 0;
+        let mut snapshots = 0;
+        for _ in 0..2000 {
+            while let Ok(event) = receiver.try_recv() {
+                if matches!(event, SubscriptionEvent::Snapshot { .. }) {
+                    snapshots += 1;
+                }
+                model.apply(event);
+            }
+            queued_max = queued_max.max(UI_EVENTS - probe.capacity());
+            if model.chats() == view.as_slice() {
+                break;
+            }
+            // A turn of the runtime, then virtual time for the backoff. The
+            // clock is the runtime's, paused: no wall clock is involved.
+            runtime.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(50)).await;
+            });
+        }
+        assert!(!reader.is_finished(), "the reader is parked, not ended");
+        assert!(
+            queued_max <= UI_EVENTS,
+            "the queue stayed bounded, at most {queued_max}"
+        );
+        assert_eq!(
+            model.chats(),
+            view.as_slice(),
+            "the list is the daemon's view; snapshots {snapshots}, rows {}",
+            model.chats().len()
+        );
+        reader.abort();
     }
 
     #[gpui_kit::test]

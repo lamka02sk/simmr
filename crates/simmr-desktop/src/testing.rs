@@ -32,9 +32,13 @@ use tokio::task::JoinHandle;
 /// A current-thread runtime, so tokio wakes come from the test thread.
 ///
 /// GPUI's test scheduler rejects a foreground wake from another thread.
+/// Time is paused: backoffs and timeouts complete on the runtime's clock as
+/// soon as nothing else can run, so tests never wait on the wall clock or race
+/// it on a loaded machine.
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .expect("the test runtime starts")
 }
@@ -47,6 +51,7 @@ pub fn runtime() -> tokio::runtime::Runtime {
 pub struct CountingSource {
     inner: Arc<MemorySource>,
     events: broadcast::Sender<SourceEvent>,
+    fail_deltas: AtomicBool,
 }
 
 impl CountingSource {
@@ -62,7 +67,17 @@ impl CountingSource {
                 let _ = sender.send(event);
             }
         });
-        Arc::new(Self { inner, events })
+        Arc::new(Self {
+            inner,
+            events,
+            fail_deltas: AtomicBool::new(false),
+        })
+    }
+
+    /// Makes every delta computation fail, which ends the daemon's
+    /// subscriptions, while `fail` is set.
+    pub fn fail_deltas(&self, fail: bool) {
+        self.fail_deltas.store(fail, Ordering::SeqCst);
     }
 
     /// Sets the view a snapshot of `topic` returns.
@@ -91,6 +106,9 @@ impl TopicSource for CountingSource {
     }
 
     fn deltas(&self, topic: &Topic, event: &SourceEvent) -> Result<Arc<[Delta]>, SourceError> {
+        if self.fail_deltas.load(Ordering::SeqCst) {
+            return Err(SourceError::Poisoned);
+        }
         self.inner.deltas(topic, event)
     }
 
