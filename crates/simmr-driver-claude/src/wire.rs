@@ -150,7 +150,11 @@ fn with_answers(input: &Value, answers: &[QuestionAnswer]) -> DriverResult<Value
             }
             QuestionAnswer::Text(text) => text.clone(),
         };
-        map.insert(text, Value::String(label));
+        if map.insert(text.clone(), Value::String(label)).is_some() {
+            return Err(DriverError::ReplyMismatch(
+                "two questions have the same text".to_owned(),
+            ));
+        }
     }
     let mut updated = input.clone();
     if let Some(object) = updated.as_object_mut() {
@@ -278,6 +282,22 @@ mod tests {
         }
         assert!(matches!(
             reply_line("r1", &json!({}), &AgentReply::Answers(vec![])),
+            Err(DriverError::ReplyMismatch(_))
+        ));
+        // Two questions with the same text cannot be told apart in the answers map.
+        let twice = json!({"questions": [
+            {"question": "Q", "options": [{"label": "A"}]},
+            {"question": "Q", "options": [{"label": "B"}]},
+        ]});
+        assert!(matches!(
+            reply_line(
+                "r1",
+                &twice,
+                &AgentReply::Answers(vec![
+                    QuestionAnswer::Choices(vec![0]),
+                    QuestionAnswer::Choices(vec![0]),
+                ]),
+            ),
             Err(DriverError::ReplyMismatch(_))
         ));
     }

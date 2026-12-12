@@ -26,16 +26,19 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
-use simmr_driver::{DriverResult, NativeStart, SessionSpec, ThinkingDisplay};
+use simmr_driver::{NativeStart, SessionSpec, ThinkingDisplay};
 use simmr_proto::{Effort, PermissionMode};
 
 /// The arguments after the binary for `spec`. `mcp_config` is the path of the 0600 file
 /// holding [`mcp_config`]'s output, when the session has MCP servers.
-///
-/// # Errors
-///
-/// Nothing fails yet; the signature leaves room for a value the CLI cannot express.
-pub fn args(spec: &SessionSpec, mcp_config: Option<&Path>) -> DriverResult<Vec<OsString>> {
+/// `thinking_display_flag` says whether the CLI version takes the hidden
+/// `--thinking-display` flag, which only tested versions do.
+#[must_use]
+pub fn args(
+    spec: &SessionSpec,
+    mcp_config: Option<&Path>,
+    thinking_display_flag: bool,
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-p",
         "--input-format",
@@ -61,14 +64,14 @@ pub fn args(spec: &SessionSpec, mcp_config: Option<&Path>) -> DriverResult<Vec<O
     if let Some(effort) = spec.effort {
         push_pair(&mut args, "--effort", effort_arg(effort));
     }
-    if spec.thinking == ThinkingDisplay::Summary {
+    if spec.thinking == ThinkingDisplay::Summary && thinking_display_flag {
         push_pair(&mut args, "--thinking-display", "summarized");
     }
     if !spec.system_append.is_empty() {
         push_pair(&mut args, "--append-system-prompt", &spec.system_append);
     }
     if let Some(path) = mcp_config {
-        push_pair(&mut args, "--mcp-config", &path.to_string_lossy());
+        args.push(with_value("--mcp-config=", path.as_os_str()));
     }
     match &spec.native {
         NativeStart::New { id } => push_pair(&mut args, "--session-id", id.as_str()),
@@ -79,21 +82,18 @@ pub fn args(spec: &SessionSpec, mcp_config: Option<&Path>) -> DriverResult<Vec<O
         }
     }
     for dir in &spec.extra_dirs {
-        push_pair(&mut args, "--add-dir", &dir.to_string_lossy());
+        args.push(with_value("--add-dir=", dir.as_os_str()));
     }
-    Ok(args)
+    args
 }
 
 /// The content of the MCP configuration file for `spec`, `{"mcpServers": {...}}`, or
 /// `None` when the session has no MCP servers. Holds the servers' environments, so it is
 /// written only to a file with mode 0600 and never logged.
-///
-/// # Errors
-///
-/// Nothing fails yet; the signature leaves room for a server the CLI cannot express.
-pub fn mcp_config(spec: &SessionSpec) -> DriverResult<Option<Value>> {
+#[must_use]
+pub fn mcp_config(spec: &SessionSpec) -> Option<Value> {
     if spec.mcp.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut servers = Map::new();
     for server in &spec.mcp {
@@ -119,7 +119,7 @@ pub fn mcp_config(spec: &SessionSpec) -> DriverResult<Option<Value>> {
         }
         servers.insert(server.name.clone(), Value::Object(entry));
     }
-    Ok(Some(json!({"mcpServers": servers})))
+    Some(json!({"mcpServers": servers}))
 }
 
 /// The CLI name of a permission mode.
@@ -148,6 +148,13 @@ pub(crate) fn effort_arg(effort: Effort) -> &'static str {
 fn push_pair(args: &mut Vec<OsString>, flag: &str, value: &str) {
     args.push(flag.into());
     args.push(value.into());
+}
+
+/// A `--flag=value` argument, keeping the value's own bytes.
+fn with_value(flag: &str, value: &std::ffi::OsStr) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push(value);
+    arg
 }
 
 #[cfg(test)]
@@ -181,8 +188,11 @@ mod tests {
     }
 
     fn strings(spec: &SessionSpec, mcp: Option<&Path>) -> Vec<String> {
-        args(spec, mcp)
-            .unwrap()
+        strings_with(spec, mcp, false)
+    }
+
+    fn strings_with(spec: &SessionSpec, mcp: Option<&Path>, thinking: bool) -> Vec<String> {
+        args(spec, mcp, thinking)
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
@@ -222,7 +232,7 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--allow-dangerously-skip-permissions")
         );
-        assert!(!args.iter().any(|arg| arg == "--mcp-config"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--mcp-config")));
         assert!(!args.iter().any(|arg| arg == "--model"));
     }
 
@@ -254,7 +264,7 @@ mod tests {
         spec.thinking = ThinkingDisplay::Summary;
         spec.system_append = "Be brief.".to_owned();
         spec.extra_dirs = vec![PathBuf::from("/tmp/other")];
-        let args = strings(&spec, Some(Path::new("/run/user/1/mcp.json")));
+        let args = strings_with(&spec, Some(Path::new("/run/user/1/mcp.json")), true);
         assert_eq!(after(&args, "--model"), Some("sonnet"));
         assert_eq!(after(&args, "--effort"), Some("xhigh"));
         assert_eq!(after(&args, "--permission-mode"), Some("bypassPermissions"));
@@ -264,8 +274,21 @@ mod tests {
         );
         assert_eq!(after(&args, "--thinking-display"), Some("summarized"));
         assert_eq!(after(&args, "--append-system-prompt"), Some("Be brief."));
-        assert_eq!(after(&args, "--mcp-config"), Some("/run/user/1/mcp.json"));
-        assert_eq!(after(&args, "--add-dir"), Some("/tmp/other"));
+        assert!(
+            args.iter()
+                .any(|arg| arg == "--mcp-config=/run/user/1/mcp.json")
+        );
+        assert!(args.iter().any(|arg| arg == "--add-dir=/tmp/other"));
+    }
+
+    #[test]
+    fn the_thinking_flag_is_only_passed_when_the_version_takes_it() {
+        let mut spec = spec();
+        spec.thinking = ThinkingDisplay::Summary;
+        let without = strings_with(&spec, None, false);
+        assert!(!without.iter().any(|arg| arg == "--thinking-display"));
+        let with = strings_with(&spec, None, true);
+        assert_eq!(after(&with, "--thinking-display"), Some("summarized"));
     }
 
     #[test]
@@ -279,14 +302,14 @@ mod tests {
     #[test]
     fn mcp_servers_become_a_stdio_config() {
         let mut spec = spec();
-        assert_eq!(mcp_config(&spec).unwrap(), None);
+        assert_eq!(mcp_config(&spec), None);
         spec.mcp = vec![McpServerSpec {
             name: "simmr".to_owned(),
             command: PathBuf::from("/usr/bin/simmr-mcp"),
             args: vec!["--stdio".to_owned()],
             env: [("TOKEN", "canary-value")].into_iter().collect(),
         }];
-        let config = mcp_config(&spec).unwrap().unwrap();
+        let config = mcp_config(&spec).unwrap();
         let server = &config["mcpServers"]["simmr"];
         assert_eq!(server["type"], "stdio");
         assert_eq!(server["command"], "/usr/bin/simmr-mcp");

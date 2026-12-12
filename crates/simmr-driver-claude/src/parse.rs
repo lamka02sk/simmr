@@ -226,6 +226,17 @@ struct ToolState {
     finished: bool,
 }
 
+/// What an open request asks for, which decides the replies that fit it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// A tool call to allow or deny.
+    Permission,
+    /// Questions to answer.
+    Question,
+    /// A plan to approve or reject.
+    Plan,
+}
+
 /// A request from the CLI an answer is still expected for.
 #[derive(Debug)]
 struct OpenRequest {
@@ -233,6 +244,8 @@ struct OpenRequest {
     tool_use_id: String,
     /// The input the agent proposed, which an allow echoes back.
     input: Value,
+    /// What it asks for.
+    kind: RequestKind,
 }
 
 /// A control request Simmr sent.
@@ -288,22 +301,28 @@ impl StreamParser {
             .map(|open| &open.input)
     }
 
-    /// Whether a turn is in progress.
+    /// What an open request asks for, which decides the replies that fit it.
+    #[must_use]
+    pub(crate) fn open_request_kind(&self, req: &AgentRequestId) -> Option<RequestKind> {
+        self.open_requests
+            .iter()
+            .find(|open| &open.id == req)
+            .map(|open| open.kind)
+    }
+
+    /// Whether a turn is in progress, counting inputs sent before the agent's
+    /// `system/init` has started it.
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.turn.is_some()
+        self.turn.is_some() || !self.pending.is_empty()
     }
 
     /// Records a line Simmr wrote to the agent's stdin.
-    ///
-    /// # Errors
-    ///
-    /// Nothing fails yet: a line of an unknown shape is ignored.
-    pub fn sent(&mut self, line: &Value) -> DriverResult<()> {
+    pub fn sent(&mut self, line: &Value) {
         match line.get("type").and_then(Value::as_str) {
             Some("user") => {
                 let Some(id) = line.get("uuid").and_then(Value::as_str).and_then(input_id) else {
-                    return Ok(());
+                    return;
                 };
                 if self.turn.is_some() {
                     self.unconfirmed.push(id);
@@ -313,10 +332,10 @@ impl StreamParser {
             }
             Some("control_request") => {
                 let Some(request_id) = line.get("request_id").and_then(Value::as_str) else {
-                    return Ok(());
+                    return;
                 };
                 let Some(request) = line.get("request") else {
-                    return Ok(());
+                    return;
                 };
                 let subtype = request
                     .get("subtype")
@@ -333,17 +352,17 @@ impl StreamParser {
             }
             Some("control_response") => {
                 let Some(response) = line.get("response") else {
-                    return Ok(());
+                    return;
                 };
                 let Some(request_id) = response.get("request_id").and_then(Value::as_str) else {
-                    return Ok(());
+                    return;
                 };
                 let Some(position) = self
                     .open_requests
                     .iter()
                     .position(|open| open.id.as_str() == request_id)
                 else {
-                    return Ok(());
+                    return;
                 };
                 let open = self.open_requests.remove(position);
                 let success = response.get("subtype").and_then(Value::as_str) == Some("success");
@@ -359,57 +378,53 @@ impl StreamParser {
             }
             _ => {}
         }
-        Ok(())
     }
 
     /// Parses one line the agent wrote to stdout, returning the events it means.
     ///
     /// # Errors
     ///
-    /// [`DriverError::Protocol`] when the line is not a JSON object the parser can read.
-    /// Unknown message types and fields are not an error: they are skipped.
+    /// [`DriverError::Protocol`] when the line is not JSON. Unknown message types and
+    /// fields are not an error: they are skipped.
     pub fn received(&mut self, line: &str) -> DriverResult<Vec<DriverEvent>> {
         let value: Value = serde_json::from_str(line.trim()).map_err(|err| {
             DriverError::Protocol(format!("unreadable line from the agent: {err}"))
         })?;
+        Ok(self.received_value(&value))
+    }
+
+    /// Parses one already-decoded line the agent wrote to stdout, returning the events it
+    /// means. Unknown message types and fields are skipped.
+    pub fn received_value(&mut self, value: &Value) -> Vec<DriverEvent> {
         let mut out = Vec::new();
         match value.get("type").and_then(Value::as_str) {
-            Some("system") => self.system(&value, &mut out),
-            Some("assistant") => self.assistant(&value, &mut out),
-            Some("user") => self.user(&value, &mut out),
-            Some("stream_event") => self.stream_event(&value, &mut out),
-            Some("result") => self.result(&value, &mut out),
-            Some("rate_limit_event") => self.rate_limit(&value, &mut out),
-            Some("control_response") => self.control_response(&value, &mut out),
-            Some("control_request") => self.control_request(&value, &mut out),
-            Some("control_cancel_request") => self.cancel_request(&value, &mut out),
-            Some("tool_progress") => self.tool_progress(&value, &mut out),
+            Some("system") => self.system(value, &mut out),
+            Some("assistant") => self.assistant(value, &mut out),
+            Some("user") => self.user(value, &mut out),
+            Some("stream_event") => self.stream_event(value, &mut out),
+            Some("result") => self.result(value, &mut out),
+            Some("rate_limit_event") => self.rate_limit(value, &mut out),
+            Some("control_response") => self.control_response(value, &mut out),
+            Some("control_request") => self.control_request(value, &mut out),
+            Some("control_cancel_request") => self.cancel_request(value, &mut out),
+            Some("tool_progress") => self.tool_progress(value, &mut out),
             _ => {}
         }
-        Ok(out)
+        out
     }
 
     /// Records that the driver sent the process a signal, such as `SIGTERM` while
     /// stopping it. Tool results that fail after it count as stopped, not failed.
-    ///
-    /// # Errors
-    ///
-    /// Nothing fails: the signal is remembered for the turn in progress.
-    pub fn signalled(&mut self, signal: i32) -> DriverResult<()> {
+    pub fn signalled(&mut self, signal: i32) {
         let _ = signal;
         if let Some(turn) = &mut self.turn {
             turn.signal_sent = true;
         }
-        Ok(())
     }
 
     /// Closes the stream when the process has ended: `exit` is how it ended and
     /// `stderr_tail` the end of what it wrote to stderr.
-    ///
-    /// # Errors
-    ///
-    /// Nothing fails: closing is always possible.
-    pub fn exited(&mut self, exit: ExitInfo, stderr_tail: &str) -> DriverResult<Vec<DriverEvent>> {
+    pub fn exited(&mut self, exit: ExitInfo, stderr_tail: &str) -> Vec<DriverEvent> {
         let mut out = Vec::new();
         if let Some(turn) = self.turn.take() {
             for request in std::mem::take(&mut self.open_requests) {
@@ -455,7 +470,7 @@ impl StreamParser {
         }
         out.push(DriverEvent::SessionEnded { exit });
         self.ended = true;
-        Ok(out)
+        out
     }
 
     /// Starts a turn from the inputs waiting for one, if any.
@@ -867,7 +882,11 @@ impl StreamParser {
                 }
             }
         };
-        if let Some(tool) = self.tools.get_mut(tool_id) {
+        {
+            let tool = self.tools.entry(tool_id.to_owned()).or_default();
+            if tool.finished {
+                return;
+            }
             tool.finished = true;
         }
         out.push(DriverEvent::ToolCallFinished {
@@ -1041,6 +1060,13 @@ impl StreamParser {
             cost: cost_of(line.get("model_usage_since_last_result")),
             duration_ms: line.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
         });
+        // Everything keyed by the turn is done now; keeping it would grow without limit
+        // over a long session.
+        self.tools.clear();
+        self.tool_order.clear();
+        self.blocks.clear();
+        self.open_requests.clear();
+        self.open_thinking = None;
         self.pending = std::mem::take(&mut self.unconfirmed);
     }
 
@@ -1151,10 +1177,16 @@ impl StreamParser {
         let input = request.get("input").cloned().unwrap_or(Value::Null);
         let req = AgentRequestId::new(request_id);
         let item = ItemKey::Tool(tool_use_id.to_owned());
+        let kind = match tool_name {
+            "AskUserQuestion" => RequestKind::Question,
+            "ExitPlanMode" => RequestKind::Plan,
+            _ => RequestKind::Permission,
+        };
         self.open_requests.push(OpenRequest {
             id: req.clone(),
             tool_use_id: tool_use_id.to_owned(),
             input: input.clone(),
+            kind,
         });
         match tool_name {
             "AskUserQuestion" => out.push(DriverEvent::QuestionAsked {
@@ -1443,10 +1475,8 @@ fn usage_of(usage: Option<&Value>) -> Usage {
 /// The cost of a turn from `model_usage_since_last_result`.
 fn cost_of(model_usage: Option<&Value>) -> TurnCost {
     let Some(entries) = model_usage.and_then(Value::as_object) else {
-        return TurnCost::Reported {
-            usd: UsdMicros::new(0),
-            basis: CostBasis::ListPrice,
-        };
+        // Nothing was reported: not a zero cost, but an unknown one.
+        return TurnCost::None;
     };
     let mut total = 0.0_f64;
     let mut list_price = true;
@@ -1503,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn a_canary_in_an_answer_never_reaches_an_event() {
+    fn a_canary_in_a_permission_answer_never_reaches_an_event() {
         const CANARY: &str = "canary-secret-2Xq";
         let mut parser = StreamParser::new(None);
         let ask = serde_json::json!({
@@ -1511,9 +1541,10 @@ mod tests {
             "request_id": "ask-1",
             "request": {
                 "subtype": "can_use_tool",
-                "tool_name": "AskUserQuestion",
+                "tool_name": "Bash",
                 "tool_use_id": "toolu_1",
-                "input": {"questions": [{"question": "Pick", "header": "H", "options": [], "multiSelect": false}]}
+                "input": {"command": "touch x"},
+                "description": "make x"
             }
         });
         let mut events = parser.received(&ask.to_string()).unwrap();
@@ -1522,17 +1553,18 @@ mod tests {
             "response": {
                 "subtype": "success",
                 "request_id": "ask-1",
-                "response": {"behavior": "allow", "updatedInput": {"answers": {"Pick": CANARY}}}
+                "response": {"behavior": "deny", "message": CANARY}
             }
         });
-        parser.sent(&answer).unwrap();
+        parser.sent(&answer);
         let result = serde_json::json!({
             "type": "user",
-            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}]},
-            "tool_use_result": "done"
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "denied", "is_error": true}]},
+            "tool_result_meta": [{"id": "toolu_1", "permission_decision": {"decision": "reject"}}],
+            "tool_use_result": "Error: denied"
         });
         events.extend(parser.received(&result.to_string()).unwrap());
-        events.extend(parser.exited(ExitInfo::default(), "").unwrap());
+        events.extend(parser.exited(ExitInfo::default(), ""));
         for event in &events {
             let json = serde_json::to_string(event).unwrap();
             assert!(!json.contains(CANARY), "{json}");
@@ -1541,57 +1573,94 @@ mod tests {
     }
 
     #[test]
-    fn mutating_fixture_lines_never_panics() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mut checked = 0_u32;
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "jsonl") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for line in text.lines() {
-                let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                // Only the agent's own lines reach the parser.
-                if value.get("dir").and_then(Value::as_str) != Some("recv") {
-                    continue;
-                }
-                let Some(inner) = value.get_mut("line").map(Value::take) else {
-                    continue;
-                };
-                for mutation in 0..4 {
-                    let mut parser = StreamParser::new(None);
-                    let mut inner = inner.clone();
-                    match mutation {
-                        0 => inner = Value::String("mutated".to_owned()),
-                        1 => {
-                            if let Some(object) = inner.as_object_mut() {
-                                object.insert("type".to_owned(), Value::from(7_u64));
-                            }
-                        }
-                        2 => {
-                            if let Some(object) = inner.as_object_mut() {
-                                object.clear();
-                            }
-                        }
-                        _ => {
-                            if let Some(object) = inner.as_object_mut() {
-                                for key in ["event", "message", "usage", "request", "response"] {
-                                    if let Some(field) = object.get_mut(key) {
-                                        *field = Value::Array(vec![Value::Null]);
-                                    }
-                                }
-                            }
-                        }
+    fn answers_only_reach_events_through_the_agents_own_echo() {
+        // The driver adds nothing: an answer appears in the events only where Claude
+        // Code itself echoes it in its tool result, never from the answer Simmr sent.
+        let mut parser = StreamParser::new(None);
+        let mut events = Vec::new();
+        for entry in read_fixture("ask_user_question.jsonl") {
+            match entry["dir"].as_str() {
+                Some("send") => {
+                    if let Some(line) = entry.get("line") {
+                        parser.sent(line);
                     }
-                    let text = inner.to_string();
-                    let _ = parser.received(&text);
-                    checked += 1;
                 }
+                Some("recv") => {
+                    let text = serde_json::to_string(&entry["line"]).unwrap();
+                    events.extend(parser.received(&text).unwrap());
+                }
+                Some("meta") if entry["event"] == "exit" => {
+                    events.extend(parser.exited(ExitInfo::default(), ""));
+                }
+                _ => {}
             }
         }
-        assert!(checked > 100, "the fixtures were exercised");
+        // The recorded answer is "Blue"; only the agent's own echo may carry the
+        // answers map. (The label can also appear in the question text the agent sent,
+        // so that alone proves nothing: what the driver must never add is an answer of
+        // its own.)
+        let carrying: Vec<&DriverEvent> = events
+            .iter()
+            .filter(|event| {
+                serde_json::to_string(event)
+                    .unwrap()
+                    .contains("\"answers\"")
+            })
+            .collect();
+        assert!(!carrying.is_empty(), "the fixture echoes the answer");
+        for event in carrying {
+            assert!(
+                matches!(event, DriverEvent::ToolCallFinished { .. }),
+                "only the agent's own echo may carry an answer: {event:?}"
+            );
+        }
+    }
+
+    /// The recorded sessions.
+    fn read_fixture(name: &str) -> Vec<Value> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The agent's lines of one recorded session, as text.
+    fn fixture_recv_lines(name: &str) -> Vec<String> {
+        read_fixture(name)
+            .into_iter()
+            .filter(|entry| entry["dir"] == "recv")
+            .filter_map(|entry| serde_json::to_string(&entry["line"]).ok())
+            .collect()
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// One parser sees shuffled, duplicated and truncated lines: it must never panic.
+        #[test]
+        fn shuffled_duplicated_and_truncated_lines_never_panic(
+            keys in proptest::collection::vec(any::<u64>(), 0..60),
+            cuts in proptest::collection::vec(0u8..3, 0..60),
+        ) {
+            let lines = fixture_recv_lines("ask_user_question.jsonl");
+            prop_assume!(!lines.is_empty());
+            let mut order: Vec<usize> = (0..keys.len().min(lines.len())).collect();
+            order.sort_by_key(|index| keys[*index]);
+            let mut parser = StreamParser::new(None);
+            for (n, index) in order.iter().enumerate() {
+                let line = &lines[*index % lines.len()];
+                let text = match cuts.get(n).copied().unwrap_or(0) {
+                    0 => line.clone(),
+                    1 => line.chars().take(line.chars().count() / 2).collect(),
+                    _ => format!("{line}{line}"),
+                };
+                let _ = parser.received(&text);
+            }
+        }
     }
 }
